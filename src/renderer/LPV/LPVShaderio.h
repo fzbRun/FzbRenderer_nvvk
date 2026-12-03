@@ -76,6 +76,8 @@ struct LPVPushConstant
 	int        cascadeIterations;
 
 	int occTwoFace;
+
+	int SSLLP;
 };
 
 enum LPVFlags
@@ -88,6 +90,7 @@ enum LPVFlags
 	eLPVFlagDebugCascadeId = 256,
 	eLPVFlagDebugTransmittance = 512,
 	eLPVFlagDebugSH = 1024,
+	eLPVFlagCascadeWeighted = 2048,
 };
 
 enum LPVGeometrySource
@@ -107,6 +110,8 @@ enum class LPVStaticBindingPoints
 	eGvRsm,          // RWStructuredBuffer<float>          C * N^3 * 4
 	eFrameInfo,      // RWStructuredBuffer<LPVFrameInfo>   1
 	eInstanceSize,   // RWStructuredBuffer<float>          instance count, world size of each instance
+	eVoxelData_SSLLP,
+	eVoxelData2_SSLLP,
 	eDepthImage,
 	eGridDebugData,  
 };
@@ -139,6 +144,12 @@ struct LPVDebugPushConstant {
 	int gridDataType;
 	int showSHType;
 	int iterationCount;
+};
+
+struct VoxelData_SSLLP {
+	float4 mean_WorldPos;
+	float4 mean2_WorldPos;
+	float4 mean_normal;
 };
 
 NAMESPACE_SHADERIO_END()

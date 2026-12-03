@@ -131,6 +131,8 @@ LPVRenderer::LPVRenderer(pugi::xml_node& rendererNode)
 		debugCascadeId = (debugCascade[0] != '\0') && std::atoi(debugCascade) != 0;
 	if (const char* debugTransmit = std::getenv("LPV_DEBUG_TRANSMIT"))
 		debugTransmittance = (debugTransmit[0] != '\0') && std::atoi(debugTransmit) != 0;
+	if (const char* ssllpEnv = std::getenv("LPV_SSLLP"))
+		useSSLLP = (ssllpEnv[0] != '\0') && std::atoi(ssllpEnv) != 0;
 	if (const char* debugShEnv = std::getenv("LPV_DEBUG_SH"))
 		debugSH = (debugShEnv[0] != '\0') && std::atoi(debugShEnv) != 0;
 	if (const char* noShadow = std::getenv("LPV_NO_SHADOW"))
@@ -171,7 +173,7 @@ void LPVRenderer::clean()
 {
 	VkDevice device = Application::app->getDevice();
 
-	for (VkShaderEXT* shader : { &shaderGBuffer, &shaderRsmInject, &shaderGvMerge, &shaderPropagate, &shaderGather,
+	for (VkShaderEXT* shader : { &shaderGBuffer, &shaderRsmInject, &shaderVoxelMerge, &shaderPropagate, &shaderGather,
 		&shaderCreateDepthImage, &shaderShowGBuffer, &shaderShowGrid_vertex, &shaderShowGrid_fragment, &shaderShowRSM,
 		&shaderShowSH_vertex, &shaderShowSH_fragment, &shaderInjectGrid, &shaderPrintSH })
 	{
@@ -270,6 +272,7 @@ void LPVRenderer::preRender()
 	pushConstant.lightIndex       = 0;
 	pushConstant.time             = scene.time;
 	pushConstant.gatherOcclusion  = gatherOcclusionEnabled ? gatherOcclusion : 0.0f;
+	pushConstant.SSLLP            = useSSLLP ? 1 : 0;
 	pushConstant.cascadeBlendCells = cascadeBlendCells;
 	pushConstant.iterationCount    = iterationCount;
 
@@ -303,6 +306,7 @@ void LPVRenderer::updateDataPerFrame(VkCommandBuffer cmd) {
 		(debugCascadeId ? uint32_t(shaderio::LPVFlags::eLPVFlagDebugCascadeId) : 0u) |
 		(debugTransmittance ? uint32_t(shaderio::LPVFlags::eLPVFlagDebugTransmittance) : 0u) |
 		(debugSH ? uint32_t(shaderio::LPVFlags::eLPVFlagDebugSH) : 0u) |
+		(cascadeWeightedAverage ? uint32_t(shaderio::LPVFlags::eLPVFlagCascadeWeighted) : 0u) |
 		(skipDirectShadow ? uint32_t(shaderio::LPVFlags::eLPVFlagNoShadow) : 0u));
 
 	const size_t uploadCount = std::min<size_t>(instanceSizes.size(), 12288);
@@ -358,7 +362,7 @@ void LPVRenderer::render(VkCommandBuffer* cmdPtr){
 	runRsmInjectionPass(cmd);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-	runGvMergePass(cmd);
+	runVoxelMergePass(cmd);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
 
 	runPropagationPasses(cmd);
@@ -451,7 +455,26 @@ int LPVRenderer::debugGridResolution() const
 	const int cascade = std::clamp(debugPushConstant.cascadeIndex, 0, std::max(cascadeCount - 1, 0));
 	return cascadeResolution[cascade];
 }
-
+double LPVRenderer::volumeMegabytes() const
+{
+	double bytes = 0.0;
+	for (int cascade = 0; cascade < std::max(cascadeCount, 1); ++cascade)
+	{
+		const double n = double(cascadeResolution[cascade]);
+		bytes += 2.0 * n * n * n * LPV_VOXEL_FLOATS * sizeof(float);
+	}
+	return bytes / (1024.0 * 1024.0);
+}
+double LPVRenderer::geometryMegabytes() const
+{
+	double bytes = 0.0;
+	for (int cascade = 0; cascade < std::max(cascadeCount, 1); ++cascade)
+	{
+		const double n = double(cascadeResolution[cascade]) + 1.0;
+		bytes += 3.0 * n * n * n * LPV_GV_FLOATS * sizeof(float);
+	}
+	return bytes / (1024.0 * 1024.0);
+}
 uint32_t LPVRenderer::debugVoxelCount() const
 {
 	const uint32_t n = uint32_t(std::max(debugGridResolution(), 0));
@@ -501,6 +524,13 @@ void LPVRenderer::createResources(){
 		create(gvMergedBuffer[cascade], gvBytes, "gvMerged");
 		create(gvCameraBuffer[cascade], gvBytes, "gvCamera");
 		create(gvRsmBuffer[cascade], gvBytes, "gvRsm");
+
+		if (cascade < cascadeCount)
+		{
+			const VkDeviceSize ssllpBytes = voxelCount * sizeof(shaderio::VoxelData_SSLLP);
+			create(voxelDataBuffer_SSLLP[cascade], ssllpBytes, "voxelData_SSLLP");
+			create(voxelDataBuffer2_SSLLP[cascade], ssllpBytes, "voxelData2_SSLLP");
+		}
 	}
 	create(frameInfoBuffer, sizeof(shaderio::LPVFrameInfo), "frameInfo");
 	create(instanceSizeBuffer, VkDeviceSize(std::max<size_t>(instanceSizes.size(), 1)) * sizeof(float), "instanceSize");
@@ -541,7 +571,8 @@ void LPVRenderer::destroyResources()
 	for (int cascade = 0; cascade < LPV_MAX_CASCADES; ++cascade)
 	{
 		for (nvvk::Buffer* buffer : { &lpvVolumesBuffer[cascade], &lpvAccumBuffer[cascade], &gvMergedBuffer[cascade],
-		                              &gvCameraBuffer[cascade], &gvRsmBuffer[cascade] })
+		                              &gvCameraBuffer[cascade], &gvRsmBuffer[cascade], &voxelDataBuffer_SSLLP[cascade],
+		                              &voxelDataBuffer2_SSLLP[cascade] })
 		{
 			if (buffer->buffer != VK_NULL_HANDLE)
 				Application::allocator.destroyBuffer(*buffer);
@@ -557,6 +588,10 @@ void LPVRenderer::clearVolumes(VkCommandBuffer cmd){
 		vkCmdFillBuffer(cmd, lpvVolumesBuffer[cascade].buffer, 0, VK_WHOLE_SIZE, 0u);
 		vkCmdFillBuffer(cmd, gvCameraBuffer[cascade].buffer, 0, VK_WHOLE_SIZE, 0u);
 		vkCmdFillBuffer(cmd, gvRsmBuffer[cascade].buffer, 0, VK_WHOLE_SIZE, 0u);
+		if (voxelDataBuffer_SSLLP[cascade].buffer != VK_NULL_HANDLE)
+			vkCmdFillBuffer(cmd, voxelDataBuffer_SSLLP[cascade].buffer, 0, VK_WHOLE_SIZE, 0u);
+		if (voxelDataBuffer2_SSLLP[cascade].buffer != VK_NULL_HANDLE)
+			vkCmdFillBuffer(cmd, voxelDataBuffer2_SSLLP[cascade].buffer, 0, VK_WHOLE_SIZE, 0u);
 	}
 	vkCmdFillBuffer(cmd, gridDataBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
 }
@@ -588,7 +623,8 @@ void LPVRenderer::createDescriptorSetLayout(){
 	const uint32_t cascadeBufferBindings[] = {
 		(uint32_t)shaderio::LPVStaticBindingPoints::eLPVVolumes, (uint32_t)shaderio::LPVStaticBindingPoints::eLPVAccum,
 		(uint32_t)shaderio::LPVStaticBindingPoints::eGvMerged,   (uint32_t)shaderio::LPVStaticBindingPoints::eGvCamera,
-		(uint32_t)shaderio::LPVStaticBindingPoints::eGvRsm,
+		(uint32_t)shaderio::LPVStaticBindingPoints::eGvRsm,     (uint32_t)shaderio::LPVStaticBindingPoints::eVoxelData_SSLLP,
+		(uint32_t)shaderio::LPVStaticBindingPoints::eVoxelData2_SSLLP,
 	};
 	for (uint32_t binding : cascadeBufferBindings)
 	{
@@ -635,14 +671,19 @@ void LPVRenderer::createDescriptorSet(){
 	appendBuffer(shaderio::LPVStaticBindingPoints::ePixelData, pixelDataBuffer);
 
 	auto appendBufferArray = [&](shaderio::LPVStaticBindingPoints binding, const std::array<nvvk::Buffer, LPV_MAX_CASCADES>& buffers) {
+		std::array<nvvk::Buffer, LPV_MAX_CASCADES> padded = buffers;
+		for (int cascade = std::max(cascadeCount, 1); cascade < LPV_MAX_CASCADES; ++cascade)
+			padded[cascade] = buffers[0];
 		VkWriteDescriptorSet writeSet = staticDescPack.makeWrite((uint32_t)binding, 0, 0, LPV_MAX_CASCADES);
-		write.append(writeSet, buffers.data());
+		write.append(writeSet, padded.data());
 	};
 	appendBufferArray(shaderio::LPVStaticBindingPoints::eLPVVolumes, lpvVolumesBuffer);
 	appendBufferArray(shaderio::LPVStaticBindingPoints::eLPVAccum, lpvAccumBuffer);
 	appendBufferArray(shaderio::LPVStaticBindingPoints::eGvMerged, gvMergedBuffer);
 	appendBufferArray(shaderio::LPVStaticBindingPoints::eGvCamera, gvCameraBuffer);
 	appendBufferArray(shaderio::LPVStaticBindingPoints::eGvRsm, gvRsmBuffer);
+	appendBufferArray(shaderio::LPVStaticBindingPoints::eVoxelData_SSLLP, voxelDataBuffer_SSLLP);
+	appendBufferArray(shaderio::LPVStaticBindingPoints::eVoxelData2_SSLLP, voxelDataBuffer2_SSLLP);
 	appendBuffer(shaderio::LPVStaticBindingPoints::eFrameInfo, frameInfoBuffer);
 	appendBuffer(shaderio::LPVStaticBindingPoints::eInstanceSize, instanceSizeBuffer);
 	appendBuffer(shaderio::LPVStaticBindingPoints::eGridDebugData, gridDataBuffer);
@@ -712,8 +753,8 @@ void LPVRenderer::compileAndCreateShaders(){
 	passesCode = FzbRenderer::compileSlangShader(shaderPath / "RSM.slang", {});
 	createShader(shaderRsmInject, passesCode, "lpvRsmInjectMain");
 
-	passesCode = FzbRenderer::compileSlangShader(shaderPath / "GvMerge.slang", {});
-	createShader(shaderGvMerge, passesCode, "lpvGvMergeMain");
+	passesCode = FzbRenderer::compileSlangShader(shaderPath / "LpvVoxelMerge.slang", {});
+	createShader(shaderVoxelMerge, passesCode, "lpvVoxelMergeMain");
 
 	passesCode = FzbRenderer::compileSlangShader(shaderPath / "Propagate.slang", {});
 	createShader(shaderPropagate, passesCode, "lpvPropagateMain");
@@ -893,16 +934,15 @@ void LPVRenderer::runRsmInjectionPass(VkCommandBuffer cmd)
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	}
 }
-void LPVRenderer::runGvMergePass(VkCommandBuffer cmd)
-{
+void LPVRenderer::runVoxelMergePass(VkCommandBuffer cmd){
 	NVVK_DBG_SCOPE(cmd);
 	for (int cascade = 0; cascade < cascadeCount; ++cascade)
 	{
-		const uint32_t resolution = uint32_t(cascadeResolution[cascade]) + 1u;
+		const uint32_t resolution = uint32_t(cascadeResolution[cascade]) + (useSSLLP ? 0u : 1u);
 		const uint32_t groupCount = (resolution + LPV_VOXEL_THREADGROUP - 1) / LPV_VOXEL_THREADGROUP;
 		pushConstant.cascadeIndex = cascade;
 		vkCmdPushConstants2(cmd, &pushInfo);
-		dispatchCompute(cmd, shaderGvMerge, groupCount, groupCount, groupCount);
+		dispatchCompute(cmd, shaderVoxelMerge, groupCount, groupCount, groupCount);
 	}
 }
 void LPVRenderer::runPropagationPasses(VkCommandBuffer cmd){
@@ -964,6 +1004,9 @@ void LPVRenderer::tonemapping(VkCommandBuffer cmd) {
 void LPVRenderer::rebuildVolumes()
 {
 	vkDeviceWaitIdle(Application::app->getDevice());
+	sceneBoundsValid = false;
+	tlasBuilt        = false;
+	updateSceneBounds();
 	updateCascadeLayout();
 	destroyResources();
 	createResources();
@@ -1061,8 +1104,11 @@ void LPVRenderer::loadParams()
 				iterationCount = std::clamp(std::stoi(value), 0, LPV_MAX_ITERATIONS);
 			else if (key == "cascadeBlendCells")
 				cascadeBlendCells = std::clamp(std::stoi(value), 1, 8);
-			else if (key == "baseCellSize")
-				baseCellSize = std::clamp(std::stof(value), 0.0f, 1024.0f);
+			else if (key == "cascadeWeightedAverage")
+				cascadeWeightedAverage = toBool(value);
+			else if (key == "useSSLLP")
+				useSSLLP = toBool(value);
+
 			else if (key == "useOcclusion")
 				useOcclusion = toBool(value);
 			else if (key == "gatherOcclusion")
@@ -1152,11 +1198,19 @@ void LPVRenderer::uiRender(){
 			ImGui::TextDisabled("Cascades: %d x %d^3 = %d voxels", cascadeCount, gridResolution, cascadeCount * gridResolution * gridResolution * gridResolution);
 			ImGui::TextDisabled("Iterations: %d (0 = injection only, no propagation), virtual RSM: %d^2 per light", iterationCount, rsmResolution);
 
-			uiModified |= ImGui::Checkbox("Fuzzy occlusion", &useOcclusion);
-			uiModified |= ImGui::Checkbox("Gather occlusion", &gatherOcclusionEnabled);
-			if (gatherOcclusionEnabled)
-				uiModified |= ImGui::SliderFloat("Gather strength", &gatherOcclusion, 0.0f, 1.0f, "%.2f");
-			uiModified |= ImGui::Checkbox("Fuzzy occlusion Two Face", (bool*)&pushConstant.occTwoFace);
+			uiModified |= ImGui::Checkbox("SSLLP (screen space leak prevention)", &useSSLLP);
+			if (useSSLLP)
+			{
+				ImGui::TextDisabled("Geometry volume (GV) occlusion is disabled while SSLLP is on.");
+			}
+			else
+			{
+				uiModified |= ImGui::Checkbox("Fuzzy occlusion", &useOcclusion);
+				uiModified |= ImGui::Checkbox("Gather occlusion", &gatherOcclusionEnabled);
+				if (gatherOcclusionEnabled)
+					uiModified |= ImGui::SliderFloat("Gather strength", &gatherOcclusion, 0.0f, 1.0f, "%.2f");
+				uiModified |= ImGui::Checkbox("Fuzzy occlusion Two Face", (bool*)&pushConstant.occTwoFace);
+			}
 			uiModified |= ImGui::Checkbox("Derivative dampening", &useDampening);
 			uiModified |= ImGui::Checkbox("Show Directional Light", &showDirectLight);
 			uiModified |= ImGui::Checkbox("Trilinear gather", &useTrilinearSample);
@@ -1169,6 +1223,7 @@ void LPVRenderer::uiRender(){
 
 			uiModified |= ImGui::SliderInt("Cascade count", &cascadeCount, 1, LPV_MAX_CASCADES);
 			uiModified |= ImGui::SliderInt("Base resolution", &baseResolution, 8, 64);
+			uiModified |= ImGui::Checkbox("Weighted cascade blend", &cascadeWeightedAverage);
 			baseResolution = std::max(LPV_VOXEL_THREADGROUP, (baseResolution / LPV_VOXEL_THREADGROUP) * LPV_VOXEL_THREADGROUP);
 
 			if (cascadeCount != oldCascadeCount || baseResolution != oldBaseResolution)
@@ -1198,8 +1253,7 @@ void LPVRenderer::uiRender(){
 
 		ImGui::SeparatorText("Diagnostics");
 		ImGui::TextDisabled("Buffers: volumes %.1f MB, geometry %.1f MB",
-		                    double(2 * volumeFloatCount() * sizeof(float)) / (1024.0 * 1024.0),
-		                    double(3 * VkDeviceSize(cascadeCount) * VkDeviceSize(gridResolution) * gridResolution * gridResolution * LPV_GV_FLOATS * sizeof(float)) / (1024.0 * 1024.0));
+		                    volumeMegabytes(), geometryMegabytes());
 	}
 	ImGui::End();
 

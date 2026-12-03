@@ -108,7 +108,7 @@ PSout fragmentMain(VSout input) {
 
         out.color0 = { intensityR, intensityG, intensityB, 1.0f };
         out.color0 = abs(out.color0);
-        out.color0 = all(out.color0.xyz == 0.0f) ? float4(10.0f, 0.0f, 0.0f, 1.0f) : out.color0;
+        out.color0 = all(out.color0.xyz <= 0.001f) ? float4(10.0f, 0.0f, 0.0f, 1.0f) : out.color0;
     }
 
     return out;

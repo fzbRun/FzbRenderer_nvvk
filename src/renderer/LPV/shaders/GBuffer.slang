@@ -47,8 +47,8 @@ void LPV_MakePayload(inout CallablePayload payload, LPVHit hit, float3 outgoing,
 }
 //---------------------------------------------------------------------------------------------
 [numthreads(LPV_PIXEL_THREADGROUP_X, LPV_PIXEL_THREADGROUP_Y, 1)]
-[shader("compute")] 
-void lpvGBufferMain(uint2 threadIndex: SV_DispatchThreadID){
+[shader("compute")]
+void lpvGBufferMain(uint2 threadIndex: SV_DispatchThreadID, uint2 groupThreadIndex: SV_GroupThreadID){
     if (any(threadIndex >= pushConst.screenSize)) return;
 
     SceneInfo sceneInfo = pushConst.sceneInfoAddress[0];
@@ -98,20 +98,39 @@ void lpvGBufferMain(uint2 threadIndex: SV_DispatchThreadID){
     data.specular = float4(specular, 0.0);
     pixelData[pixelIndex] = data;
 
-    /* Blocking potential of the camera surfel (paper section 3.2). One pixel covers an area
-       perpendicular to the *view ray*; dividing by the observation cosine |n.v| undoes that
-       projection and yields the true area of the surface patch, which is what the blocking potential
-       needs (the projected footprint would be wrong by |n.v|). The clamp bounds the magnification at
-       grazing angles (~87 degrees). */
-    float distance = max(hit.distance, 1e-4);
-    float3 viewDir = normalize(hit.position - sceneInfo.cameraPosition);
-    float cosView = max(abs(dot(normal, viewDir)), 0.05);
-    float pixelFootprint = distance * distance * LPV_PixelSolidAngle(threadIndex);
-    float surfelArea = pixelFootprint / cosView;
-
     int cascadeCount = LPV_CascadeCount();
-    for (int cascade = 0; cascade < cascadeCount; ++cascade)
-        LPV_InjectBlocking(LPVGeometrySource::eLPVGeometryFromCamera, cascade, hit.position, normal, surfelArea);
+    float3 worldPos = hit.position;
+    for (int cascade = 0; cascade < cascadeCount; ++cascade) {
+        if (pushConst.SSLLP == 1) {
+            float cellSize = LPV_CascadeCellSize(cascade);
+            //worldPos -= normal * 0.5f * cellSize;
+            float3 worldPos2 = worldPos * worldPos;
+            int3 voxelIndex = int3((worldPos - LPV_CascadeOrigin(cascade)) / cellSize);
+            int voxelResolution = LPV_CascadeResolution(cascade);
+            int voxelIndexU = voxelIndex.x + voxelIndex.y * voxelResolution + voxelIndex.z * voxelResolution * voxelResolution;
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_WorldPos.x, worldPos.x);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_WorldPos.y, worldPos.y);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_WorldPos.z, worldPos.z);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_WorldPos.w, 1);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean2_WorldPos.x, worldPos2.x);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean2_WorldPos.y, worldPos2.y);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean2_WorldPos.z, worldPos2.z);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean2_WorldPos.w, 1);
+
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_normal.x, normal.x);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_normal.y, normal.y);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_normal.z, normal.z);
+            InterlockedAdd<float>(voxelData_SSLLP[cascade][voxelIndexU].mean_normal.w, 1);
+        } else {
+            float distance = max(hit.distance, 1e-4);
+            float3 viewDir = normalize(hit.position - sceneInfo.cameraPosition);
+            float cosView = max(abs(dot(normal, viewDir)), 0.05);
+            float pixelFootprint = distance * distance * LPV_PixelSolidAngle(threadIndex);
+            float surfelArea = pixelFootprint / cosView;
+
+            LPV_InjectBlocking(LPVGeometrySource::eLPVGeometryFromCamera, cascade, worldPos, normal, surfelArea);
+        }
+    }
 }
 #endif
 //---------------------------------------------------------------------------------------------

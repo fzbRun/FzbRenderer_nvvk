@@ -66,12 +66,14 @@ private:
 	VkDeviceSize volumeFloatCount() const;
 	int          debugGridResolution() const;
 	uint32_t     debugVoxelCount() const;
+	double       volumeMegabytes() const;
+	double       geometryMegabytes() const;
 	void         logDebugViewCounts() const;
 
 	// passes
 	void runGBufferPass(VkCommandBuffer cmd);
 	void runRsmInjectionPass(VkCommandBuffer cmd);
-	void runGvMergePass(VkCommandBuffer cmd);
+	void runVoxelMergePass(VkCommandBuffer cmd);
 	void runPropagationPasses(VkCommandBuffer cmd);
 	void runGatherPass(VkCommandBuffer cmd);
 	void tonemapping(VkCommandBuffer cmd);
@@ -89,9 +91,11 @@ private:
 	// (the 5 exit-face decomposition of paper 3.3 is not a parameter: it is the scheme)
 	float baseCellSize = 0.25f;    // world size of a cell of the finest cascade, <= 0 selects it
 	bool  useOcclusion = true;
-	bool  gatherOcclusionEnabled = true;
+	bool  useSSLLP = false;
+	bool  cascadeWeightedAverage = false;
+	bool  gatherOcclusionEnabled = false;
 	float gatherOcclusion = 1.0f;
-	bool  useDampening = true;
+	bool  useDampening = false;
 	bool  showDirectLight = true;    // comparison toggle: off drops the direct term from the image
 	bool  useTrilinearSample = true; // gather: trilinear lookup of the accumulated volume, off = nearest cell
 	bool  skipDirectShadow = false;  // debug: LPV_NO_SHADOW=1 disables the direct shadow ray
@@ -114,6 +118,8 @@ private:
 	std::array<nvvk::Buffer, LPV_MAX_CASCADES> gvRsmBuffer{};
 	nvvk::Buffer frameInfoBuffer{};
 	nvvk::Buffer instanceSizeBuffer{};  // paper 4.1: world space bounding box size per instance
+	std::array<nvvk::Buffer, LPV_MAX_CASCADES> voxelDataBuffer_SSLLP{};
+	std::array<nvvk::Buffer, LPV_MAX_CASCADES> voxelDataBuffer2_SSLLP{};
 
 	// per instance bounding box size, uploaded every frame (see LPV_ObjectSize in the shaders)
 	std::vector<float> instanceSizes;
@@ -127,7 +133,7 @@ private:
 	// shader objects
 	VkShaderEXT shaderGBuffer{};
 	VkShaderEXT shaderRsmInject{};
-	VkShaderEXT shaderGvMerge{};
+	VkShaderEXT shaderVoxelMerge{};
 	VkShaderEXT shaderPropagate{};
 	VkShaderEXT shaderGather{};
 

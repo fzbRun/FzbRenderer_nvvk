@@ -33,7 +33,9 @@
 [[vk::binding(LPVStaticBindingPoints::eFrameInfo)]] RWStructuredBuffer<LPVFrameInfo> frameInfo;
 [[vk::binding(LPVStaticBindingPoints::eInstanceSize)]] RWStructuredBuffer<float> instanceSize;
 [[vk::binding(LPVStaticBindingPoints::eDepthImage)]] RWTexture2D<float>     depthImage;
-[[vk::binding(LPVStaticBindingPoints::eGridDebugData)]] RWStructuredBuffer<GridDebugInfo, ScalarDataLayout>     gridDebugData;
+[[vk::binding(LPVStaticBindingPoints::eGridDebugData)]] RWStructuredBuffer<GridDebugInfo, ScalarDataLayout> gridDebugData;
+[[vk::binding(LPVStaticBindingPoints::eVoxelData_SSLLP)]] RWStructuredBuffer<VoxelData_SSLLP, ScalarDataLayout> voxelData_SSLLP[LPV_MAX_CASCADES];
+[[vk::binding(LPVStaticBindingPoints::eVoxelData2_SSLLP)]] RWStructuredBuffer<VoxelData_SSLLP, ScalarDataLayout> voxelData2_SSLLP[LPV_MAX_CASCADES];
 
 /* Paper 4.1: "if the size of an object (determined using its bounding box) is smaller than the cell
    size of a grid, we do not create VPLs from this object by not rendering it to the RSM. This is to

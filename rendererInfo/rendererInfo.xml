@@ -8,15 +8,14 @@
 		<useNEE value = "false" />
 		<spp value = "1" />
 		<LPV>
-			<cascades value = "3" />
+			<cascades value = "1" />
 			<!-- 1..4 层嵌套网格，随相机移动并按格对齐 -->
-			<resolution value = "16" />
+			<resolution value = "32" />
 			<!-- 每层网格分辨率 N（N^3 个格子），必须是 8 的倍数 -->
 			<rsmResolution value = "256" />
 			<!-- 每盏灯虚拟 RSM 的分辨率，等于注入的 VPL 数量上限 -->
-			<iterations value = "16" />
+			<iterations value = "8" />
 			<!-- 光传播迭代次数（论文 3.3：级联下 8 次）；0 = 只注入不传播，用来看注入本身 -->
-			<cellSize value = "0" />
 			<!-- 最细层的格子边长（米）；填 0 则按场景包围盒自动取值（约 场景直径 / N） -->
 			<useOcclusion value = "true" />
 			<useDampening value = "false" />

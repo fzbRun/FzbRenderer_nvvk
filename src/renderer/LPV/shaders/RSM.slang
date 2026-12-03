@@ -54,6 +54,33 @@ bool LPV_RsmTexel(int2 texel, int lightIndex, int rsmResolution, out float3 flux
     return true;
 }
 #ifndef LPV_DEBUG
+int3 getVoxelIndex(int cascade, inout float3 pos, float3 normal) {
+    float cellSize = LPV_CascadeCellSize(cascade);
+    float3 gridStartPos = LPV_CascadeOrigin(cascade);
+    if (pushConst.SSLLP == 0) {
+        float3 injectionPosition = pos + normal * 0.5f * cellSize;
+        int3 voxelIndex = int3((injectionPosition - gridStartPos) / cellSize);
+        return voxelIndex;
+    }
+
+    int3 voxelIndex = int3((pos - gridStartPos) / cellSize);
+    int voxelResolution = LPV_CascadeResolution(cascade);
+    int voxelIndexU = voxelIndex.x + voxelIndex.y * voxelResolution + voxelIndex.z * voxelResolution * voxelResolution;
+    VoxelData_SSLLP voxelData = voxelData_SSLLP[cascade][voxelIndexU];
+
+    float4 mean_WorldPos = voxelData.mean_WorldPos;
+    if (mean_WorldPos.w == 0.0f) return voxelIndex;
+    float3 meanPos = mean_WorldPos.xyz / mean_WorldPos.w;
+    float3 meanNormal = voxelData.mean_normal.xyz / voxelData.mean_normal.w;
+
+    AABB voxelAABB = { gridStartPos + float3(voxelIndex) * cellSize, gridStartPos + float3(voxelIndex + 1) * cellSize };
+    float3 offsetPos = getAABBPoint(voxelAABB, meanPos, normal) - normalize(meanNormal) * (0.1f * cellSize);
+    float3 offsetDistance = offsetPos - meanPos;
+    float3 injectionPosition = offsetDistance + pos;
+    pos = injectionPosition;
+    return clamp(int3((injectionPosition - gridStartPos) / cellSize), 0, voxelResolution - 1);
+}
+
 [numthreads(LPV_RSM_THREADGROUP_X, LPV_RSM_THREADGROUP_Y, 1)]
 [shader("compute")] 
 void lpvRsmInjectMain(uint2 threadIndex: SV_DispatchThreadID){
@@ -71,10 +98,32 @@ void lpvRsmInjectMain(uint2 threadIndex: SV_DispatchThreadID){
         float cellSize = LPV_CascadeCellSize(cascade);
         if (LPV_ObjectSize(hit.instanceIndex) < cellSize) continue;
 
-        float3 injectionPosition = hit.position + hit.normal * 0.5f * cellSize;
-        int3 voxelIndex = int3((injectionPosition - LPV_CascadeOrigin(cascade)) / cellSize);
+        float3 worldPos = hit.position;
+        int3 voxelIndex = getVoxelIndex(cascade, worldPos, hit.normal);
         LPV_AtomicAddVolumeSH(0, cascade, voxelIndex, LPV_MakeSH(flux.x * lobe, flux.y * lobe, flux.z * lobe));
-        LPV_InjectBlocking(LPVGeometrySource::eLPVGeometryFromRsm, cascade, hit.position, hit.normal, surfelArea);
+        if(pushConst.SSLLP == 0) LPV_InjectBlocking(LPVGeometrySource::eLPVGeometryFromRsm, cascade, hit.position, hit.normal, surfelArea);
+        else {
+            float cellSize = LPV_CascadeCellSize(cascade);
+            float3 worldPos = hit.position;
+            float3 normal = hit.normal;
+
+            float3 worldPos2 = worldPos * worldPos;
+            int voxelResolution = LPV_CascadeResolution(cascade);
+            int voxelIndexU = voxelIndex.x + voxelIndex.y * voxelResolution + voxelIndex.z * voxelResolution * voxelResolution;
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_WorldPos.x, worldPos.x);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_WorldPos.y, worldPos.y);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_WorldPos.z, worldPos.z);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_WorldPos.w, 1);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean2_WorldPos.x, worldPos2.x);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean2_WorldPos.y, worldPos2.y);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean2_WorldPos.z, worldPos2.z);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean2_WorldPos.w, 1);
+
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_normal.x, normal.x);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_normal.y, normal.y);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_normal.z, normal.z);
+            InterlockedAdd<float>(voxelData2_SSLLP[cascade][voxelIndexU].mean_normal.w, 1);
+        }
     }
 }
 #endif
