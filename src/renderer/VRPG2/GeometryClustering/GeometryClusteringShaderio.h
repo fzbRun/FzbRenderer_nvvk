@@ -26,13 +26,15 @@ struct GeometryClusteringPushConstant_VRPG {
 
 	SceneInfo* sceneInfoAddress;
 
-	float clusteringThreshold;
+	float clusteringThreshold;        // far / loose threshold (>= clusteringFarDistanceRatio)
+	float clusteringThresholdNear;    // near / strict threshold (<= clusteringNearDistanceRatio)
+	float clusteringNearDistanceRatio;
+	float clusteringFarDistanceRatio;
+	int   clusteringAdaptive;         // 0: use clusteringThreshold for every node
+	float clusteringNearMaxAngle;     // radians: near node may stop splitting below this angular size
+	float clusteringFarMaxAngle;      // radians: far node may stop splitting below this angular size
 
-	float4x4 padding1;
-	float4x4 padding2;
-	float4 padding3;
-	float4 padding4;
-	float2 padding5;
+	float4 padding1;
 };
 
 struct GeometryClusteringDebugPushConstant_VRPG {

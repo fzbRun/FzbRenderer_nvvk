@@ -58,6 +58,24 @@ private:	void createSource();
 	shaderio::GeometryClusteringPushConstant_VRPG pushConstant{};
 	VkPushConstantsInfo pushInfo;
 
+	// Distance adaptive clustering: remember the camera position the current clustering was built
+	// with, so clustering is only rebuilt after the camera moved far enough (see
+	// clusteringRebuildEpsilonRatio).
+	shaderio::float3 lastClusterCameraPosition{ 0.0f };
+	bool             hasLastClusterCameraPosition = false;
+	// Adaptive strictness ramp in [0,1]: 0 = clusteringThreshold (far/loose, old behavior),
+	// 1 = clusteringThresholdNear. It is ramped up while the cluster count stays below the budget
+	// and backed off when the count gets close to ClusterMaxCount_VRPG.
+	float adaptiveStrictnessScale = 0.0f;
+
+#ifndef NDEBUG
+	// Debug only: host visible copy of GlobalInfo_VRPG2::ClusterCount, used to log the cluster
+	// count / budget headroom after a rebuild. The copy is recorded at the end of render() and
+	// read back on the next updateDataPerFrame().
+	nvvk::Buffer clusterCountReadbackBuffer;
+	bool         clusterCountReadbackPending = false;
+#endif
+
 	bool showOctree = false;
 	bool showSVO = false;
 	shaderio::GeometryClusteringDebugPushConstant_VRPG debugPushConstant;

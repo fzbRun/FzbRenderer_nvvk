@@ -3,7 +3,7 @@
 	<resolution width = "1280" height = "720" />
 	<sceneXML path = "veach-ajar-2" />	<!--simpleTest bearBox veach-ajar-dynamic  veach-ajar-2  veach-mis staircase_change staircase-dynamic dining-room veach-bidir yanYun ReSTIR_Test_Scene-->
 
-	<renderer type = "LPV">  <!--LPV VRPG VXPG FzbPathGuiding NPMPathGuiding PathTracing PathTracing_KPCNNDenoising VolumetricFog StochasticLightcuts ReSTIR_GI Deferred  Mesh  NeuralTextureCompression ZhiHuCode-->
+	<renderer type = "VRPG2">  <!--LPV VRPG VXPG FzbPathGuiding NPMPathGuiding PathTracing PathTracing_KPCNNDenoising VolumetricFog StochasticLightcuts ReSTIR_GI Deferred  Mesh  NeuralTextureCompression ZhiHuCode-->
 		<maxDepth value = "4" />
 		<useNEE value = "false" />
 		<spp value = "1" />
@@ -43,6 +43,22 @@
 			<GeometryClustering>
 				<clusteringThreshold value="0.75" />
 				<clusteringTopLayer value="3" />
+				<!-- 距离自适应聚类（默认开启，设为 false 关闭）：
+				     近处严格（切得更细）、远处宽松（合并更多）。
+				     [clusteringThresholdNear] 近端相似度阈值（越接近 1 越严格）；
+				     [clusteringThreshold]    远端阈值（保持原行为用 0.75）；
+				     [near/farDistanceRatio]  以场景对角线为单位的距离区间；
+				     [near/farMaxAngleDeg]    允许停止切分的屏幕空间角尺寸上限（度）：
+				                              近处小 => 切得更细，远处大 => 更粗；
+				     [rebuildEpsilonRatio]    相机移动超过该比例（场景对角线）才重建聚类。
+				<clusteringAdaptive value="true" />
+				<clusteringThresholdNear value="0.9" />
+				<clusteringNearDistanceRatio value="0.02" />
+				<clusteringFarDistanceRatio value="0.35" />
+				<clusteringRebuildEpsilonRatio value="0.02" />
+				<clusteringNearMaxAngleDeg value="1.0" />
+				<clusteringFarMaxAngleDeg value="30.0" />
+				-->
 			</GeometryClustering>
 			<LightInjection>
 				<sampleCountPerVoxel value = "32" />

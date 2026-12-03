@@ -172,9 +172,40 @@ void computeMain_Clustering1(uint threadIndex: SV_DispatchThreadID, uint groupTh
             float surfaceFill = clamp(surfaceAreaSum / max(mergeSurfaceArea, 1e-8f), 0.0f, 1.0f);
 
             float score = clamp(minNormalCos, 0.0f, 1.0f) * surfaceFill;
+
+            // Distance adaptive threshold: strict close to the camera (split more), loose far
+            // away (merge more). Distances are ratios of the scene diagonal so the settings are
+            // scene independent.
+            float3 cameraPos = pushConst.sceneInfoAddress[0].cameraPosition;
+            float3 sceneExtent = pushConst.voxelSize.xyz * pushConst.VGBStartPos_Size.w;
+            float  sceneDiagonal = length(sceneExtent);
+            float  nearDistance = pushConst.clusteringNearDistanceRatio * sceneDiagonal;
+            float  farDistance = pushConst.clusteringFarDistanceRatio * sceneDiagonal;
+            float3 closestPoint = clamp(cameraPos, mergeAABB.minimum, mergeAABB.maximum);
+            float  clusterDistance = length(cameraPos - closestPoint);
+            float  distanceBlend = clamp((clusterDistance - nearDistance) / max(farDistance - nearDistance, 1e-4f), 0.0f, 1.0f);
+            float  mergeThreshold = pushConst.clusteringAdaptive != 0
+                                  ? lerp(pushConst.clusteringThresholdNear, pushConst.clusteringThreshold, distanceBlend)
+                                  : pushConst.clusteringThreshold;
+
+            bool similar = score >= clamp(mergeThreshold, 0.0f, 1.0f);
+
+            // Screen-space footprint limit: a node may only stop splitting (become a cluster)
+            // when its angular size is small enough. The allowed angle grows with the camera
+            // distance, so clusters are fine close to the camera and coarse far away. With
+            // adaptive clustering disabled this test is a no-op (old behaviour).
+            float layerDiff = float(int(pushConst.octreeMaxLayer) - int(pushConst.currentLayer) + 1);
+            float3 voxelSize = pushConst.voxelSize.xyz;
+            float nodeSizeWorld = max(voxelSize.x, max(voxelSize.y, voxelSize.z)) * exp2(layerDiff);
+            float nodeAngularSize = nodeSizeWorld / max(clusterDistance, 1e-4f);
+            float allowedAngle = pushConst.clusteringAdaptive != 0
+                               ? lerp(pushConst.clusteringNearMaxAngle, pushConst.clusteringFarMaxAngle, distanceBlend)
+                               : 1e9f;
+            bool smallEnough = nodeAngularSize <= allowedAngle;
+
             // Keep fillRate as pure surface coverage for the next layer.
             nodeData.fillRate = surfaceFill;
-            indivisible = score >= pushConst.clusteringThreshold;
+            indivisible = similar && smallEnough;
 
             nodeData.indivisible = indivisible;
             nodeData.aabb = mergeAABB;

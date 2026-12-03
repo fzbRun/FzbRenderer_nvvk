@@ -6,7 +6,11 @@ NAMESPACE_SHADERIO_BEGIN()
 
 //------------------------------------------------------------
 #define MAX_OCTREE_LAYER_VRPG2 8
-#define ClusterMaxCount_VRPG 4000
+// Upper bound for the number of G clusters (SVO entries). It sizes the SVO / nearby cluster
+// buffers and all RIS candidate tables. Distance adaptive clustering can produce more clusters
+// near the camera, so the bound is generous (2x the old 4000) and the cluster count is logged in
+// Debug builds to keep an eye on the headroom.
+#define ClusterMaxCount_VRPG 8192
 
 #define OCTREE_CLUSTER_TOP_LAYER_VRPG 3
 static const uint OctreeLayerNodeCount_VRPG2[MAX_OCTREE_LAYER_VRPG2] = { 6, 48, 384, 3072, 24576, 196608, 1572864 };

@@ -10,6 +10,8 @@
 #include "feature/PathTracing/shaderio.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
+#include <algorithm>
 
 using namespace FzbRenderer;
 
@@ -23,6 +25,28 @@ GeometryClustering_VRPG::GeometryClustering_VRPG(pugi::xml_node& featureNode) {
 	if (pugi::xml_node clusteringTopLayerNode = featureNode.child("clusteringTopLayer"))
 		VRPG2Renderer::setting.geometryClusteringTopLayer = std::stoi(clusteringTopLayerNode.attribute("value").value());
 	else VRPG2Renderer::setting.geometryClusteringTopLayer = 3;
+
+	// Distance adaptive clustering (near: strict, far: loose)
+	if (pugi::xml_node node = featureNode.child("clusteringAdaptive"))
+		VRPG2Renderer::setting.clusteringAdaptive = node.attribute("value").as_bool();
+	if (pugi::xml_node node = featureNode.child("clusteringThresholdNear"))
+		VRPG2Renderer::setting.clusteringThresholdNear = std::stof(node.attribute("value").value());
+	else VRPG2Renderer::setting.clusteringThresholdNear = 0.9f;
+	if (pugi::xml_node node = featureNode.child("clusteringNearDistanceRatio"))
+		VRPG2Renderer::setting.clusteringNearDistanceRatio = std::stof(node.attribute("value").value());
+	else VRPG2Renderer::setting.clusteringNearDistanceRatio = 0.02f;
+	if (pugi::xml_node node = featureNode.child("clusteringFarDistanceRatio"))
+		VRPG2Renderer::setting.clusteringFarDistanceRatio = std::stof(node.attribute("value").value());
+	else VRPG2Renderer::setting.clusteringFarDistanceRatio = 0.35f;
+	if (pugi::xml_node node = featureNode.child("clusteringRebuildEpsilonRatio"))
+		VRPG2Renderer::setting.clusteringRebuildEpsilonRatio = std::stof(node.attribute("value").value());
+	else VRPG2Renderer::setting.clusteringRebuildEpsilonRatio = 0.02f;
+	if (pugi::xml_node node = featureNode.child("clusteringNearMaxAngleDeg"))
+		VRPG2Renderer::setting.clusteringNearMaxAngleDeg = std::stof(node.attribute("value").value());
+	else VRPG2Renderer::setting.clusteringNearMaxAngleDeg = 1.0f;
+	if (pugi::xml_node node = featureNode.child("clusteringFarMaxAngleDeg"))
+		VRPG2Renderer::setting.clusteringFarMaxAngleDeg = std::stof(node.attribute("value").value());
+	else VRPG2Renderer::setting.clusteringFarMaxAngleDeg = 30.0f;
 }
 
 void GeometryClustering_VRPG::init() {
@@ -52,6 +76,10 @@ void GeometryClustering_VRPG::clean() {
 	scene.clean();
 
 	Application::allocator.destroyBuffer(clusteringGlobalInfoBuffer);
+
+#ifndef NDEBUG
+	Application::allocator.destroyBuffer(clusterCountReadbackBuffer);
+#endif
 
 	Application::allocator.destroyBuffer(clusterBlockInfoBuffer);
 	Application::allocator.destroyBuffer(hasDataClusterBlockIndexBuffer);
@@ -94,9 +122,34 @@ void GeometryClustering_VRPG::uiRender() {
 
 	if (ImGui::CollapsingHeader(std::string("Geometry Clustering ").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
 		ImGui::SeparatorText("Geometry Clustering");
-		bool thresholdChange = ImGui::SliderFloat("clusteringThreshold", &VRPG2Renderer::setting.clusteringThreshold, 0.0f, 1.0f, "%.3f");
-		UIModified |= thresholdChange;
-		VRPG2Renderer::setting.clusteringChange |= thresholdChange;
+		bool clusteringSettingsChange = ImGui::SliderFloat("clusteringThreshold", &VRPG2Renderer::setting.clusteringThreshold, 0.0f, 1.0f, "%.3f");
+		clusteringSettingsChange |= ImGui::Checkbox("clusteringAdaptive", &VRPG2Renderer::setting.clusteringAdaptive);
+		if (VRPG2Renderer::setting.clusteringAdaptive) {
+			ImGui::Indent();
+			const float sceneDiagonal = glm::length(VRPG2Renderer::setting.voxelSize * float(VRPG2Renderer::setting.voxelGridResolution));
+			clusteringSettingsChange |= ImGui::SliderFloat("clusteringThresholdNear", &VRPG2Renderer::setting.clusteringThresholdNear, 0.0f, 1.0f, "%.3f");
+			clusteringSettingsChange |= ImGui::SliderFloat("nearDistanceRatio", &VRPG2Renderer::setting.clusteringNearDistanceRatio, 0.0f, 1.0f, "%.3f");
+			clusteringSettingsChange |= ImGui::SliderFloat("farDistanceRatio", &VRPG2Renderer::setting.clusteringFarDistanceRatio, 0.0f, 1.0f, "%.3f");
+			clusteringSettingsChange |= ImGui::SliderFloat("rebuildEpsilonRatio", &VRPG2Renderer::setting.clusteringRebuildEpsilonRatio, 0.0f, 0.5f, "%.4f");
+			clusteringSettingsChange |= ImGui::SliderFloat("nearMaxAngleDeg", &VRPG2Renderer::setting.clusteringNearMaxAngleDeg, 0.05f, 15.0f, "%.2f deg");
+			clusteringSettingsChange |= ImGui::SliderFloat("farMaxAngleDeg", &VRPG2Renderer::setting.clusteringFarMaxAngleDeg, 0.05f, 30.0f, "%.2f deg");
+			ImGui::TextDisabled("near %.2f m, far %.2f m, rebuild %.2f m (scene diagonal %.2f m)",
+				VRPG2Renderer::setting.clusteringNearDistanceRatio * sceneDiagonal,
+				VRPG2Renderer::setting.clusteringFarDistanceRatio * sceneDiagonal,
+				VRPG2Renderer::setting.clusteringRebuildEpsilonRatio * sceneDiagonal, sceneDiagonal);
+			ImGui::Unindent();
+		}
+		UIModified |= clusteringSettingsChange;
+		if (clusteringSettingsChange) {
+			// Restart the adaptive strictness ramp from the known safe far threshold and rebuild the
+			// light chain as well (LightInjection reads the geometry cluster data at lightOctreeDepth).
+			adaptiveStrictnessScale = 0.0f;
+#ifndef NDEBUG
+			clusterCountReadbackPending = false;
+#endif
+			VRPG2Renderer::setting.clusteringChange = true;
+			VRPG2Renderer::setting.lightChange = true;
+		}
 #ifndef NDEBUG
 		uint32_t geometryShowLayerCount = pushConstant.octreeMaxLayer - VRPG2Renderer::setting.geometryClusteringTopLayer + 1;
 		std::vector<std::string> layerMapNames(geometryShowLayerCount);
@@ -189,11 +242,83 @@ void GeometryClustering_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 	pushConstant.VGBStartPos_Size = glm::vec4(VRPG2Renderer::setting.voxelGridStartPos, VRPG2Renderer::setting.voxelGridResolution);
 	pushConstant.voxelSize = glm::vec4(VRPG2Renderer::setting.voxelSize, 1.0f);
 
-	pushConstant.clusteringThreshold = VRPG2Renderer::setting.clusteringThreshold;
+	// Distance adaptive clustering: interpolate between the far (loose) and the near (strict)
+	// threshold. The near end is scaled by adaptiveStrictnessScale, which is ramped by the
+	// cluster count feedback below so the strictness never runs into the ClusterMaxCount_VRPG
+	// budget.
+	const float farThreshold = VRPG2Renderer::setting.clusteringThreshold;
+	const float nearThresholdUser = VRPG2Renderer::setting.clusteringThresholdNear;
+	pushConstant.clusteringThreshold = farThreshold;
+	pushConstant.clusteringThresholdNear = farThreshold + adaptiveStrictnessScale * (nearThresholdUser - farThreshold);
+	pushConstant.clusteringNearDistanceRatio = VRPG2Renderer::setting.clusteringNearDistanceRatio;
+	pushConstant.clusteringFarDistanceRatio = VRPG2Renderer::setting.clusteringFarDistanceRatio;
+	pushConstant.clusteringAdaptive = VRPG2Renderer::setting.clusteringAdaptive ? 1 : 0;
+	// Screen-space footprint limit (radians). The near limit is scaled by the same adaptive
+	// strictness ramp as the threshold: scale 0 = far limit everywhere (old behaviour), scale 1 =
+	// fully strict near the camera.
+	const float farMaxAngle = glm::radians(VRPG2Renderer::setting.clusteringFarMaxAngleDeg);
+	const float nearMaxAngleUser = glm::radians(VRPG2Renderer::setting.clusteringNearMaxAngleDeg);
+	pushConstant.clusteringNearMaxAngle = farMaxAngle + adaptiveStrictnessScale * (nearMaxAngleUser - farMaxAngle);
+	pushConstant.clusteringFarMaxAngle = farMaxAngle;
 
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 
+	const shaderio::float3& cameraPosition = Application::sceneResource.sceneInfo.cameraPosition;
+	const float sceneDiagonal = glm::length(VRPG2Renderer::setting.voxelSize * float(VRPG2Renderer::setting.voxelGridResolution));
+
+	// The merge threshold depends on the distance to the camera, so a moving camera invalidates
+	// the clustering. LightInjection reads the geometry cluster data at lightOctreeDepth, which
+	// means the light chain has to be rebuilt together with the clustering.
+	if (VRPG2Renderer::setting.clusteringAdaptive) {
+		const float rebuildEpsilon = VRPG2Renderer::setting.clusteringRebuildEpsilonRatio * sceneDiagonal;
+		if (!hasLastClusterCameraPosition || glm::length(cameraPosition - lastClusterCameraPosition) > rebuildEpsilon) {
+			VRPG2Renderer::setting.clusteringChange = true;
+			VRPG2Renderer::setting.lightChange = true;
+		}
+	}
+
+#ifndef NDEBUG
+	// Cluster count feedback for the adaptive strictness ramp: the count was copied to a host
+	// visible buffer at the end of the last clustering rebuild.
+	if (clusterCountReadbackPending && clusterCountReadbackBuffer.mapping != nullptr) {
+		clusterCountReadbackPending = false;
+		Application::allocator.autoInvalidateBuffer(clusterCountReadbackBuffer);
+		const uint32_t clusterCount = *reinterpret_cast<const uint32_t*>(clusterCountReadbackBuffer.mapping);
+		const uint32_t clusterCap = ClusterMaxCount_VRPG;
+
+		bool rampNeedsRebuild = false;
+		if (clusterCount == 0) {
+			LOGW("VRPG2 GeometryClustering: ClusterCount is 0, the cluster budget (%u) was exceeded. Disabling adaptive strictness.\n", clusterCap);
+			adaptiveStrictnessScale = 0.0f;
+			rampNeedsRebuild = true;
+		} else if (adaptiveStrictnessScale > 0.0f && clusterCount > uint32_t(0.9f * float(clusterCap))) {
+			adaptiveStrictnessScale = std::max(0.0f, adaptiveStrictnessScale * 0.5f);
+			LOGW("VRPG2 GeometryClustering: ClusterCount %u is close to the cap %u, adaptive strictness scale -> %.2f\n",
+				clusterCount, clusterCap, adaptiveStrictnessScale);
+			rampNeedsRebuild = true;
+		} else if (VRPG2Renderer::setting.clusteringAdaptive && adaptiveStrictnessScale < 1.0f && clusterCount < uint32_t(0.7f * float(clusterCap))) {
+			adaptiveStrictnessScale = std::min(1.0f, adaptiveStrictnessScale + 0.25f);
+			LOGI("VRPG2 GeometryClustering: ClusterCount %u / %u, adaptive strictness scale -> %.2f\n",
+				clusterCount, clusterCap, adaptiveStrictnessScale);
+			rampNeedsRebuild = true;
+		}
+
+		if (rampNeedsRebuild) {
+			VRPG2Renderer::setting.clusteringChange = true;
+			VRPG2Renderer::setting.lightChange = true;
+		}
+	}
+#else
+	// Release has no cluster count readback: use the requested strictness directly instead of
+	// ramping it. The ClusterMaxCount_VRPG buffer bound and the overflow guard still apply.
+	adaptiveStrictnessScale = VRPG2Renderer::setting.clusteringAdaptive ? 1.0f : 0.0f;
+#endif
+
 	VRPG2Renderer::setting.clusteringChange |= VRPG2Renderer::setting.geometryChange;
+	if (VRPG2Renderer::setting.clusteringChange) {
+		lastClusterCameraPosition = cameraPosition;
+		hasLastClusterCameraPosition = true;
+	}
 }
 void GeometryClustering_VRPG::render(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd, "GeometryClustering_render");
@@ -222,6 +347,18 @@ void GeometryClustering_VRPG::render(VkCommandBuffer cmd) {
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	getNearbyClusterInfo(cmd);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+#ifndef NDEBUG
+	// Copy ClusterCount to the host visible buffer; it is read back in updateDataPerFrame of the
+	// next frame (the frame serialization in Application::onRender guarantees the copy finished).
+	if (clusterCountReadbackBuffer.buffer != VK_NULL_HANDLE) {
+		const VkBufferCopy region{ .srcOffset = offsetof(shaderio::GlobalInfo_VRPG2, ClusterCount), .dstOffset = 0, .size = sizeof(uint32_t) };
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+		vkCmdCopyBuffer(cmd, VRPG2Renderer::source.globalInfoBuffer.buffer, clusterCountReadbackBuffer.buffer, 1, &region);
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		clusterCountReadbackPending = true;
+	}
+#endif
 }
 void GeometryClustering_VRPG::postProcess(VkCommandBuffer cmd) {
 #ifndef NDEBUG
@@ -298,6 +435,17 @@ void GeometryClustering_VRPG::createSource() {
 			VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT);
 		NVVK_DBG_NAME(clusteringGlobalInfoBuffer.buffer);
 	}
+
+#ifndef NDEBUG
+	// Host visible destination for the cluster count readback used by the adaptive clustering
+	// feedback (see updateDataPerFrame / render).
+	{
+		allocator->createBuffer(clusterCountReadbackBuffer, sizeof(uint32_t), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+			VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+			VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+		NVVK_DBG_NAME(clusterCountReadbackBuffer.buffer);
+	}
+#endif
 	//------------------------------------------------------------CreateOctree-----------------------------------------------------------------------------
 	{
 		bufferSize = uint32_t(pow(8, octreeMaxLayer)) * 6 / 8 * sizeof(shaderio::ClusterBlockInfo);

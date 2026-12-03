@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "./VRPG2Shaderio.h"
 #include "renderer/PathTracingRenderer/hard/PathTracingRenderer.h"
@@ -36,7 +36,21 @@ struct VRPGSetting {
 
 	//GeometryClustering
 	bool clusteringChange = false;
-	float clusteringThreshold = 0.75f;
+	// Distance adaptive clustering: the merge threshold is interpolated between the strict value
+	// (near the camera) and clusteringThreshold (far away). Distances are ratios of the scene
+	// diagonal so the settings do not have to be retuned per scene.
+	bool  clusteringAdaptive = true;
+	float clusteringThreshold = 0.75f;        // far / loose threshold
+	float clusteringThresholdNear = 0.9f;     // near / strict threshold
+	float clusteringNearDistanceRatio = 0.02f;
+	float clusteringFarDistanceRatio = 0.35f;
+	float clusteringRebuildEpsilonRatio = 0.02f;
+	// Screen-space footprint limit (angular size, in degrees): a node may only stop splitting when
+	// its angular size is below this value. Small near the camera => finer clusters; large far away
+	// => coarser clusters. This is what actually makes the near/far difference visible (the
+	// similarity score alone is mostly saturated close to 1).
+	float clusteringNearMaxAngleDeg = 1.0f;
+	float clusteringFarMaxAngleDeg = 30.0f;
 	int geometryOctreeDepth;
 	int geometryClusteringTopLayer = 3;
 
