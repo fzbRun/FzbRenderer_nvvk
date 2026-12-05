@@ -7,7 +7,6 @@
 #include <bit>
 #include <nvvk/default_structs.hpp>
 #include <nvgui/property_editor.hpp>
-#include "renderer/FzbPathGuidingRenderer/RasterVoxelization/RasterVoxelization_FzbPG.h"
 
 using namespace FzbRenderer;
 
@@ -141,7 +140,7 @@ void Octree::preRender() {
 	pushConstant.VGBStartPos_Size = glm::vec4(setting.VGBStartPos, setting.VGBSize);
 	pushConstant.frameIndex = Application::frameIndex;
 	pushConstant.clusteringLevel = setting.clusteringLevel;
-	pushConstant.normalIndex = RasterVoxelization_FzbPG::normalIndex;
+	pushConstant.normalIndex = 0;
 #endif
 }
 void Octree::render(VkCommandBuffer cmd) {

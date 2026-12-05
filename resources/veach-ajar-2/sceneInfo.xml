@@ -343,6 +343,7 @@
 			<materialRef id = "Pot3BSDF" />
 		</instance>
 
+		<!--
 		<instance id="Light">
 			<transform name="to_world">
 				<translate value ="0, 0, 0" />
@@ -352,6 +353,7 @@
 			<meshRef id="custom" type="plane" />
 			<materialRef id="LightBSDF"/>
 		</instance>
+		-->
 	</instances>
 
 	<lights>
@@ -365,11 +367,13 @@
 			<direction value="1.0, -0.133, -1.0" />
 		</light>
 
+		<!--
 		<light type="area" id="Light">
 			<emissive value = "1.0, 1.0, 1.0" />
 			<intensity value = "100.0" />
 			<SphericalRectangleSample value="true" />
 			<instanceRef id="Light"/>
 		</light>
+		-->
 	</lights>
 </scene>

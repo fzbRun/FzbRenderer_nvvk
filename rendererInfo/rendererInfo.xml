@@ -1,9 +1,9 @@
 <rendererInfo>
-	<name value = "VRPG2" />
+	<name value = "VRPG" />
 	<resolution width = "1280" height = "720" />
 	<sceneXML path = "veach-ajar-2" />	<!--simpleTest bearBox veach-ajar-dynamic  veach-ajar-2  veach-mis staircase_change staircase-dynamic dining-room veach-bidir yanYun ReSTIR_Test_Scene-->
 
-	<renderer type = "VRPG2">  <!--LPV VRPG VXPG FzbPathGuiding NPMPathGuiding PathTracing PathTracing_KPCNNDenoising VolumetricFog StochasticLightcuts ReSTIR_GI Deferred  Mesh  NeuralTextureCompression ZhiHuCode-->
+	<renderer type = "VRPG">  <!--LPV VRPG VXPG NPMPathGuiding PathTracing PathTracing_KPCNNDenoising VolumetricFog StochasticLightcuts ReSTIR_GI Deferred  Mesh  NeuralTextureCompression ZhiHuCode-->
 		<maxDepth value = "4" />
 		<useNEE value = "false" />
 		<spp value = "1" />
@@ -23,17 +23,6 @@
 			<!-- 在第 n 帧把 tonemap 后的结果存成 exe 目录下的 lpv_snapshot.png（-1 关闭） -->
 			<!-- 其余量（半格偏移、5 个出口面、2/s 距离假设、级联两级插值）都由论文固定，不再暴露为参数 -->
 		</LPV>
-
-		<RasterVoxelization>
-			<resolution value = "1024, 1024" />
-			<voxelCount value="32" />
-		</RasterVoxelization>
-		<LightVGB>
-			<resolution value = "256, 256" />
-			<!-- Must be a power of two. 16 is cheaper; 32 gives the E-tree
-			     the same spatial detail as the previous upsampled version. -->
-			<voxelCount value="16" />
-		</LightVGB>
 
 		<VRPG>
 			<GeometryInjection>
@@ -68,7 +57,7 @@
 				<!-- 光树叶层复用几何体素层：不额外配置分辨率，深度取 geometryOctreeDepth -->
 			</LightClustering>
 			<RIS>
-				<!-- 候选选择策略是编译期宏：src/renderer/VRPG2/RIS/RISShaderio.h
+				<!-- 候选选择策略是编译期宏：src/renderer/VRPG/RIS/RISShaderio.h
 				     VRPG_Candidate_Samples_SampleMode = 1 (bounded pool light cut, M = 32)
 				                                     = 0 (greedy relative error cut, M = 64) -->
 			</RIS>
