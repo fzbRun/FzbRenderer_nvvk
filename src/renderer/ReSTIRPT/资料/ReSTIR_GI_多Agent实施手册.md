@@ -1,0 +1,989 @@
+# ReSTIR GI 多 Agent 实施手册
+
+> **这是系列第三份文档，三份分工不要搞混：**
+>
+> | 文档 | 回答的问题 |
+> |---|---|
+> | [ReSTIR_PT_资料整理.md](ReSTIR_PT_资料整理.md) | **理论**：RIS/GRIS 为什么对、公式怎么推、MIS 权重怎么来 |
+> | [ReSTIR_工程落地指南.md](ReSTIR_工程落地指南.md) | **工程**：这个仓库里代码长什么样、数据布局、pass 图、API、已知缺陷 |
+> | **本文** | **怎么组织多个 agent 把它一步步做出来** |
+>
+> 本文只写"怎么干"，不重复理论与代码细节；遇到公式查第一份，遇到 API 查第二份。
+
+> **记号差异（跨文档阅读必看）**：理论文档用 $c$ 表示**置信度**、$c_{cap}$ 表示其上界，用 $M$ 表示**本轮候选数**；工程指南与本文沿用 ReSTIR 的历史写法，统一用 $M$（受 $M_{cap}$ 限制）。这是**同一个量的两种命名传统，不是三个量**。看到老代码里的 `M` 时先判断它指哪一个——判据：**合并时无条件相加的是置信度**。
+
+---
+
+## 0 一分钟上手
+
+**你要做的事**：在 `FzbRenderer_nvvk` 里实现 **ReSTIR GI**（ReSTIR PT 留到下一轮）。做法是组织 1 个 orchestrator（你自己）+ 4 个 worker agent，按 6 个里程碑推进。
+
+**你现在只需要记住这五条**：
+
+1. **任意时刻只有一个 agent 写代码**（coder），其余都是只读。这是硬规则，不是建议。
+2. **每个里程碑结束必须过一次"机器判定"**（编译 / 出图 / 日志 / 像素差），不通过不进下一个。
+3. **C++ 与 Slang 的共享结构体是唯一真相**，两边必须同时改；改完必须重新编译并出图，否则一定漂移。
+4. **改 shader 先删 `.spv`**；编译失败不会中断程序，只会静默用旧/空 module。
+5. **不碰 GBK 文件**（`Renderer.cpp` 除外，且只改 4 行 ASCII）。
+
+**执行顺序**：
+
+```
+Phase 0  并行侦察   → spec-guard 出 SPEC.md，你出 STATUS.md
+Phase 1  M0 编码     → coder
+Phase 2  M0 验证     → verifier   ← gate，不过就回 Phase 1
+Phase 3  M0 审查     → reviewer
+         ... 对 M1..M5 重复 Phase 1-3 ...
+Phase 4  收尾        → 你（orchestrator）做 diff 集成评审
+```
+
+**目标代码位置**（本手册的默认假设，见 §11.1 的替代方案）：
+
+```
+src/renderer/ReSTIRGI2/            ← 新建，全 UTF-8
+    ReSTIR_GI2.h / .cpp
+    ReSTIR_GI2Shaderio.h
+    shaders/ReSTIR_GI2.slang
+    shaders/createGBuffers.slang
+```
+
+注册类型名 `ReSTIR_GI2`。**现有 `src/renderer/ReSTIRGI/` 保持不动**，用作同场景 A/B 对照——**但只在 `ReSTIR_Test_Scene` 上有效**：现有实现把 9×9 面光与墙面 AABB 硬编码在代码里（工程指南附录 D1），换场景它渲的是错的东西，不能当基线。
+
+---
+
+## 1 任务画像与失败模式
+
+这一节解释**为什么**要这样分工。你有 6 个具体的坑，每个坑对应后面一个机制。
+
+| # | 失败模式 | 典型症状 | 对应机制 |
+|---|---|---|---|
+| F1 | **上下文被吃掉** | coder 读了构建日志 + 三个大文件后，开始"忘记"前面的结构体定义，写出来的字段名对不上 | 验证交给 **verifier**（独立上下文）；coder 只做增量构建，不读全量日志 |
+| F2 | **C++/Slang 结构体漂移** | 参数怎么调都没反应；或画面随机乱闪；`M` 热图恒为 0 | **单写者** + `SPEC.md` 契约 + verifier 的"字段偏移核对"步骤 |
+| F3 | **理论写错** | 画面"看起来还行"但收敛到偏亮/偏暗；边缘出现亮暗梯度 | **spec-guard** 先出契约再编码，事后按契约审计 |
+| F4 | **GBK 文件被写坏** | 中文注释变乱码、编译报奇怪的语法错、`git diff` 整文件红 | **文件所有权矩阵** + 只读区；`Renderer.cpp` 只做 4 行机械编辑 |
+| F5 | **Slang 静默失败** | 改了 shader 完全没效果；或程序跑起来但画面全黑 | 验证清单强制查 `Error compiling` / `VUID`，并确认 **stderr** 里目标 shader 的 `[SlangCompile]` 行；改 shader 前删 `.spv` |
+| F6 | **自己审自己** | coder 认为"我写对了"，其实是它理解错了理论 | 独立的 **reviewer** 只读评审，按 `SPEC.md` 逐条对照 |
+
+**还有一条 F7：跳过验证直接往下写。** 这是最常见的死法——六个 pass 写完才发现第一个 pass 就错了，然后无法二分定位。机制：**gate 不过不许进下一个里程碑**，这是 orchestrator 的唯一硬权力。
+
+> **为什么不用 `workflow` 工具？** 因为这条任务链**高度串行**（共享头文件、串行构建、里程碑依赖）。`workflow` 适合"多份独立工作 fan-out 到很多 agent"，而这里任意并行写代码都会破坏 F2/F4。只有 Phase 0 的两个只读任务是可并行的，用普通 `subagent` 即可。
+
+---
+
+## 2 角色设计
+
+### 2.1 总表
+
+| 角色 | 读写权限 | 输入 | 产出 | 何时使用 |
+|---|---|---|---|---|
+| **orchestrator** | 可写（仅 `build/logs/restir_gi2/**`、`rendererInfo.xml`） | 本文 | `STATUS.md`、派单、最终集成 | 全程 |
+| **spec-guard** | **只读** | 理论 md、`doc13.txt` | `SPEC.md` + 2 次审计报告 | Phase 0；M1 前、M3 前各一次审计 |
+| **coder** | **唯一写者** | 工程 md、`SPEC.md`、`STATUS.md` | 目标目录代码 | 每个里程碑一次（**新上下文**） |
+| **verifier** | 只读（+写自己的报告） | exe、日志、快照 | `VERIFY_M<n>.md` | 每个里程碑一次 |
+| **reviewer** | **只读** | `git diff`、`SPEC.md` | `REVIEW_M<n>.md` | 每个里程碑一次（可与下轮 Phase 0 并行） |
+
+### 2.2 orchestrator（你）
+
+**职责**：唯一决策者。派单、维护 `STATUS.md`、控制 gate、最后做 diff 集成评审、必要时回退。
+
+**必须做的四件事**：
+1. 每次派单**只派一个里程碑**，并在 prompt 里写清"本里程碑**只做什么**、**不做什么**"。
+2. 每轮结束后**亲自看** `git status` 与 `git diff --stat`，确认 coder 没有越界改文件。
+3. 维护 `STATUS.md`（模板见 §4.2），它是 coder 的唯一进度真相。
+4. gate 不过时，**不要自己下场改代码**——把 `VERIFY_M<n>.md` 原样发给 coder 让它修。你自己改会让"谁改了什么"失去追溯。
+
+**绝对不要做**：替 coder 写生产代码、凭印象宣布"应该没问题了"、跳过一个里程碑。
+
+### 2.3 spec-guard（理论守门员）
+
+**职责**：把理论文档翻译成**代码级契约**，并在编码后审计代码是否违反契约。它是唯一有权说"你这个 MIS 写错了"的角色。
+
+**输入**（读这些，不要读别的）：
+- 理论 md §7（路径复用与 ReSTIR GI）、§6.2（Jacobian 的两条规则）、§8（GRIS，先读 §8.1–§8.4 即可）
+- `build/logs/restirpt_digest/doc13.txt` —— ReSTIR GI 2021 论文原文（核对公式用）
+
+**产出**：`build/logs/restir_gi2/SPEC.md`，逐条给：
+
+```
+符号 | 数学定义 | 代码里叫什么 | 量纲/单位 | 取值范围 | 不变量 | 常见错法 | 依据（论文 Eq 号）
+```
+
+必须覆盖的符号（缺一不可）：`p̂`、`p̂_{←i}`、`w_i`、`W`、`M`、`weightSum`、`m_i`、`|R|`、`J`、`cos`、`d`、`radiance`、`throughput`、`f`。
+
+**两次审计**（都只读）：
+- **审计 A（M1 后）**：蓄水池语义与归一化。重点：`weightSum` 的双重身份、`FinalizeGIResampling` 的分母、无效样本是 0 权重还是跳过。
+- **审计 B（M3 后）**：MIS 与 Jacobian。重点：`m_i` 用的是哪一族、几何项用的哪个接收点、`J` 的分子分母方向。
+
+**禁令**：不写代码、不改任何文件（除自己的 `SPEC.md` 与审计报告）。
+
+### 2.4 coder（唯一的写者）
+
+**职责**：按里程碑写代码。
+
+**每个里程碑都是一个新 coder 实例**（新上下文），输入固定四样：工程 md 的对应章节 + `SPEC.md` + `STATUS.md` + 你要它改的**具体文件清单**。
+
+**它必须遵守的输出纪律**（写进 prompt）：
+1. 先读要改的文件**再**改；改动用最小 diff。
+2. **C++ 与 Slang 共享结构体必须同一轮改完**，并在回复里列出"改了哪几个字段、两边是否一致"。
+3. 改完 `.slang` **必须删掉同名 `.spv`**。
+4. 自测构建（**用绝对路径，别依赖 cwd**）：`cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release --target FzbRenderer_nvvk`（增量）。构建失败自己修，最多 3 轮；仍失败就停下报告，不要硬改架构。
+5. **不碰**：`src/renderer/ReSTIRGI/**`、`src/main.cpp`、`src/common/**`、`third_party/**`、其它渲染器目录。
+6. `src/renderer/Renderer.cpp` 只在 M0 改一次（4 行），且**只插入 ASCII 文本**，改完立即构建确认没坏编码。
+
+**为什么每个里程碑换新 coder**：M0 到 M5 合计 2000+ 行代码，单实例上下文必然溢出，届时它会开始"忘记"结构体定义（F2）。用 `STATUS.md` 交接比让一个 agent 硬撑更稳。
+
+### 2.5 verifier（验证者）
+
+**职责**：只做"客观事实采集"，不做判断之外的修改。
+
+**固定动作**（每个里程碑都做）：
+1. **构建**（绝对路径）：`cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release --target FzbRenderer_nvvk`，记录是否成功。
+2. **清理缓存**：若本轮改过 `.slang`，删除对应 `.spv`。
+3. **运行**：设环境变量 `RESTIR_GI2_SAVE_FRAME=<帧号>`，启动 `_bin/Release/FzbRenderer_nvvk.exe`，等快照出现或超时 **90 s**，然后 `Stop-Process`。
+4. **看日志**：grep `Error compiling`、`VUID`、`ERROR`。任何一条命中即**失败**。`[SlangCompile]` 是正常编译进度行、且走 stderr 不进 `log_*.txt`，**不能**当失败条件。
+5. **看快照**：文件存在、尺寸对、非纯黑（平均亮度 > 阈值）。
+6. **比对**（M1 起）：与参考图算平均绝对差 / 相对亮度比。
+7. **写报告** `VERIFY_M<n>.md`：逐条判据 → PASS/FAIL + 证据（日志片段、数值）。
+
+**禁令**：不改 `src/`；不"顺手修一下"；FAIL 时只报告，不尝试修复。
+
+### 2.6 reviewer（评审者）
+
+**职责**：独立代码审查，按 `SPEC.md` 逐条对照 + 仓库约定。
+
+**输出格式**（沿用仓库审查规范）：
+```
+文件:行 | 触发条件 | 为什么现有代码会失败 | 建议改法 | 置信度 | 违反 SPEC 哪一条
+```
+
+**重点看**：理论违规（MIS 权重、Jacobian 方向、`weightSum` 语义）、GBK 越界改动、资源生命周期（buffer 重建/销毁）、描述符绑定与 shader 声明是否一致、`M` 记账。
+
+**禁令**：只读，不改代码。
+
+---
+
+## 3 权限与并发规则
+
+### 3.1 只读区 vs 可写区
+
+| 区 | 路径 | 谁能写 |
+|---|---|---|
+| **只读（任何人不得写）** | `src/renderer/ReSTIRGI/**`、`src/main.cpp`、`src/common/**`、`src/feature/**`（除 `PathTracing/shaders` 只读）、`third_party/**`、两份参考 md | 无人 |
+| **coder 独占** | `src/renderer/ReSTIRGI2/**` | coder |
+| **coder 一次性** | `src/renderer/Renderer.cpp`（M0 的 4 行） | coder |
+| **orchestrator 独占** | `rendererInfo/rendererInfo.xml`、`build/logs/restir_gi2/STATUS.md` | orchestrator |
+| **各自独占** | `SPEC.md` / `VERIFY_M*.md` / `REVIEW_M*.md` | 对应角色 |
+
+`rendererInfo.xml` 归 orchestrator 的原因：verifier 生成参考图时也要改它，如果 coder 也改就会打架。**所有 xml 改动由 orchestrator 统一做，并在完成后还原。**
+
+### 3.2 并发规则（四条）
+
+1. **写者唯一**：同一时刻只有 coder 能改 `src/`。spec-guard / verifier / reviewer 可与 coder **并行只读**（它们不会被写操作影响，因为读的文件此时不变）。
+2. **构建串行**：MSBuild 会锁 obj 目录。规则：coder 自测构建 → 回合结束 → verifier 才构建。**不要让两个 agent 同时跑 `cmake --build`。**
+3. **快照文件名唯一**：避免 verifier 读到上一轮的旧图。M0 只实现 `RESTIR_GI2_SAVE_FRAME`，输出名固定为 `restir_gi2_snapshot.png`（见 §8.1），所以每轮验证前由 verifier 先删除旧图（§8.2 就是这么做的）；以后若要保留多张，再用 `restir_gi2_snapshot_M3_a.png` 这类带后缀的名字。
+4. **交接物只替换不追加**：`STATUS.md` 每轮整篇重写（不追加历史），否则 coder 会读到过期信息。
+
+### 3.3 冲突检测（orchestrator 每轮必做）
+
+```powershell
+git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk status --short
+git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
+```
+
+判定：
+- 出现 `src/renderer/ReSTIRGI2/` 之外的新改动 → **coder 越界**，要求回退。
+- 出现 `M` 个文件的整文件 diff（而不是局部） → **可能写坏了编码**，立即检查。
+- `_bin/`、`build/` 出现改动 → 正常（构建产物），但**不要提交**。
+
+---
+
+## 4 交接物（4 个文件）
+
+统一放在 `build/logs/restir_gi2/`。它们的作用是**让新实例的 coder 在 30 秒内恢复上下文**。
+
+### 4.1 SPEC.md（spec-guard 产出）
+
+```markdown
+# ReSTIR GI 契约
+## 1 符号表
+| 符号 | 数学定义 | 代码变量 | 量纲 | 范围 | 不变量 | 常见错法 | 依据 |
+
+## 2 估计器
+（写清 out = ? 的完整式子，逐项标注每个量用哪个变量取）
+
+## 3 蓄水池语义
+weightSum 的两种身份分别对应哪个阶段；M 的三重身份；Finalize 的分母到底是什么。
+
+## 4 MIS
+本实现用哪一族（Talbot / uniform pairwise / defensive pairwise），给出 |R|=1 的化简式。
+
+## 5 Jacobian
+J 的公式、分子分母各是哪个接收点、正反向约定、无效判定。
+
+## 6 违规清单
+逐条列出"看到这样的代码就是写错了"的特征，供 reviewer 直接勾选。
+```
+
+### 4.2 STATUS.md（orchestrator 维护，每轮整篇重写）
+
+```markdown
+# 进度
+- 当前里程碑：M2（时间复用）
+- 已完成：M0 ✅ M1 ✅
+- 本轮目标：接上 temporal reuse pass
+- 已存在的文件与职责（一句话/个）：
+  - ReSTIR_GI2Shaderio.h：GIReservoir + PixelData + 绑定枚举
+  - ReSTIR_GI2.slang：入口 initialMain / temporalMain / spatialMain / shadeMain（目前只有前两个）
+  - ...
+- 关键决策（不要推翻）：
+  - reservoir 打包后 32 B，走 structured buffer
+  - 光列表用 areaLightsBuffer，数量在 push constant 里
+- 已知问题 / 待确认：
+  - ...
+- 下一轮不要做：不要动 shade 的 tone mapping；不要改 xml 参数名
+```
+
+### 4.3 VERIFY_M<n>.md（verifier 产出）
+
+```markdown
+# M<n> 验证
+| # | 判据 | 期望 | 实测 | 结论 |
+|---|---|---|---|---|
+| 1 | 增量构建 | 成功 | 成功 | PASS |
+| 2 | 日志无 Error compiling | 0 条 | 0 条 | PASS |
+| 3 | 快照存在且非黑 | 平均亮度 > 0.02 | 0.31 | PASS |
+| 4 | 与参考图相对亮度差 | < 2% | 5.4% | FAIL |
+## 证据
+（日志片段 / 数值 / 图片路径）
+## 结论
+FAIL —— 判据 4 不达标，疑似 p̂ 记账错误（参考 SPEC §2）
+```
+
+### 4.4 REVIEW_M<n>.md（reviewer 产出）
+
+```markdown
+# M<n> 代码评审
+## 结论
+通过 / 有条件通过 / 不通过
+## 问题
+| 严重度 | 文件:行 | 触发条件 | 为什么失败 | 建议改法 | 违反 SPEC | 置信度 |
+## 已确认正确的部分
+（避免下一轮重复审）
+```
+
+---
+
+## 5 编排时序
+
+### 5.1 全景
+
+> **Phase 0 的第 0 步（orchestrator 亲自做）**：先建交接物目录，否则并行派发的两个 agent 会抢着建、或写文件失败：
+> ```powershell
+> New-Item -ItemType Directory -Force -Path "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build\logs\restir_gi2" | Out-Null
+> ```
+
+```
+           ┌──────────────────────────────────────────────┐
+Phase 0    │ orchestrator: 建目录 + 建 STATUS.md            │
+           │ spec-guard:  出 SPEC.md      （可并行）        │
+           └───────────────────┬──────────────────────────┘
+                               ▼
+           ┌──────────────────────────────────────────────┐
+Phase 1    │ coder(M0): 写代码 + 自测增量构建               │
+           └───────────────────┬──────────────────────────┘
+                               ▼
+           ┌──────────────────────────────────────────────┐
+Phase 2    │ verifier: 构建 → 清理 .spv → 跑 → 日志 → 快照 │
+           │           → 写 VERIFY_M0.md                   │
+           └───────┬───────────────────────┬──────────────┘
+               FAIL│                    PASS│
+                   ▼                       ▼
+        ┌──────────────────┐   ┌──────────────────────────┐
+        │ send_message 回   │   │ reviewer: 读 diff + SPEC  │
+        │ 同一个 coder 修   │   │ → REVIEW_M0.md           │
+        └────────┬─────────┘   └───────┬──────────┬───────┘
+                 │                  高危│      无高危│
+                 └──────► Phase 1 ◄─────┘          ▼
+                                          ┌──────────────────┐
+                                          │ 更新 STATUS.md    │
+                                          │ 进入 M1（Phase 1）│
+                                          └──────────────────┘
+```
+
+### 5.2 每轮的 gate 定义
+
+| Gate | 判定者 | 通过条件 | 不过怎么办 |
+|---|---|---|---|
+| **G1 编译** | coder 自测 | `cmake --build` 返回 0 | coder 继续修（同一实例，最多 3 轮） |
+| **G2 可运行** | verifier | 进程能起、快照文件产生、日志无 `Error compiling` / `VUID` | 回 coder；**先查 `.spv` 与结构体对齐** |
+| **G3 判据达标** | verifier | `VERIFY_M<n>.md` 全 PASS | 见 §5.3 分流 |
+| **G4 评审通过** | reviewer | 无"高危"问题 | 回 coder 修，修完**重新走 G2/G3** |
+
+### 5.3 FAIL 分流决策树（重要）
+
+verifier 报 FAIL 时，**先判断是"实现错"还是"理解错"，再决定派给谁**：
+
+```
+FAIL
+├─ 编译不过 / 崩溃 / 全黑
+│    → 实现问题 → send_message 回同一个 coder
+│
+├─ 能出图，但数值/图像不达标
+│    ├─ 症状是"整体偏亮/偏暗/梯度/重复计数"
+│    │    → 可能理解错 → 先让 spec-guard 做一次短审计（只读）
+│    │      审计结论＝代码违反 SPEC → 回 coder 修
+│    │      审计结论＝SPEC 本身含糊 → 更新 SPEC.md，再回 coder
+│    │
+│    └─ 症状是"噪声大/收敛慢/firefly"
+│         → 通常是参数或方差问题 → 回 coder 调整，不必审计
+│
+└─ 判据本身测不出来（脚本/环境问题）
+     → verifier 自己修验证脚本，不惊动 coder
+```
+
+**关键原则**：不要因为"看起来差不多"就放过。ReSTIR 的典型 bug 是**收敛到错的地方**，而不是画面难看。§8.4 给了收敛测试的具体做法。
+
+### 5.4 同一实例 vs 新实例
+
+| 场景 | 做法 | 理由 |
+|---|---|---|
+| verifier 报 FAIL，需要小修 | `send_message` 给**同一个 coder** | 它已有代码上下文，省掉重读 |
+| 进入**下一个里程碑** | **新开 coder 实例** + `STATUS.md` | 防止上下文溢出导致 F2 |
+| coder 开始"重复读同一个文件""字段名前后不一致" | 立刻换新实例 | 上下文已经漂了 |
+| reviewer 报高危且涉及架构 | orchestrator 先更新 `STATUS.md` 的"关键决策"，再派新 coder | 避免新实例推翻已定决策 |
+
+### 5.5 时间预算（参考）
+
+| 阶段 | 单轮耗时 | 说明 |
+|---|---|---|
+| Phase 0（并行） | 10–20 min | 两个只读任务 |
+| Phase 1 编码 | 15–40 min | 取决于里程碑 |
+| Phase 2 验证 | 5–15 min | 构建占大头（增量构建通常 1–3 min） |
+| Phase 3 评审 | 10–20 min | 只读 |
+| **单个里程碑** | **40–90 min** | 含可能的 1–2 次返工 |
+
+6 个里程碑整体约 5–9 小时墙钟时间。**不要试图压缩验证环节**——那是唯一能防住"六个 pass 全错"的环节。
+
+---
+
+## 6 可直接复制的 prompt 模板
+
+以下是给 `subagent` 工具的 prompt。`<尖括号>` 是你要替换的变量。**每个模板都假定 agent 不共享你的上下文**，所以路径与约束必须写全。
+
+### 6.1 spec-guard（Phase 0，只读）
+
+```
+你是一名图形学理论审校者，只读不改任何文件。
+
+## 任务
+为「在 FzbRenderer_nvvk 中实现 ReSTIR GI」产出一份代码级契约 `SPEC.md`。
+
+## 必读（只读这些，不要读别的）
+1. C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\src\renderer\ReSTIRPT\资料\ReSTIR_PT_资料整理.md
+   —— 重点 §6.2（Jacobian 两条规则）、§7（路径复用与 ReSTIR GI）、§8.1–§8.4（GRIS 基础）
+2. C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build\logs\restirpt_digest\doc13.txt
+   —— ReSTIR GI 2021 论文原文抽取文本，核对公式用
+
+## 产出
+写文件：C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build\logs\restir_gi2\SPEC.md
+严格按以下六节，缺一不可：
+1. 符号表：符号 | 数学定义 | 代码变量 | 量纲/单位 | 范围 | 不变量 | 常见错法 | 依据(论文 Eq 号)
+   必须覆盖：p̂、p̂←i、w_i、W、M、weightSum、m_i、|R|、J、cos、d、radiance、throughput、f
+2. 估计器：out = ? 的完整式子，逐项标注用哪个变量取
+3. 蓄水池语义：weightSum 的两种身份各对应哪个阶段；M 的三重身份；Finalize 的分母是什么
+4. MIS：本实现建议用哪一族，给出 |R|=1 的化简式
+5. Jacobian：公式、分子分母各是哪个接收点、正反向约定、何时判无效
+6. 违规清单：逐条写"看到这样的代码就是错了"的可勾选特征（至少 12 条）
+
+## 硬性要求
+- 公式必须与论文一致；不一致的地方标注「待确认」并给出你看到的原文片段。
+- 不写代码，不改 `src/` 下任何文件，只写 SPEC.md。
+- 每条结论标出处（论文 Eq 号 或 理论 md 节号）。
+
+## 汇报
+说明：读了几页、共列了多少条不变量/违规项、哪些点拿不准。
+```
+
+### 6.2 coder（每个里程碑一次）
+
+```
+你是本次唯一可以写代码的 agent。请实现里程碑 M<n>。
+
+## 项目
+C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk —— Vulkan + Slang 渲染器（nvpro_core2）。
+构建：cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release --target FzbRenderer_nvvk
+产物：_bin/Release/FzbRenderer_nvvk.exe    日志：_bin/Release/log_FzbRenderer_nvvk.txt
+
+## 必读
+1. build\logs\restir_gi2\SPEC.md        ← 理论契约，必须严格遵守
+2. build\logs\restir_gi2\STATUS.md      ← 当前进度与已定决策，不要推翻
+3. src\renderer\ReSTIRPT\资料\ReSTIR_工程落地指南.md 的以下章节：
+   §2（基座 API）、§3（reservoir 布局）、§4（pass 图）、§5（场景数据），再按里程碑加读：
+   M1 加 §3.5（M 的语义）与 §11.1（模式开关）；M2 加 §7.2（GI Jacobian）、§9.2（邻域检验）；
+   M3 加 §8（MIS 三族）；M4 加 §7.3（拒绝/clamp）、§9.3（bias correction）；M5 加 §10（性能工程）
+4. 要改的文件本身（先读再改）
+
+## 本里程碑做什么
+<在此粘贴 §7 对应里程碑的「做什么」>
+
+## 本里程碑不做什么
+<在此粘贴「不做什么」>
+
+## 输出纪律（必须遵守）
+1. 最小 diff；不要顺手重构、不要改命名、不要动其它渲染器。
+2. **C++ 与 Slang 共享结构体必须同一轮改完**，并在汇报里列出改了哪些字段、两边是否一致。
+3. 改完 .slang 必须删除同名 .spv。
+4. 自测增量构建，失败自己修最多 3 轮；仍失败就停下报告，不要改架构。
+5. 绝不整文件重写 GBK 文件；`src/renderer/Renderer.cpp` 只允许插入 4 行 ASCII。
+6. 不碰：src/renderer/ReSTIRGI/**、src/main.cpp、src/common/**、third_party/**、其它 renderer 目录。
+
+## 汇报
+- 改了哪些文件（逐个列出，附一句话说明）
+- 共享结构体的两边一致性确认
+- 构建结果
+- 你拿不准的地方（写"待确认"，不要猜着写）
+```
+
+### 6.3 verifier（每个里程碑一次，只读）
+
+```
+你是验证者，只读。不要修改 src/ 下任何文件，不要"顺手修一下"。
+
+## 任务
+验证里程碑 M<n> 是否达到验收判据，产出 build\logs\restir_gi2\VERIFY_M<n>.md
+（项目根 = C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk；下文相对路径都相对它）
+
+## 固定流程
+1. 构建：cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release --target FzbRenderer_nvvk
+2. 若本轮改过 .slang：删除对应 .spv（与 .slang 同目录同名）
+3. 删除旧的快照文件，避免读到旧图
+4. 设环境变量 RESTIR_GI2_SAVE_FRAME=<帧号，通常 30>，
+   启动 _bin\Release\FzbRenderer_nvvk.exe，
+   轮询等待快照 png 出现（最多 90 秒），然后 Stop-Process 杀掉进程
+5. 读日志 _bin\Release\log_FzbRenderer_nvvk.txt：
+   grep `Error compiling`、`VUID`、`ERROR`；任何一条命中即为 FAIL
+   （`[SlangCompile]` 是正常编译进度行、且走 stderr 不进日志文件，不算 FAIL；
+     要确认它，需启动 exe 时把 stderr 重定向到文件）
+6. 检查快照：存在、尺寸 = `rendererInfo\rendererInfo.xml` 的 `<resolution>`（当前 1280×720）、平均亮度 > 0.02（非纯黑）
+7. <M1 起> 与参考图比较：用 PowerShell + System.Drawing 计算平均绝对差与相对亮度比
+8. <M2 起> 收敛测试：按 §8.4 对 N = 16/32/64/128/256 各跑一次（每轮重启 exe、用 `RESTIR_GI2_SAVE_FRAME` 指定帧），看 MSE 是否单调下降
+
+## 验收判据（逐条判 PASS/FAIL）
+<粘贴 §7 该里程碑的判据>
+
+## 报告格式
+| # | 判据 | 期望 | 实测 | 结论 |
++ 证据（日志片段、数值、图片路径）
++ 结论（PASS / FAIL + 一句话定位建议）
+
+## 禁令
+- 不改 src/
+- 不因为"差一点点"就判 PASS
+- FAIL 时不要尝试修复，只报告
+```
+
+### 6.4 reviewer（每个里程碑一次，只读）
+
+```
+你是独立代码评审者，只读，不改代码。
+
+## 任务
+评审里程碑 M<n> 的改动，产出 build\logs\restir_gi2\REVIEW_M<n>.md
+（项目根 = C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk；下文相对路径都相对它）
+
+## 必读
+1. build\logs\restir_gi2\SPEC.md（契约，逐条对照）
+2. `git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff` 与 `git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk status --short`
+3. src\renderer\ReSTIRPT\资料\ReSTIR_工程落地指南.md 的 §3（对齐）、§8（MIS）、附录 D（已知缺陷）
+
+## 重点检查
+- 理论违规：MIS 权重用的是哪一族、几何项用的哪个接收点、Jacobian 方向、weightSum 语义
+- C++ / Slang 结构体字段与偏移是否一致（逐字段核对）
+- 资源生命周期：buffer / image 的创建、重建、销毁是否配对
+- 描述符绑定号与 shader 里 [[vk::binding(N)]] 是否一致
+- 是否越界改了只读区（src/renderer/ReSTIRGI/**、main.cpp、common/**）
+- 是否整文件重写了 GBK 文件
+- M 的记账是否自洽（合并时 M 相加、cap 是否生效）
+
+## 输出格式（每条问题）
+文件:行 | 触发条件 | 为什么现有代码会失败 | 建议改法 | 违反 SPEC 哪一条 | 置信度
+不确定的标「待确认」，不要当事实上报。
+
+## 结论
+通过 / 有条件通过 / 不通过 + 最严重的 3 条
+```
+
+### 6.5 追问/返工模板（`send_message` 给已有实例）
+
+```
+验证没通过。报告在 build\logs\restir_gi2\VERIFY_M<n>.md，请只看"结论"与"证据"两部分。
+
+要求：
+1. 先复述你理解的失败原因（一句话），再动手。
+2. 只改与本问题相关的代码，不要顺手改别的。
+3. 改完自测增量构建，并说明"为什么这次会通过"。
+4. 如果判断问题出在 SPEC.md 本身（理论上理解错了），停下来告诉 orchestrator，不要自己改 SPEC。
+```
+
+---
+
+## 7 里程碑 M0–M5
+
+每个里程碑都按同一个骨架写：**目标 / 做什么 / 不做什么 / 验收判据 / 失败回退**。派单时把「做什么 / 不做什么 / 验收判据」三段原样贴进 coder 的 prompt。
+
+---
+
+### M0 骨架：能出图
+
+**目标**：一个最小可跑的 ReSTIR GI 渲染器——光栅速度 pass + 初始 GI 样本 pass + 着色 pass，光源从场景自动收集。此时**还没有任何复用**，数学上等价于"每帧 1 spp 的 NEE 直接光"，用来验证管线与数据流。
+
+**做什么**（全部在 `src/renderer/ReSTIRGI2/`）：
+1. `ReSTIR_GI2Shaderio.h`：`GIReservoir`（per SPEC §3）、`PixelData_ReSTIR_GI2`、`ReSTIR_GI2Constant`（≤256 B）、绑定枚举。
+2. `ReSTIR_GI2.h/.cpp`：继承 `PathTracingRenderer`，实现 `init/clean/uiRender/resize/preRender/render/createDescriptorSetLayout/createPipelineLayout/compileAndCreateShaders/createSourceData`。
+   - `createSourceData()`：**从场景自动收集发光实例**构建 `areaLightsBuffer`（不要硬编码 9×9，见工程指南 §5.1）；建 `pixelDataBuffer` / `pixelDataBuffer_lastFrame`。
+   - 描述符：set0 = 贴图 / 输出图 / `areaLights` / `pixelData` / `velocityImage` / `pixelData_lastFrame`；set1 = `eTlas_PT`（照 `ReSTIR_GI.cpp:311-366`）。
+3. `shaders/createGBuffers.slang`：光栅速度（照抄现有实现）。
+4. `shaders/ReSTIR_GI2.slang`：两个入口 `initialMain`（主光线 + BSDF 采样 + 第二跳 NEE → 建 reservoir）与 `shadeMain`（`out = emissive + radiance * W`）。
+5. **快照钩子**：`<saveFrame value="-1"/>` + 环境变量 `RESTIR_GI2_SAVE_FRAME` 覆盖，在指定帧 `vkDeviceWaitIdle` + `saveImageToFile`（照 `LPV.cpp:117-129, 289-296`）。
+6. **`useReservoir` 开关**（M0 就要有）：`<mode>` 参数，`0 = 直接 NEE 着色（不经 reservoir）`、`1 = 经 reservoir 着色`。两条路径用**同一个样本、同一个随机种子**，这样判据 4 才有可比的 baseline。这个开关之后一直保留，作为**工程指南 §11.1** 所述的 A/B 手段。
+7. 注册：`Renderer.cpp` 4 行（include / enum / map / switch）+ `rendererInfo.xml` 一个 `<ReSTIR_GI2>` 块（`spp` / `maxFrames` / `mode` / `saveFrame`；`spatialReuseRadius` 等空间复用参数留到 M3 再加）。
+
+**不做什么**：不做时间/空间复用、不做 Jacobian、不做 MIS 分族、不碰现有 `ReSTIRGI`、不做发光三角形采样、不加 `spatialReuseRadius` 之类还没用上的参数。
+
+**验收判据**：
+| # | 判据 | 期望 |
+|---|---|---|
+| 1 | 增量构建 | 成功 |
+| 2 | 日志 | 无 `Error compiling`、无 `VUID` |
+| 3 | 快照 | 存在、尺寸 = xml 的 `<resolution>`（当前 1280×720）、平均亮度 > 0.02 |
+| 4 | 与纯 NEE 等价 | 同一帧号、**分两次运行**（`mode=0` / `mode=1`）各取一张快照，`\|relLumDiff\|` < 2%。因为随机种子只依赖 `pixel + frame`，两次运行是确定可比的 |
+| 5 | `W` 的数量级 | 采样点 `W` 与 `1/p` 的相对差 < 1e-3（此阶段 reservoir 里只有 1 个 canonical 样本，必须严格相等） |
+
+**失败回退**：若第 4/5 条不达标，先查 `W` 是否真的等于 `1/p`、`p` 是否用了正确的光源采样 pdf（工程指南 §5.3 的两级密度）；再查 C++/Slang 结构体是否对齐。若 `mode=0` 本身就不对，说明 NEE 基线错了，先修 NEE 再看 reservoir。
+
+---
+
+### M1 蓄水池正确：估计器无偏
+
+**目标**：把蓄水池的创建、合并、归一化按 `SPEC.md` 实现正确，使"只用 canonical 样本 + 帧积累"的模式与参考图收敛一致。
+
+**做什么**：
+1. `MakeGIReservoir` / `CombineGIReservoirs` / `FinalizeGIResampling`（语义严格按 SPEC §3）。
+2. `p̂` 定义：`luminance(radiance * bsdf)`（在**当前接收点**求值）。
+3. 无效样本（`p̂ = 0`、`J = 0`、移位失败）→ **以 0 权重参与**，不 `continue` 跳过（工程指南 §7.5）。
+4. `M` 记账：合并时相加；`Finalize` 的分母用 SPEC 给的形式。
+
+**不做什么**：不做邻居复用、不做时间复用。
+
+**验收判据**：
+| # | 判据 | 期望 |
+|---|---|---|
+| 1 | 单帧亮度 | 与 M0 相对差 < 2% |
+| 2 | 收敛测试 | 连续 256 帧的 MSE **单调下降**，无平台 |
+| 3 | `M` 热图 | 落在 [1, 20]，无 0、无爆炸 |
+| 4 | 与 `PathTracing` 参考图 | 512 帧平均后，平均绝对差 < 参考图动态范围的 3% |
+
+**失败回退**：出现"平台 + 整体偏移"就是有偏。让 spec-guard 做**审计 A**（蓄水池语义），按 `SPEC.md` 逐条对照后再改。
+
+---
+
+### M2 时间复用
+
+**目标**：接上 temporal reuse，把噪声显著压下去。
+
+**做什么**：
+1. 速度重投影：`screenPos - velocity` → 上一帧像素；越界则丢弃。
+2. 邻域搜索：重投影点周围 5 个采样 + 1 个"零运动"fallback（用于遮挡边缘）。
+3. `IsValidNeighbor`：法线 dot > 0.5、相对深度 < 0.1（工程指南 §9.2）。
+4. Jacobian：按 SPEC §5 乘进 `weightSum`；**分子用新接收点**。
+5. `M = min(M, 20)`；`age++`。
+6. `maxFrames` 与 `spp` 从 xml 读，动态场景强制 `maxFrames = 1`（照 `ReSTIR_GI.cpp:138`）。
+
+**不做什么**：不做空间复用；不加 bias correction（先看 baseline 偏多少）。
+
+**验收判据**：
+| # | 判据 | 期望（可执行口径） |
+|---|---|---|
+| 1 | 噪声 | 32 帧累积后 MSE 比 M1 同帧数下降 ≥ 40% |
+| 2 | 收敛 | 32 → 64 → 128 帧 MSE 单调下降 |
+| 3 | 拖影 | 固定平移轨迹（每帧 20 px）渲 8 帧；把 M2 与 M1 的同帧图在**边缘带**（Sobel 梯度 top 5% 的像素）上比：`meanAbsLumDiff` < 2（0–255 量纲），且该带 `\|relLumDiff\|` < 1% |
+| 4 | 遮挡边缘 | 在「法线夹角 > 30° 或相对深度 > 0.1」的像素掩码上，与 PT 参考图局部 `\|relLumDiff\|` < 10%，且异常像素占比 < 0.5% |
+
+> **不想写图像处理怎么办**：把判据 3/4 退化为**固定 ROI** —— 在测试场景里手选 3 个矩形（一个边缘、一个遮挡边缘、一个大平面），坐标写死在验证脚本里，只比 ROI 内的均值。精度差一些，但可执行。
+
+**失败回退**：拖影 → 查 `IsValidNeighbor` 阈值与 fallback 是否生效；噪声反而变大 → 查 Jacobian 是否装反（重合点 J 应为 1）。
+
+---
+
+### M3 空间复用 + MIS
+
+**目标**：接上空间复用，把邻域信息也用上。
+
+**做什么**：
+1. 邻居偏移表：R2 序列 + 半径裁剪，存 `int8` 对。参考实现在
+   `SIByL:Engine\Source\Addon\RestirGI\Private\SE.Addon.RestirGI.cpp:179-197`（`FillNeighborOffsetBuffer`，R=250，8192 条），
+   写法与「为什么用低差异（R2）序列 + 圆盘裁剪」直接看该函数；低差异序列选邻居的理由见理论文档 §10.1，`groupshared` 邻居缓存见工程指南 §10.1 第 2 条。
+2. MIS：按 SPEC §4 选定一族（建议空间用 defensive pairwise、时间用 Talbot），几何项用**正确接收点**（别重犯工程指南 D2 的错）。
+3. **把本像素自己的样本作为第一个候选**参与合并（别重犯 D3）。
+4. `M_sum` 只累加实际参与合并的候选（别重犯 D4）。
+5. groupshared 邻居缓存（同 group 内读共享内存）。
+
+**不做什么**：不做可见性复用；不做光源子集预采样。
+
+**验收判据**：
+| # | 判据 | 期望（可执行口径） |
+|---|---|---|
+| 1 | 亮度一致性 | 1 spp 与 64 spp 参考图相对亮度差 `\|relLumDiff\|` < 5% |
+| 2 | 域重叠 | 法线相近的大平面区域（固定 ROI）与 64 spp PT 参考图 `\|relLumDiff\|` < 5%（原来写"无过亮"，这里量化） |
+| 3 | 轮廓 | 轮廓带（Sobel top 5%）与 M2 同帧图相比 `meanAbsLumDiff` 增幅 < 10%，且与 PT 参考 `\|relLumDiff\|` < 5% |
+| 4 | 收敛 | MSE 继续单调下降 |
+
+**失败回退**：过亮 → `$c_i$` 单位分解被破坏（同一邻居被计两次）；轮廓串色 → 缺深度/法线检验；亮度整体偏移 → MIS 几何项。
+
+---
+
+### M4 Jacobian 与去偏
+
+**目标**：把 Jacobian 的接收点角色彻底搞对，并可选加入 bias correction。
+
+**做什么**：
+1. 复核 `CalculateJacobian`：`newCosine/newDistance` 来自**新接收点**，`originalCosine/originalDistance` 来自**样本原本的接收者**。
+2. 加一个 CPU 复算的单测/调试入口：两个接收点重合时 `J == 1`。
+3. 可选：`biasCorrectionMode`（0/1/2）按工程指南 §9.3 实现。
+4. 可选：`J` 的 clamp（默认**不开**，开了要记录偏差量）。
+
+**不做什么**：不做按 `age` 丢弃（会产生偏差，见工程指南 S5）。
+
+**验收判据**：
+| # | 判据 | 期望（可执行口径） |
+|---|---|---|
+| 1 | `J` 自检 | 重合点 `J = 1`（误差 < 1e-4） |
+| 2 | 距离梯度 | 相机沿视线法线平移 d 与 2d 两档，各取一张快照；同一材质区域（固定 ROI）的平均亮度比值与 1 的偏差 < 3% |
+| 3 | 收敛 | 仍单调下降（不是"更好看但偏了"） |
+
+**失败回退**：出现系统性亮暗梯度 = Jacobian 装反或漏乘；回到 SPEC §5 逐符号对。
+
+---
+
+### M5 性能与健壮性
+
+**目标**：让它能日常用。
+
+**做什么**：
+1. 零拷贝 ping-pong（`inputBufferIndex` / `outputBufferIndex` 走 push constant），去掉 `vkCmdCopyBuffer2`。
+2. 参数面板：邻域半径、邻居数、`M_cap`、`d_min`、`alpha_min`、bias correction 模式。
+3. 场景/分辨率健壮性：光源收集对空场景、单光源、多光源都不崩。
+4. 每 pass 加 timestamp query 或 `NVVK_DBG_SCOPE`，把耗时打出来。
+
+**不做什么**：
+- 不做 ReSTIR PT 的路径复用、lobe 标签、hybrid shift（那是下一阶段）。
+- 不做可见性复用（会引入累积偏差，见工程指南 §9.4）。
+- **不为了性能改算法语义**：不许把 pairwise MIS 换成常量权重、不许为了压 firefly 加 clamp 而不记录偏差。
+- 不降分辨率"换帧率"——那属于参数选择，不是优化成果。
+
+**验收判据**：
+| # | 判据 | 期望（可执行口径） |
+|---|---|---|
+| 1 | 帧时间 | 1080p、1 spp 下记录稳定帧时间；在 **`ReSTIR_Test_Scene`**（现有 `ReSTIRGI` 唯一有效的场景）、同分辨率下与其对比，不劣于 2× |
+| 2 | 场景 | 至少 3 个场景（含 `veach-ajar-2`、`ReSTIR_Test_Scene`）不崩、不出黑图（平均亮度 > 0.02） |
+| 3 | 分辨率 | 640×360 / 1280×720 / 1920×1080 各出一张；把低/高档缩放到 1280×720 后与 1280×720 的图比，`\|relLumDiff\|` < 2% |
+| 4 | 参数 | 面板改动立即生效，且默认值等于 SPEC / 附录 A 给出的建议值 |
+
+**失败回退**：
+- 帧时间不达标 → **先定位到 pass**（用本轮加的 timestamp 分解），再决定优化哪个；不要先降分辨率、不要先砍采样数。
+- 场景/分辨率崩 → 先查 `createSourceData` 对光源数量为 0 / 极大的边界，再查 buffer 重建（`resize` 路径）。
+- 参数无反应 → 查 C++/Slang 结构体同步与 `.spv` 缓存。
+
+---
+
+## 8 验证配方
+
+### 8.1 快照机制（M0 就要做）
+
+照 `LPV.cpp` 的范式，在 `preRender()` 或 `render()` 尾部加：
+
+```cpp
+// 调试/自动化钩子：在指定帧把 tonemap 后的结果写成 png
+if (saveFrame >= 0 && Application::frameIndex == saveFrame)
+{
+    vkDeviceWaitIdle(Application::app->getDevice());
+    std::filesystem::path path =
+        std::filesystem::path(nvutils::getExecutablePath()).replace_filename("restir_gi2_snapshot.png");
+    Application::app->saveImageToFile(
+        gBuffers.getColorImage((uint32_t)GBuffers_ReSTIR_GI2::eImgTonemapped),
+        gBuffers.getSize(), path.string());
+    LOGI("ReSTIR_GI2: wrote %s\n", path.string().c_str());
+    saveFrame = -1;
+}
+```
+
+配合环境变量覆盖（这样不用改 xml 就能自动化）。**照抄 `LPV.cpp:121-129` 的写法**——它多了两个必要的保护：忽略空字符串（导出空变量时不会静默改设置）、以及 clamp 到合法区间：
+
+```cpp
+auto readEnvInt = [](const char* name, int& value, int minimum, int maximum) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || text[0] == '\0') return;      // 空值忽略
+    value = std::clamp(std::atoi(text), minimum, maximum);
+};
+readEnvInt("RESTIR_GI2_SAVE_FRAME", saveFrame, -1, MAX_FRAME);
+```
+
+### 8.2 运行 + 等快照 + 杀进程
+
+```powershell
+$root = "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk"
+$exe  = "$root\_bin\Release\FzbRenderer_nvvk.exe"
+$png  = "$root\_bin\Release\restir_gi2_snapshot.png"
+
+Remove-Item -LiteralPath $png -ErrorAction SilentlyContinue
+$env:RESTIR_GI2_SAVE_FRAME = "30"
+
+$p = Start-Process -FilePath $exe -PassThru
+$deadline = (Get-Date).AddSeconds(90)
+while ((Get-Date) -lt $deadline -and -not (Test-Path $png)) { Start-Sleep -Milliseconds 500 }
+Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+
+if (Test-Path $png) { "SNAPSHOT OK  $png" } else { "SNAPSHOT MISSING（看日志）" }
+```
+
+> 窗口会短暂弹出，正常现象。**不要**指望 `--headless`：`src/main.cpp:12-14` 里那条参数注册是被注释掉的。
+
+### 8.3 生成参考图（ground truth）
+
+由 **orchestrator** 操作，**用完立刻还原**：
+
+1. 备份 `rendererInfo/rendererInfo.xml`（或记下原 `<renderer type>`）。
+2. 改成 `<renderer type="PathTracing">`，设 `spp` 较高（如 64）、`maxFrames` 较大（如 512）。
+3. 用同样的相机与分辨率渲一张，存成 `_bin/Release/reference.png`。
+4. **还原 xml**，并 `git diff` 确认没有残留改动。
+
+### 8.4 收敛测试（判断有没有偏）
+
+```
+固定相机、固定场景、spp=1、maxFrames=N
+取 N = 16, 32, 64, 128, 256 各一张快照（每轮重启 exe）
+对每张与 reference.png 算 MSE
+画 MSE vs N
+```
+
+判定：
+- **单调下降** → 无偏（方差在收敛）。
+- **到某处不再降，且图与参考有明显亮暗差** → **有偏**。差的区域告诉你原因：
+  - 边缘 → 缺几何检验
+  - 暗部 → 能量丢失（support 覆盖被破坏）
+  - 高光 → Jacobian
+  - 整体偏亮 → 重复计数
+
+### 8.5 像素比对脚本（PowerShell + System.Drawing）
+
+```powershell
+Add-Type -AssemblyName System.Drawing
+function Compare-Img([string]$a, [string]$b, [int]$stride = 4) {
+    $ia = [System.Drawing.Bitmap]::FromFile($a)
+    $ib = [System.Drawing.Bitmap]::FromFile($b)
+    if ($ia.Width -ne $ib.Width -or $ia.Height -ne $ib.Height) { return "size mismatch" }
+    $sumAbs = 0.0; $sumA = 0.0; $sumB = 0.0; $n = 0
+    for ($y = 0; $y -lt $ia.Height; $y += $stride) {
+        for ($x = 0; $x -lt $ia.Width; $x += $stride) {
+            $pa = $ia.GetPixel($x, $y); $pb = $ib.GetPixel($x, $y)
+            $la = 0.2126*$pa.R + 0.7152*$pa.G + 0.0722*$pa.B
+            $lb = 0.2126*$pb.R + 0.7152*$pb.G + 0.0722*$pb.B
+            $sumAbs += [Math]::Abs($la - $lb); $sumA += $la; $sumB += $lb; $n++
+        }
+    }
+    $ia.Dispose(); $ib.Dispose()
+    "meanAbsLumDiff={0:N3}  meanLumA={1:N2}  meanLumB={2:N2}  relLumDiff={3:P2}" -f `
+        ($sumAbs/$n), ($sumA/$n), ($sumB/$n), [Math]::Abs(($sumB-$sumA)/[Math]::Max($sumA,0.001))
+}
+Compare-Img "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\reference.png" `
+            "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\restir_gi2_snapshot.png"
+```
+
+`relLumDiff` 是"整体亮度相对差"（**已取绝对值**），M0/M1 的 2% 判据用它；`meanAbsLumDiff` 是结构差异，收敛曲线用它。注意 `meanLumA/meanLumB` 是 **0–255 量纲**（`GetPixel` 的返回值），而判据里的"平均亮度 > 0.02"是归一化值，等价于 `meanLum > 5.1`——写报告时统一换算，别把两个量纲混着比。
+
+### 8.6 日志该 grep 什么
+
+```powershell
+$log = "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\log_FzbRenderer_nvvk.txt"
+Select-String -LiteralPath $log -Pattern 'Error compiling|\[SlangCompile\]|VUID|ERROR|Warning'
+```
+
+| 关键字 | 含义 | 处理 |
+|---|---|---|
+| `Error compiling` | Slang 编译失败 | **必须修**，否则程序用的是旧/空 module |
+| `[SlangCompile]` | 编译进度行（走 **stderr**，`Shader.cpp` 里是 `std::cerr`，**不在** `log_*.txt`） | 要确认目标 shader 被编译，需把 stderr 重定向到文件；日志里可改看 `FzbRenderer::compileSlangShader` 计时行 |
+| `VUID` | 校验层报错 | 多半是描述符/屏障问题，必须修 |
+| `ERROR` | 运行时错误 | 逐条看 |
+
+---
+
+## 9 命令与坑速查
+
+### 9.1 构建
+
+```powershell
+cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release --target FzbRenderer_nvvk
+```
+
+**不要用 Rebuild Solution**（全量 + CUDA，极慢）。工程已设 `DisableFastUpToDateCheck`，Build 就是增量。
+
+### 9.2 删 shader 缓存（改完 `.slang` 必做）
+
+```powershell
+Get-ChildItem -Path "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\src\renderer\ReSTIRGI2\shaders" -Filter *.spv |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; "deleted $($_.Name)" }
+```
+
+缓存按 **mtime** 失效（`.spv` 比 `.slang` 新就直接用），所以不删就可能跑旧代码。
+
+### 9.3 读写 GBK 文件
+
+```powershell
+# 读
+[System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::GetEncoding(936))
+# 写（危险：只在确有必要时整文件写，且保持 GBK）
+[System.IO.File]::WriteAllLines($path, $lines, [System.Text.Encoding]::GetEncoding(936))
+```
+
+`read` 工具对 GBK 会报 `invalid UTF-8`——这不是文件损坏。**新增文件一律 UTF-8。**
+
+### 9.4 越界检查
+
+```powershell
+git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk status --short
+git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
+```
+
+### 9.5 常见症状 → 首查项
+
+| 症状 | 首查 |
+|---|---|
+| 改了 shader 没效果 | `.spv` 没删 / stderr 里没有该 shader 的 `[SlangCompile]` 行（日志里可看 `compileSlangShader` 计时行） |
+| 参数怎么调都没反应 | C++ 与 Slang 结构体字段没同步 |
+| 画面随机乱闪 | 结构体偏移错位（`float3` 后紧跟 `float`） |
+| 上一帧数据偶尔读到 | 漏 `nvvk::cmdMemoryBarrier(cmd, COMPUTE, COMPUTE)` |
+| 全黑 | `p̂ = 0` 全被跳过 / 光源列表为空 / 输出图未绑定 |
+| 编译报奇怪的语法错 | GBK 文件被 UTF-8 写坏 |
+
+---
+
+## 10 反模式清单
+
+1. **多个 agent 并行改同一批文件** → 结构体漂移、diff 互相覆盖。只允许一个写者。
+2. **跳过 verifier 直接进下一个里程碑** → 六个 pass 全错时无法二分定位。
+3. **让 coder 自己去"验证"** → 它会把"能编译"当成"正确"。
+4. **拿现有 `ReSTIRGI` 当基线调参** → 它有 D1–D6 缺陷且只对一个场景有效，调出来的参数没意义。
+5. **为了让画面好看先加 clamp / 先做有偏优化** → 之后就再也判断不了有没有偏。先无偏，再加偏差。
+6. **coder 上下文已经漂了还硬撑** → 字段名前后不一致、重复读同一文件就是信号，换新实例。
+7. **在 `rendererInfo.xml` 上 coder 与 verifier 抢着改** → xml 归 orchestrator 独占。
+8. **用 `workflow` fan-out 来"并行加速"** → 这条任务串行性太强，fan-out 只会制造冲突。
+9. **整文件重写 GBK 文件** → 中文注释全变乱码，且 diff 无法评审。
+10. **把参考图生成时的 xml 改动忘在仓库里** → 下次运行类型不对，浪费一小时。
+
+---
+
+## 11 收尾与交接
+
+### 11.1 若你更想原地改造现有 `ReSTIRGI`
+
+本手册默认新建 `ReSTIRGI2`。如果你坚持复用现有目录，代价是：
+- 编码混杂：`ReSTIR_GI.cpp` 是 **GBK**（每次编辑都要按 GBK 读写、只允许局部替换），而 `ReSTIR_GI.h` / `shaders/*.slang` / `ReSTIR_GIShaderio.h` 是 **UTF-8**——按 GBK 写 UTF-8 文件只会得到乱码；
+- 会失去同场景 A/B 对照的基线；
+- 好处是不用改 `Renderer.cpp` 与 xml。
+
+**建议**：除非有强理由，否则走新建目录。若走原地改造，把 §3.1 的"只读区"里 `ReSTIRGI/**` 一项去掉，其余规则不变。
+
+### 11.2 本阶段结束要交的东西
+
+1. `STATUS.md` 终稿：M0–M5 全部 ✅，列出已知问题与未做的事。
+2. `git diff --stat` 的干净评审（orchestrator 亲自看一遍完整 diff）。
+3. 一组对照图：`reference.png`（PT）、`M5_final.png`、以及 M1/M2/M3/M5 各一张，方便回看每一步的收益。
+4. 一段"给 ReSTIR PT 阶段的交接"：哪些基础设施已就绪（G-buffer、光列表、reservoir 打包、快照钩子、验证脚本），PT 阶段可以直接复用哪些文件。
+
+### 11.3 交接给 ReSTIR PT 的最小清单
+
+| 已就绪 | PT 阶段怎么用 |
+|---|---|
+| `ReSTIRGI2` 的渲染器骨架与注册流程 | 复制成 `ReSTIRPT` 的骨架 |
+| 光列表与光源采样 pdf | 直接复用（PT 的 NEE 也需要） |
+| 快照 + 验证脚本 + 收敛测试 | 直接复用 |
+| `combine/finalize` 的语义 | PT 的 `weightSum` 语义相同，但加 Jacobian |
+| 时间重投影 + 邻域搜索 | 直接复用 |
+| **还没有** | 路径历史的存储、hybrid shift、lobe 标签、PSS Jacobian —— 这些是 PT 阶段的核心新增 |
+
+---
+
+## 附录 A 验收判据总表
+
+| 里程碑 | 判据 | 检查方式 | 通过阈值 |
+|---|---|---|---|
+| M0 | 构建 | `cmake --build` | 返回 0 |
+| M0 | 日志干净 | grep 日志 | 0 条 `Error compiling` / `VUID` |
+| M0 | 非黑 | 快照平均亮度 | > 0.02 |
+| M0 | 尺寸 | 与 xml `<resolution>` 比对 | 相等 |
+| M0 | 与纯 NEE 等价 | `mode=0` vs `mode=1` **同帧** `relLumDiff` | 绝对值 < 2% |
+| M0 | `W` 数量级 | 采样点 `W` vs `1/p` | 相对差 < 1e-3 |
+| M1 | 单帧亮度 | `relLumDiff` vs M0 | 绝对值 < 2% |
+| M1 | 收敛 | MSE vs 帧数（256 帧） | 单调下降 |
+| M1 | `M` 范围 | 热图统计 | ∈ [1, 20] |
+| M1 | 与 PT 参考 | `meanAbsLumDiff`（512 帧平均） | < 动态范围的 3% |
+| M2 | 噪声下降 | MSE@32 帧 vs M1 | 下降 ≥ 40% |
+| M2 | 收敛 | MSE vs 帧数（32/64/128） | 单调下降 |
+| M2 | 拖影 | 边缘带（Sobel top 5%）`meanAbsLumDiff` | < 2（0–255）；该带 `\|relLumDiff\|` < 1% |
+| M2 | 遮挡边缘 | 法线/深度掩码上局部 `\|relLumDiff\|` | < 10%，异常像素占比 < 0.5% |
+| M3 | 亮度一致 | 1 spp vs 64 spp 参考 | `\|relLumDiff\|` < 5% |
+| M3 | 域重叠 | 大平面固定 ROI vs 参考 | `\|relLumDiff\|` < 5% |
+| M3 | 轮廓 | 轮廓带 vs M2 图 / vs 参考 | `meanAbsLumDiff` 增幅 < 10%；`\|relLumDiff\|` < 5% |
+| M3 | 收敛 | MSE vs 帧数 | 单调下降 |
+| M4 | `J` 自检 | CPU 复算 | 重合点 `J = 1`，误差 < 1e-4 |
+| M4 | 距离梯度 | 相机沿视线法线平移 d / 2d，ROI 亮度比 | 与 1 的偏差 < 3% |
+| M4 | 收敛 | MSE vs 帧数 | 单调下降 |
+| M5 | 帧时间 | 1080p、1 spp 记录 | 不劣于现有 `ReSTIRGI` 的 2× |
+| M5 | 场景 | 3 个场景运行 | 不崩、平均亮度 > 0.02 |
+| M5 | 分辨率 | 3 档：低/高档缩放对齐 1280×720 后比 | `\|relLumDiff\|` < 2% |
+| M5 | 参数 | 面板改动 | 立即生效，默认值符合 SPEC |
+
+---
+
+## 附录 B 状态看板模板
+
+```markdown
+# ReSTIR GI 实施看板
+| 里程碑 | 编码 | 验证 | 评审 | 状态 | 备注 |
+|---|---|---|---|---|---|
+| M0 骨架 | ✅ | ✅ | ✅ | 完成 | snapshot 正常，与 NEE 差 0.8% |
+| M1 蓄水池 | ✅ | ❌ | - | 返工中 | 收敛出现平台，疑似 p̂ 记账 |
+| M2 时间复用 | - | - | - | 未开始 | |
+| M3 空间复用 | - | - | - | 未开始 | |
+| M4 Jacobian | - | - | - | 未开始 | |
+| M5 性能 | - | - | - | 未开始 | |
+
+## 当前阻塞
+（一句话）
+## 下一步
+（一句话）
+## 已知问题清单
+1. ...
+```
+
+---
+
+## 附录 C 文件与路径索引
+
+| 用途 | 路径 |
+|---|---|
+| 理论文档 | `src\renderer\ReSTIRPT\资料\ReSTIR_PT_资料整理.md` |
+| 工程文档 | `src\renderer\ReSTIRPT\资料\ReSTIR_工程落地指南.md` |
+| 本手册 | `src\renderer\ReSTIRPT\资料\ReSTIR_GI_多Agent实施手册.md` |
+| 参考实现（只读） | `src\renderer\ReSTIRGI\` |
+| 目标代码 | `src\renderer\ReSTIRGI2\`（待建） |
+| 渲染器注册 | `src\renderer\Renderer.cpp`（GBK，4 行）、`rendererInfo\rendererInfo.xml` |
+| 共享 BSDF 工具 | `src\feature\PathTracing\shaders\pathTracingCommon.slang`（GBK） |
+| 共享结构体 | `src\common\Shader\shaderStructType.h` |
+| 交接物目录 | `build\logs\restir_gi2\` |
+| 可执行文件 | `_bin\Release\FzbRenderer_nvvk.exe` |
+| 日志 | `_bin\Release\log_FzbRenderer_nvvk.txt` |
+| 论文原文抽取 | `build\logs\restirpt_digest\doc13.txt`（ReSTIR GI 2021） |
+| 论文页图（需要时） | `build\logs\restirpt_digest\pages\`（400+ 张已渲染，含 `notes/`、`welcome/`、`zoom/` 子目录） |
+
+
