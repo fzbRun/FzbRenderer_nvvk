@@ -9,7 +9,7 @@
 #define FZBRENDERER_VRPG2_RIS_SHADER_IO_H
 NAMESPACE_SHADERIO_BEGIN()
 
-#define OUTGOING_COUNT_VRPG2 32		// number of outgoing direction bins per cluster
+#define OUTGOING_COUNT_VRPG2 64		// number of outgoing direction bins per cluster
 #define HITTEST_COUNT_VRPG2 8		// visibility samples per candidate
 #define LIGHTCUT_RELATIVE_ERROR_VRPG2 0.01f
 #define LIGHTCUT_MAX_ITERATION_VRPG2 20
@@ -18,7 +18,7 @@ NAMESPACE_SHADERIO_BEGIN()
 #define RIS_GET_CANDIDATE_NODES_CS_THREADGROUP_SIZE 128
 #define RIS_GET_CANDIDATE_LEAF_NODES_CS_THREADGROUP_SIZE 256
 #define RIS_CLUSTER_PAIR_HITTEST_CS_THREADGROUP_SIZE 256
-#define RIS_GET_CANDIDATE_NODE_WEIGHTS_CS_THREADGROUP_SIZE (OUTGOING_COUNT_VRPG2 * HITTEST_COUNT_VRPG2)
+#define RIS_GET_CANDIDATE_NODE_WEIGHTS_CS_THREADGROUP_SIZE 32
 #define RIS_PREFIX_WSUM_CS_THREADGROUP_SIZE 32
 
 #define OUTGOING_TYPE_VRPG2 0
@@ -42,6 +42,7 @@ struct RISPushConstant_VRPG2 {
 
 	uint32_t lightOctreeMaxLayer;
 	float3x3 randomRotateMatrix;
+	int useOutgoingRotation = 0;
 
 	SceneInfo* sceneInfoAddress;
 	ClusterPairDebugGlobalInfo_VRPG2* globalInfoAddress;
@@ -75,6 +76,8 @@ enum class RISBindingPoints_VRPG2 : uint32_t {
 #endif
 
 	eNearbyClusterInfos,	// debug pass only (VRPG: BindingPoints_Octree_VRPG::eNearbyNodeInfos)
+
+	eSortedCandidateRanges,
 };
 
 //------------------------------------------------------------
@@ -93,6 +96,8 @@ struct ClusterPairInfo_VRPG2 {
 
 struct RISGlobalInfo_VRPG2 {
 	uint32_t clusterPairCount;
+	// TEMP(debug): set by the M>32 candidate passes when a write index would go out of bounds.
+	uint32_t errorFlags;
 };
 
 struct ClusterPairHitInfo_VRPG2 {
@@ -111,6 +116,16 @@ struct ClusterPairHitInfo_VRPG2 {
 struct CandidateSubTreeInfo_VRPG2 {
 	float ESum;
 	int subTreeNodeIndex_layer;
+	int leafStart; // first light-VGB leaf index covered by this candidate's light subtree
+	int leafEnd;   // one past the last leaf index
+};
+
+// Candidate light subtree range sorted by leafStart (see sortCandidateRanges.slang).
+struct SortedCandidateRange_VRPG2 {
+	int leafStart;
+	int leafEnd;
+	float ESum;
+	int originalCandidateIndex; // -1 for invalid candidates (kept at the end of the sorted array)
 };
 
 struct CandidateLeafNodeData_VRPG2 {
@@ -160,6 +175,7 @@ struct ClusterPairDebugPushConstant_VRPG2 {
 	int spatialReuse = 0;
 
 	uint32_t octreeMaxLayer;
+	uint32_t lightOctreeMaxLayer;
 	uint32_t VGBVoxelTotalCount;
 	float4 VGBStartPos_Size;
 	float4 VGBVoxelSize;

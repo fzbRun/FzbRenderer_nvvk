@@ -3,6 +3,7 @@
 #include "feature/Feature.h"
 #include "renderer/VRPG2/RIS/RISShaderio.h"
 #include <renderer/PathTracingRenderer/hard/AccelerationStructure.h>
+#include <nvvk/resource_allocator.hpp>
 
 #ifndef FZBRENDERER_VRPG2_RIS_H
 #define FZBRENDERER_VRPG2_RIS_H
@@ -55,7 +56,16 @@ private:
 
 	nvvk::Buffer RISGlobalInfoBuffer;
 
+	// TEMP(debug): RIS global-info readback for M>32 validation (removed with the perf series).
+	nvvk::Buffer risDiagReadback;
+	bool         risDiagEnabled = false;
+	bool         risDiagPending = false;
+	bool         risDiagPrinted = false;
+	int          risDiagFrame = 48;
+	void readRisDiag();
+
 	VkShaderEXT computeShader_init{};
+	VkShaderEXT computeShader_dispatchInit{};
 
 	VkShaderEXT computeShader_getCandidateNodes_1{};
 	VkShaderEXT computeShader_getCandidateNodes_2{};
@@ -70,6 +80,7 @@ private:
 	VkShaderEXT computeShader_clusterPairHitTest{};
 	VkShaderEXT computeShader_getCandidateNodeWeight{};
 	VkShaderEXT computeShader_createCandidatePrefixWSum{};
+	VkShaderEXT computeShader_sortCandidateRanges{};
 
 	nvvk::Buffer clusterPairDebugGlobalInfoBuffer;
 	VkShaderEXT computeShader_GetDebugClusterG{};
@@ -80,6 +91,20 @@ private:
 	int  debugClusterIndex = -1;
 	bool changeClusterG = true;
 	void clusterPairDebug(VkCommandBuffer cmd);
+
+	// TEMP(perf): GPU timestamp timing for the RIS passes (removed after the optimization series).
+	void createGpuTimingResources();
+	void readGpuTiming();
+	void beginGpuTiming(VkCommandBuffer cmd);
+	void endGpuTiming(VkCommandBuffer cmd);
+	VkQueryPool risTimingQueryPool{};
+	nvvk::Buffer risTimingReadback;
+	bool risTimingEnabled = false;
+	bool risTimingPending = false;
+	int risTimingPrintFrame = -1;
+	float risTimingTimestampPeriod = 1.0f;
+	double risTimingSumMs = 0.0;
+	int risTimingCount = 0;
 };
 }
 #endif

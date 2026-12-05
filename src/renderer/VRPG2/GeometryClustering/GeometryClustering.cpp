@@ -55,6 +55,19 @@ void GeometryClustering_VRPG::init() {
 	createDescriptorSet();
 	createPipeline();
 	compileAndCreateShaders();
+	createGpuTimingResources();
+	{
+		const char* dumpEnv = std::getenv("VRPG2_NEARBY_DUMP");
+		nearbyDumpEnabled = dumpEnv && std::atoi(dumpEnv) != 0;
+		if (nearbyDumpEnabled)
+		{
+			const char* frameEnv = std::getenv("VRPG2_SAVE_FRAME");
+			nearbyDumpFrame = frameEnv ? std::atoi(frameEnv) : 6;
+			Application::allocator.createBuffer(nearbyDumpBuffer, ClusterMaxCount_VRPG * sizeof(shaderio::NearbyClusterInfo_VRPG),
+				VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+				VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+		}
+	}
 
 #ifndef NDEBUG
 	Feature::createGBuffer(true, true, (uint32_t)shaderio::GBuffers_GeometryClustering_VRPG::eBufferCount);
@@ -88,6 +101,13 @@ void GeometryClustering_VRPG::clean() {
 	Application::allocator.destroyBuffer(threadGroupInfoBuffer);
 
 	Application::allocator.destroyBuffer(nearbyClusterTempInfoBuffer);
+	if (gcTimingQueryPool != VK_NULL_HANDLE)
+	{
+		vkDestroyQueryPool(Application::app->getDevice(), gcTimingQueryPool, nullptr);
+		gcTimingQueryPool = VK_NULL_HANDLE;
+	}
+	if (gcTimingReadback.buffer != VK_NULL_HANDLE) Application::allocator.destroyBuffer(gcTimingReadback);
+	if (nearbyDumpBuffer.buffer != VK_NULL_HANDLE) Application::allocator.destroyBuffer(nearbyDumpBuffer);
 
 	VkDevice device = Application::app->getDevice();
 	vkDestroyShaderEXT(device, computeShader_init, nullptr);
@@ -104,7 +124,10 @@ void GeometryClustering_VRPG::clean() {
 
 	vkDestroyShaderEXT(device, computeShader_dispatchGetNearbyCluster, nullptr);
 	vkDestroyShaderEXT(device, computeShader_getNearbyCluster1, nullptr);
+	vkDestroyShaderEXT(device, computeShader_getNearbyCluster1Warp, nullptr);
 	vkDestroyShaderEXT(device, computeShader_getNearbyCluster2, nullptr);
+	vkDestroyShaderEXT(device, computeShader_ClusterLabelGrid, nullptr);
+	vkDestroyShaderEXT(device, computeShader_FillNearbyExtraInfo, nullptr);
 
 	vkDestroyShaderEXT(device, vertexShader_TreeDebug, nullptr);
 	vkDestroyShaderEXT(device, fragmentShader_TreeDebug, nullptr);
@@ -163,9 +186,9 @@ void GeometryClustering_VRPG::uiRender() {
 			ImGui::Indent(20.0f);
 
 			static int debugLayer = 0;
-			ImGui::Combo("normal_G", &debugPushConstant.normalIndex_G, normalIndexNames_pointers.data(), static_cast<int>(normalIndexNames_pointers.size()));
-			ImGui::Combo("Geometry Octree Layer", &debugLayer, layerMapNames_pointers.data(), static_cast<int>(layerMapNames_pointers.size()));
-			ImGui::Checkbox("Show Geometry Octree", &showOctree);
+			UIModified |= ImGui::Combo("normal_G", &debugPushConstant.normalIndex_G, normalIndexNames_pointers.data(), static_cast<int>(normalIndexNames_pointers.size()));
+			UIModified |= ImGui::Combo("Geometry Octree Layer", &debugLayer, layerMapNames_pointers.data(), static_cast<int>(layerMapNames_pointers.size()));
+			UIModified |= ImGui::Checkbox("Show Geometry Octree", &showOctree);
 
 			debugPushConstant.mode = 0;
 			debugPushConstant.curLayer_G = debugLayer + VRPG2Renderer::setting.geometryClusteringTopLayer;
@@ -178,14 +201,14 @@ void GeometryClustering_VRPG::uiRender() {
 
 			std::vector<const char*> geometrySVONormalNames_pointers = normalIndexNames_pointers;
 			geometrySVONormalNames_pointers.push_back("All");
-			ImGui::Combo("normal-G2", &debugPushConstant.normalIndex_G_2,
+			UIModified |= ImGui::Combo("normal-G2", &debugPushConstant.normalIndex_G_2,
 				geometrySVONormalNames_pointers.data(), static_cast<int>(geometrySVONormalNames_pointers.size()));
 
 			static int debugLayer2 = 0;
 			std::vector<const char*> geometrySVOLayerNames_pointers = layerMapNames_pointers;
 			geometrySVOLayerNames_pointers.push_back("All Layers");
-			ImGui::Combo("Geometry SVO Layer", &debugLayer2, geometrySVOLayerNames_pointers.data(), static_cast<int>(geometrySVOLayerNames_pointers.size()));
-			ImGui::Checkbox("Show Geometry SVO", &showSVO);
+			UIModified |= ImGui::Combo("Geometry SVO Layer", &debugLayer2, geometrySVOLayerNames_pointers.data(), static_cast<int>(geometrySVOLayerNames_pointers.size()));
+			UIModified |= ImGui::Checkbox("Show Geometry SVO", &showSVO);
 
 			debugPushConstant.curLayer_G_2 = debugLayer2 >= int(geometryShowLayerCount) ? pushConstant.octreeMaxLayer + 1 : debugLayer2 + VRPG2Renderer::setting.geometryClusteringTopLayer;
 
@@ -260,6 +283,9 @@ void GeometryClustering_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 	const float nearMaxAngleUser = glm::radians(VRPG2Renderer::setting.clusteringNearMaxAngleDeg);
 	pushConstant.clusteringNearMaxAngle = farMaxAngle + adaptiveStrictnessScale * (nearMaxAngleUser - farMaxAngle);
 	pushConstant.clusteringFarMaxAngle = farMaxAngle;
+	// Warp-per-cluster variant is the default now; VRPG2_NEARBY_LEGACY=1 restores the old chunked kernel.
+	static const bool useWarpNearby = std::getenv("VRPG2_NEARBY_LEGACY") == nullptr;
+	pushConstant.padding1.x = useWarpNearby ? 1.0f : 0.0f;
 
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 
@@ -323,6 +349,9 @@ void GeometryClustering_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 void GeometryClustering_VRPG::render(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd, "GeometryClustering_render");
 
+	readNearbyDump();
+	readGpuTiming();
+
 	updateDataPerFrame(cmd);
 
 	pushInfo = {
@@ -345,7 +374,19 @@ void GeometryClustering_VRPG::render(VkCommandBuffer cmd) {
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	createClusterSVO(cmd);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	createClusterLabelGrid(cmd);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	beginGpuTiming(cmd);
 	getNearbyClusterInfo(cmd);
+	endGpuTiming(cmd);
+	if (nearbyDumpEnabled && Application::frameIndex == nearbyDumpFrame)
+	{
+		const VkBufferCopy region{ 0, 0, std::min<VkDeviceSize>(VRPG2Renderer::source.nearbyClusterInfoBuffer.bufferSize, nearbyDumpBuffer.bufferSize) };
+		vkCmdCopyBuffer(cmd, VRPG2Renderer::source.nearbyClusterInfoBuffer.buffer, nearbyDumpBuffer.buffer, 1, &region);
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT);
+		nearbyDumpPending = true;
+	}
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
 #ifndef NDEBUG
@@ -494,6 +535,15 @@ void GeometryClustering_VRPG::createSource() {
 		NVVK_DBG_NAME(VRPG2Renderer::source.nearbyClusterInfoBuffer.buffer);
 	}
 
+	//--------------------------------------------------------------ClusterLabelGrid---------------------------------------------------------------------------
+	{
+		// one uint2 per (normal partition, voxel): { label, (nodeIndex << 4) | layer }
+		bufferSize = 6ull * (uint64_t)std::pow(VRPG2Renderer::setting.voxelGridResolution, 3) * sizeof(shaderio::uint2);
+		allocator->createBuffer(VRPG2Renderer::source.clusterLabelGridBuffer, bufferSize,
+			VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT);
+		NVVK_DBG_NAME(VRPG2Renderer::source.clusterLabelGridBuffer.buffer);
+	}
+
 	pushConstant.octreeMaxLayer = octreeMaxLayer;
 	pushConstant.octreeNodeTotalCount = int(pow(8, octreeMaxLayer + 1) - 1) / 7 * 6;
 }
@@ -572,6 +622,12 @@ void GeometryClustering_VRPG::createDescriptorSetLayout() {
 			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			.descriptorCount = 1,
 			.stageFlags = VK_SHADER_STAGE_ALL });
+	}	{
+		bindings.addBinding({
+			.binding = (uint32_t)shaderio::GeometryClusteringBindingPoints_VRPG::eClusterLabelGrid,
+			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_ALL });
 	}
 
 	staticDescPack.init(bindings, Application::app->getDevice(), 1, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
@@ -641,6 +697,12 @@ void GeometryClustering_VRPG::createDescriptorSet() {
 		nearbyWrite =
 			staticDescPack.makeWrite((uint32_t)shaderio::GeometryClusteringBindingPoints_VRPG::eNearbyClusterInfos, 0, 0, 1);
 		write.append(nearbyWrite, VRPG2Renderer::source.nearbyClusterInfoBuffer, 0, VRPG2Renderer::source.nearbyClusterInfoBuffer.bufferSize);
+
+	}
+	{
+		VkWriteDescriptorSet labelGridViewWrite =
+			staticDescPack.makeWrite((uint32_t)shaderio::GeometryClusteringBindingPoints_VRPG::eClusterLabelGrid, 0, 0, 1);
+		write.append(labelGridViewWrite, VRPG2Renderer::source.clusterLabelGridBuffer, 0, VRPG2Renderer::source.clusterLabelGridBuffer.bufferSize);
 	}
 
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
@@ -808,6 +870,7 @@ void GeometryClustering_VRPG::compileAndCreateShaders() {
 		NVVK_DBG_NAME(computeShader_dispatchGetNearbyCluster);
 
 		vkDestroyShaderEXT(device, computeShader_getNearbyCluster1, nullptr);
+	vkDestroyShaderEXT(device, computeShader_getNearbyCluster1Warp, nullptr);
 		shaderInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		shaderInfo.nextStage = 0;
 		shaderInfo.pName = "computeMain_getNearbyClusters1";
@@ -824,6 +887,37 @@ void GeometryClustering_VRPG::compileAndCreateShaders() {
 		shaderInfo.pCode = shaderCode.pCode;
 		vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &computeShader_getNearbyCluster2);
 		NVVK_DBG_NAME(computeShader_getNearbyCluster2);
+		vkDestroyShaderEXT(device, computeShader_getNearbyCluster1Warp, nullptr);
+		shaderInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		shaderInfo.nextStage = 0;
+		shaderInfo.pName = "computeMain_getNearbyClusters1_warp";
+		shaderInfo.codeSize = shaderCode.codeSize;
+		shaderInfo.pCode = shaderCode.pCode;
+		vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &computeShader_getNearbyCluster1Warp);
+		NVVK_DBG_NAME(computeShader_getNearbyCluster1Warp);
+
+		vkDestroyShaderEXT(device, computeShader_FillNearbyExtraInfo, nullptr);
+		shaderInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		shaderInfo.nextStage = 0;
+		shaderInfo.pName = "computeMain_fillNearbyExtraInfo";
+		shaderInfo.codeSize = shaderCode.codeSize;
+		shaderInfo.pCode = shaderCode.pCode;
+		vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &computeShader_FillNearbyExtraInfo);
+		NVVK_DBG_NAME(computeShader_FillNearbyExtraInfo);
+	}
+	//---------------------------------cluster label grid-------------------------------------
+	{
+		shaderSource = shaderPath / "clusterLabelGrid.slang";
+		shaderCode = FzbRenderer::compileSlangShader(shaderSource, {});
+
+		vkDestroyShaderEXT(device, computeShader_ClusterLabelGrid, nullptr);
+		shaderInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		shaderInfo.nextStage = 0;
+		shaderInfo.pName = "computeMain_ClusterLabelGrid";
+		shaderInfo.codeSize = shaderCode.codeSize;
+		shaderInfo.pCode = shaderCode.pCode;
+		vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &computeShader_ClusterLabelGrid);
+		NVVK_DBG_NAME(computeShader_ClusterLabelGrid);
 	}
 	//----------------------------------------debug views----------------------------------------
 #ifndef NDEBUG
@@ -931,6 +1025,16 @@ void GeometryClustering_VRPG::createClusterSVO(VkCommandBuffer cmd) {
 	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_CreateSVO4);
 	vkCmdDispatch(cmd, 1, 1, 1);
 }
+void GeometryClustering_VRPG::createClusterLabelGrid(VkCommandBuffer cmd) {
+	NVVK_DBG_SCOPE(cmd);
+	if (VRPG2Renderer::source.clusterLabelGridBuffer.buffer == VK_NULL_HANDLE) return;
+
+	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_ClusterLabelGrid);
+	const uint32_t threadCount = pushConstant.voxelTotalCount * 6u;
+	vkCmdDispatch(cmd, (threadCount + 255u) / 256u, 1, 1);
+}
+
 void GeometryClustering_VRPG::getNearbyClusterInfo(VkCommandBuffer cmd) {
 	if (VRPG2Renderer::setting.jitterRadiusScale == 0.0f) return;
 	NVVK_DBG_SCOPE(cmd);
@@ -941,12 +1045,21 @@ void GeometryClustering_VRPG::getNearbyClusterInfo(VkCommandBuffer cmd) {
 	vkCmdDispatch(cmd, 1, 1, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
 
-	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_getNearbyCluster1);
+	VkShaderEXT nearbyCluster1Shader = std::getenv("VRPG2_NEARBY_LEGACY") ? computeShader_getNearbyCluster1 : computeShader_getNearbyCluster1Warp;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &nearbyCluster1Shader);
 	vkCmdDispatchIndirect(cmd, VRPG2Renderer::source.globalInfoBuffer.buffer, 0);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
+	// Second pass merges the per-threadgroup winners of every cluster into one warp (legacy, known-good
+	// implementation). With GetNearbyCluster_CS_THREADGROUP_SIZE = 1024 it works for <= 8192 clusters.
 	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_getNearbyCluster2);
 	vkCmdDispatchIndirect(cmd, VRPG2Renderer::source.globalInfoBuffer.buffer, 0);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+	// Finalize the cached per-candidate data after the nearby links are final.
+	constexpr uint32_t kExtraThreadCount = ClusterMaxCount_VRPG * VRPG_NEARBY_CLUSTER_COUNT;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_FillNearbyExtraInfo);
+	vkCmdDispatch(cmd, (kExtraThreadCount + 255u) / 256u, 1, 1);
 }
 
 void GeometryClustering_VRPG::octreeDebug(VkCommandBuffer cmd) {
@@ -1096,4 +1209,90 @@ void GeometryClustering_VRPG::svoDebug(VkCommandBuffer cmd) {
 
 	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getColorImage((uint32_t)shaderio::GBuffers_GeometryClustering_VRPG::eSVO), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL });
 	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getDepthImage(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS} });
+}
+// TEMP(perf): GPU timestamp timing for the nearby-cluster passes (removed after this series).
+void GeometryClustering_VRPG::createGpuTimingResources() {
+	const char* env = std::getenv("VRPG2_GPU_TIMING");
+	gcTimingEnabled = env && std::atoi(env) != 0;
+	if (!gcTimingEnabled) return;
+	const char* printEnv = std::getenv("VRPG2_SAVE_FRAME");
+	gcTimingPrintFrame = printEnv ? std::atoi(printEnv) : 512;
+
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(Application::app->getPhysicalDevice(), &props);
+	gcTimingTimestampPeriod = props.limits.timestampPeriod;
+
+	VkQueryPoolCreateInfo qci{ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+	if (vkCreateQueryPool(Application::app->getDevice(), &qci, nullptr, &gcTimingQueryPool) != VK_SUCCESS)
+	{
+		gcTimingEnabled = false;
+		return;
+	}
+	Application::allocator.createBuffer(gcTimingReadback, 2 * sizeof(uint64_t), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+		VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+		VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+}
+
+void GeometryClustering_VRPG::readGpuTiming() {
+	if (!gcTimingEnabled || !gcTimingPending || gcTimingReadback.mapping == nullptr) return;
+	gcTimingPending = false;
+	uint64_t ts[2] = { 0, 0 };
+	const VkResult qr = vkGetQueryPoolResults(Application::app->getDevice(), gcTimingQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+		VK_QUERY_RESULT_64_BIT);
+	if (qr != VK_SUCCESS) std::fprintf(stderr, "VRPG2 DIAG: GC query results failed (%d)\n", (int)qr);
+	const double ms = double(ts[1] - ts[0]) * double(gcTimingTimestampPeriod) / 1e6;
+	if (Application::frameIndex > 8)
+	{
+		gcTimingSumMs += ms;
+		++gcTimingCount;
+	}
+	if (Application::frameIndex == gcTimingPrintFrame)
+	{
+		std::fprintf(stderr, "VRPG2 DIAG: GeometryClustering nearby GPU avg %.4f ms (frames 9..%d, n=%d)\n",
+			gcTimingSumMs / std::max(1, gcTimingCount), gcTimingPrintFrame, gcTimingCount);
+		std::fflush(stderr);
+	}
+}
+
+void GeometryClustering_VRPG::beginGpuTiming(VkCommandBuffer cmd) {
+	if (!gcTimingEnabled) return;
+	vkCmdResetQueryPool(cmd, gcTimingQueryPool, 0, 2);
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, gcTimingQueryPool, 0);
+}
+
+void GeometryClustering_VRPG::endGpuTiming(VkCommandBuffer cmd) {
+	if (!gcTimingEnabled) return;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, gcTimingQueryPool, 1);
+	gcTimingPending = true;
+}
+
+
+// TEMP(debug): NearbyClusterInfo dump (removed with the perf series).
+void GeometryClustering_VRPG::readNearbyDump() {
+	if (!nearbyDumpEnabled || !nearbyDumpPending || nearbyDumpBuffer.mapping == nullptr) return;
+	nearbyDumpPending = false;
+	const shaderio::NearbyClusterInfo_VRPG* infos = (const shaderio::NearbyClusterInfo_VRPG*)nearbyDumpBuffer.mapping;
+	int nonEmpty = 0, validExtra = 0, selfOrGated = 0, reachable = 0;
+	for (int c = 0; c < ClusterMaxCount_VRPG; ++c) {
+		int n = 0;
+		for (int s = 0; s < 4; ++s) {
+			if (infos[c].nearbyClusterInfos[s].layerIndex >= 0) { ++n; ++nonEmpty; }
+			if (infos[c].nearbyClusterExtra[s].label >= 0) ++validExtra;
+		}
+		if (n == 0) ++selfOrGated;
+	}
+	std::fprintf(stderr, "VRPG2 DIAG: NearbyDump nonEmptyInfos=%d validExtraLabels=%d emptyClusters=%d (first 3: c0=(%d,%d),(%d,%d),(%d,%d),(%d,%d) c1=(%d,%d) extra0=%d)\n",
+		nonEmpty, validExtra, selfOrGated,
+		infos[0].nearbyClusterInfos[0].layerIndex, infos[0].nearbyClusterInfos[0].nodeIndex,
+		infos[0].nearbyClusterInfos[1].layerIndex, infos[0].nearbyClusterInfos[1].nodeIndex,
+		infos[0].nearbyClusterInfos[2].layerIndex, infos[0].nearbyClusterInfos[2].nodeIndex,
+		infos[0].nearbyClusterInfos[3].layerIndex, infos[0].nearbyClusterInfos[3].nodeIndex,
+		infos[1].nearbyClusterInfos[0].layerIndex, infos[1].nearbyClusterInfos[0].nodeIndex,
+		infos[0].nearbyClusterExtra[0].label);
+	if (const char* dumpFile = std::getenv("VRPG2_NEARBY_DUMP_FILE"))
+	{
+		FILE* f = std::fopen(dumpFile, "wb");
+		if (f) { std::fwrite(nearbyDumpBuffer.mapping, 1, (size_t)nearbyDumpBuffer.bufferSize, f); std::fclose(f); }
+	}
+	std::fflush(stderr);
 }

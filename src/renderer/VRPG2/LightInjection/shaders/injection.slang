@@ -59,7 +59,8 @@ void computeMain_init(uint threadIndex: SV_DispatchThreadID, uint groupThreadInd
 [shader("compute")]
 void computeMain_dispatchLightInjection(uint threadIndex: SV_DispatchThreadID) {
     DispatchIndirectCommand cmd;
-    cmd.x = (LightInjectionGlobalInfoBuffer[0].hasGeometryNodeCount + LIGHTINJECT_CS_THREADGROUP_SIZE - 1) / LIGHTINJECT_CS_THREADGROUP_SIZE;
+    uint threadCount = LightInjectionGlobalInfoBuffer[0].hasGeometryNodeCount * LIGHTINJECT_SAMPLES_PER_WARP;
+    cmd.x = (threadCount + LIGHTINJECT_CS_THREADGROUP_SIZE - 1) / LIGHTINJECT_CS_THREADGROUP_SIZE;
     cmd.y = 1; cmd.z = 1;
     GlobalInfoBuffer[0].cmd = cmd;
 }
@@ -83,17 +84,11 @@ struct LightInjectHitPayload {
 
 bool traceRay(RayDesc ray, inout LightInjectHitPayload payload)
 {
-    // Initialize inline ray query with no special flags
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(topLevelAS, RAY_FLAG_NONE, 0xFF, ray);
-
-    // Process all potential intersections along the ray
-    while (q.Proceed())
-    {
-        // For non-opaque triangles, force them to be opaque (simplified alpha handling)
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            q.CommitNonOpaqueTriangleHit(); // Accept all intersections as solid
-    }
+    // All triangles are treated as opaque here (non-opaque candidates used to be committed as
+    // opaque manually), so let the query use the force-opaque fast path directly.
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(topLevelAS, RAY_FLAG_FORCE_OPAQUE, 0xFF, ray);
+    while (q.Proceed()) {}
 
     // Check if ray hit any geometry
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -105,7 +100,9 @@ bool traceRay(RayDesc ray, inout LightInjectHitPayload payload)
         int instanceIndex = q.CommittedInstanceIndex();               // Instance index in scene
         uint primitiveIndex = q.CommittedPrimitiveIndex();
 
-        SceneInfo sceneInfo = pushConst.sceneInfoAddress[0];
+        // Read through the pointer instead of copying the whole SceneInfo per hit (this used to be a
+        // ~600 byte copy for every committed hit of every bounce of every sample).
+        SceneInfo* sceneInfo = pushConst.sceneInfoAddress;
         Instance instance = sceneInfo.instances[instanceIndex]; // Instance data
         Mesh mesh = sceneInfo.meshes[instance.meshIndex];
         BSDFMaterial material = sceneInfo.materials[instance.materialIndex]; // Material properties
@@ -179,15 +176,10 @@ float3 RayMiss(float3 rayDirection) {
 }
 
 bool traceRay_NEE(RayDesc ray, inout HitTestPayload payload) {
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(topLevelAS, RAY_FLAG_NONE, 0xFF, ray);
-
-    while (q.Proceed())
-    {
-        // For non-opaque triangles, force them to be opaque (simplified alpha handling)
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            q.CommitNonOpaqueTriangleHit(); // Accept all intersections as solid
-    }
+    // Visibility test only needs the first (closest) hit distance, so stop the traversal early.
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(topLevelAS, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE, 0xFF, ray);
+    while (q.Proceed()) {}
 
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
         payload.distance = q.CommittedRayT();
@@ -250,18 +242,49 @@ void initNEE(inout LightInjectHitPayload payload) {
         }
     }
 }
+
+float3 getDirectLightRadiance(in LightInjectHitPayload payload) {
+    float3 radiance = 0.0f;
+    SceneInfo *sceneInfo = pushConst.sceneInfoAddress;
+    // NOTE: the light loop must use the scene light count; pushConst.bounces is only the path
+    // bounce count (using it here made the Bounces UI slider change which lights are NEE-sampled).
+    const uint lightCount = min(sceneInfo.numLights, 2);
+    for (int lightIndex = 0; lightIndex < lightCount; ++lightIndex) {
+        Light light = sceneInfo.lights[lightIndex];
+        if (light.type == uint(LightType::Direction)) {
+            float3 lightSampleDir = -light.direction;
+
+            if (dot(lightSampleDir, payload.hitNormal) <= 0.001f) continue;
+
+            RayDesc ray;
+            ray.TMin = 0.001;
+            ray.TMax = INFINITE;
+            ray.Origin = payload.hitPos + 0.0001f * lightSampleDir;
+            ray.Direction = lightSampleDir;
+
+            HitTestPayload samplePayload;
+            if (!traceRay_NEE(ray, samplePayload)) {
+                float cosineIN = dot(lightSampleDir, payload.hitNormal);
+                radiance += light.color * light.intensity * cosineIN;
+            }
+        }
+    }
+    return radiance;
+}
 //--------------------------------------------------------------------------------------------
 [numthreads(LIGHTINJECT_CS_THREADGROUP_SIZE, 1, 1)]
 [shader("compute")]
 void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupThreadIndex: SV_GroupThreadID) {
-    if (groupThreadIndex == 0) groupHasGeometryNodeCount = LightInjectionGlobalInfoBuffer[0].hasGeometryNodeCount;
-    GroupMemoryBarrierWithGroupSync();
-    if (threadIndex >= groupHasGeometryNodeCount) return;
+    // One warp per light tree node: lane = sample index (looped when spv > 32). Node data is loaded
+    // once per warp and the sample budget no longer needs one kernel launch per sample.
+    const uint hasGeometryNodeCount = LightInjectionGlobalInfoBuffer[0].hasGeometryNodeCount;
+    const uint nodeInfoIndex = threadIndex / LIGHTINJECT_SAMPLES_PER_WARP;
+    if (nodeInfoIndex >= hasGeometryNodeCount) return;
+    const uint laneSampleIndex = threadIndex % LIGHTINJECT_SAMPLES_PER_WARP;
 
-    HasGeometryNodeInfo_VRPG nodeInfo = HasGeometryNodeInfo_VRPGBuffer[threadIndex];
+    HasGeometryNodeInfo_VRPG nodeInfo = HasGeometryNodeInfo_VRPGBuffer[nodeInfoIndex];
     LightNodeData_Octree_VRPG nodeData = LightNodeData[nodeInfo.nodeIndex];
 
-    const uint rayFlags = 0; // RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
     RayDesc ray;
     ray.TMin = 0.001;
     ray.TMax = INFINITE;
@@ -283,11 +306,11 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
     float3 voxelAabbCenter = (nodeData.aabb.maximum + nodeData.aabb.minimum) * 0.5f;
     float3 voxelAabbHalfSize = (nodeData.aabb.maximum - nodeData.aabb.minimum) * 0.5f;
 
-    {
+    for (uint sampleIndex = laneSampleIndex; sampleIndex < pushConst.spv; sampleIndex += LIGHTINJECT_SAMPLES_PER_WARP) {
         LightInjectHitPayload payload;
-        payload.randomSeed = xxhash32(uint3(nodeInfo.nodeIndex, pushConst.randomFrameIndex, pushConst.sampleIndex));
+        payload.randomSeed = xxhash32(uint3(nodeInfo.nodeIndex, pushConst.randomFrameIndex, sampleIndex));
 
-        float3 sampleDir = fibSpherePoint(pushConst.sampleIndex, pushConst.spv);
+        float3 sampleDir = fibSpherePoint(sampleIndex, pushConst.spv);
         sampleDir = mul(sampleDir, pushConst.randomRotateMatrix);
         sampleDir = mul(sampleDir, voxelTBN);
         float3 samplePos = getAABBPoint(sampleDir, voxelAabbCenter, voxelAabbHalfSize) + 0.01f * sampleDir;
@@ -311,19 +334,20 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
                 }
 
                 float3 bsdf = M_1_PI * payload.albedo;
-                float3 radiance_nee = float3(0.0f);
-                if (isPosInDirectionLight(payload.hitPos, sceneInfo.lights[0])) {
-                    if (bounceDepth > 0) payload.emissive = float3(0.0f);
-                } else {
-                    initNEE(payload);
-                    radiance_nee = payload.lightRadiance * bsdf;
-                }
-                accumulatedRadiance += (payload.emissive + radiance_nee) * bsdf_cosine_pdf;
-                //if (bounceDepth == 0 && any(payload.emissive > 0.0f)) accumulatedRadiance += payload.emissive * 10000.0f;
+                // float3 radiance_nee = float3(0.0f);
+                // if (isPosInLight(payload.hitPos, sceneInfo)) {
+                //     if (bounceDepth > 0) payload.emissive = float3(0.0f);
+                // } else {
+                //     initNEE(payload);
+                //     radiance_nee = payload.lightRadiance * bsdf;
+                // }
+                // accumulatedRadiance += (payload.emissive + radiance_nee) * bsdf_cosine_pdf;
+                // We want to direct the light to places that are self luminous or exposed to direct light
+                accumulatedRadiance += (getDirectLightRadiance(payload) * bsdf + payload.emissive) * bsdf_cosine_pdf;
 
                 float3 incidence = sample_hemisphere_mean(payload.randomSeed);
                 payload.incidence = mul(incidence, payload.TBN);
-                bsdf_cosine_pdf *= bsdf; // * dot(incidence, payload.hitNormal);
+                bsdf_cosine_pdf *= bsdf;
 
                 ray.Origin = offsetRay(payload.hitPos, payload.hitNormal);
                 ray.Direction = payload.incidence;
@@ -335,14 +359,19 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
             }
         }
     }
-    accumulatedRadiance /= pushConst.spv;
-    float3 lengthAxis = nodeData.aabb.maximum - nodeData.aabb.minimum;
-    int3 axisSign = sign(lengthAxis);
-    lengthAxis += float3(int3(1) - axisSign) * 0.0001f;
-    if (all(axisSign == 0)) lengthAxis = float3(0.0f);
-    accumulatedRadiance *= (lengthAxis.x * lengthAxis.y + lengthAxis.x * lengthAxis.z + lengthAxis.y * lengthAxis.z) * 2.0f;
 
-    if (any(accumulatedRadiance > 0.0f) && !any(isnan(accumulatedRadiance) || isinf(accumulatedRadiance))) {
-        LightNodeData[nodeInfo.nodeIndex].radiance += accumulatedRadiance;
+    // Warp reduction of the samples handled by this warp; the first lane writes the node result.
+    float3 nodeRadiance = float3(WaveActiveSum(accumulatedRadiance.x), WaveActiveSum(accumulatedRadiance.y), WaveActiveSum(accumulatedRadiance.z));
+    if (WavePrefixSum(1.0f) == 1.0f) {
+        nodeRadiance /= pushConst.spv;
+        float3 lengthAxis = nodeData.aabb.maximum - nodeData.aabb.minimum;
+        int3 axisSign = sign(lengthAxis);
+        lengthAxis += float3(int3(1) - axisSign) * 0.0001f;
+        if (all(axisSign == 0)) lengthAxis = float3(0.0f);
+        nodeRadiance *= (lengthAxis.x * lengthAxis.y + lengthAxis.x * lengthAxis.z + lengthAxis.y * lengthAxis.z) * 2.0f;
+
+        if (any(nodeRadiance > 0.0f) && !any(isnan(nodeRadiance) || isinf(nodeRadiance))) {
+            LightNodeData[nodeInfo.nodeIndex].radiance += nodeRadiance;
+        }
     }
 }

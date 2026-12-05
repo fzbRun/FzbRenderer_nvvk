@@ -114,11 +114,17 @@ void computeMain_VRPG(uint2 threadIndex: SV_DispatchThreadID, uint2 groupThreadI
                     accumulatedRadiance += (guideHit.material.emissive + directionLight) * bsdf_cosine_pdf_pgSample;
                 }
 
-                ray.Origin = offsetRay(previousHitPos, payload.hitNormal);
-                ray.Direction = bsdfSample.dir;
-                bool bsdfHit = traceRay(ray, payload);
+                // Only trace the BSDF ray when the BSDF sample is usable. If it is not, the sample
+                // can never be selected below, so tracing it (and re-evaluating the guide pdf at its
+                // hit) would be wasted work.
+                bool bsdfHit = false;
+                if (bsdfSample.valid) {
+                    ray.Origin = offsetRay(previousHitPos, payload.hitNormal);
+                    ray.Direction = bsdfSample.dir;
+                    bsdfHit = traceRay(ray, payload);
+                }
 
-                const float bsdfSample_pgPdf = (validSample && bsdfHit) ? vrpgGuidePdfAt(payload, previousHitPos, vrSampleData, bsdfSample.dir, bsdfSample.bsdfCosine, threadIndex) : 0.0f;
+                const float bsdfSample_pgPdf = (validSample && bsdfSample.valid && bsdfHit) ? vrpgGuidePdfAt(payload, previousHitPos, vrSampleData, bsdfSample.dir, bsdfSample.bsdfCosine, threadIndex) : 0.0f;
                 const float bsdfSample_weight = bsdfSample.bsdfPdf / max(bsdfSample_pgPdf + bsdfSample.bsdfPdf, 1e-16f);
                 const bool bsdfAvailable = (bsdfSample.bsdfPdf > 0.0f) && (bsdfSample_weight > 0.0f) && any(bsdfSample.bsdfCosine > 0.0f);
                 float3 bsdf_cosine_pdf_bsdfSample = bsdf_cosine_pdf * bsdfSample.bsdfCosine / max(bsdfSample.bsdfPdf, 1e-16f) * bsdfSample_weight;
@@ -180,7 +186,9 @@ void computeMain_VRPG(uint2 threadIndex: SV_DispatchThreadID, uint2 groupThreadI
                     const bool bsdfHit = traceRay(ray, payload);
                     payload.incidence = bsdfSample.dir; // traceRay leaves incidence untouched
 
-                    const float bsdfSample_pgPdf = bsdfHit
+                    // The guide pdf is only used for the balance weight of the BSDF technique: skip it
+                    // entirely when no guide sample is available.
+                    const float bsdfSample_pgPdf = (guideOk && bsdfHit)
                         ? vrpgGuidePdfAt(payload, previousHitPos, vrSampleData, bsdfSample.dir, bsdfSample.bsdfCosine, threadIndex) : 0.0f;
                     const float wb = guideOk ? bsdfSample.bsdfPdf / max(bsdfSample.bsdfPdf + bsdfSample_pgPdf, 1e-16f) : 1.0f;
                     float3 sampleThroughput = bsdf_cosine_pdf * bsdfSample.bsdfCosine / max(bsdfSample.bsdfPdf, 1e-16f) * wb;

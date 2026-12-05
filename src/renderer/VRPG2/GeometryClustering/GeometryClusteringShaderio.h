@@ -82,6 +82,7 @@ enum class GeometryClusteringBindingPoints_VRPG : uint32_t {
 
 	eNearbyClusterTempInfos,
 	eNearbyClusterInfos,
+	eClusterLabelGrid,
 };
 //--------------------------------------Octree----------------------------------------------------
 struct ClusterData_Octree_VRPG {
@@ -94,6 +95,7 @@ struct ClusterData_Octree_VRPG {
 struct ClusterInfo_Octree_VRPG {
 	uint32_t label_indivisible;
 };
+
 //--------------------------------------Global----------------------------------------------------
 struct ClusteringGlobalInfo_VRPG {
 	uint hasDataClusterBlockCount;
@@ -122,13 +124,26 @@ struct NearbyClusterTempInfo_VRPG {
 	OctreeNodeInfo_VRPG2 nearbyClusterInfos[VRPG_NEARBY_CLUSTER_COUNT];
 	float nearbyClusterDistances[VRPG_NEARBY_CLUSTER_COUNT];
 };
+// Cached per-candidate data used by the PathGuiding jitter selection, so the hot path does not
+// have to load ClusterData_Octree and walk the layer counts again.
+struct NearbyClusterExtraInfo_VRPG {
+	float3 center;
+	float3 meanNormal;
+	int    label;
+};
 struct NearbyClusterInfo_VRPG {
 	OctreeNodeInfo_VRPG2 nearbyClusterInfos[VRPG_NEARBY_CLUSTER_COUNT];
+	NearbyClusterExtraInfo_VRPG nearbyClusterExtra[VRPG_NEARBY_CLUSTER_COUNT];
 };
+
 //------------------------------------------------------------------------------------------
 #define Clustering_CS_THREADGROUP_SIZE 256
 #define CreateSVO_CS_THREADGROUP_SIZE 1024
-#define GetNearbyCluster_CS_THREADGROUP_SIZE 512
+// First nearby-cluster pass: ONE WARP per cluster, scanning all candidates with a strided loop.
+// The threadgroup only groups several independent warps (8 clusters per 256-thread group); there is
+// no cross-warp reduction and no second merge pass anymore, so the old "threadGroupCount_perCluster
+// * 4 <= 32 lanes" limit (and its "Too many threads per cluster" error) is gone.
+#define GetNearbyCluster_CS_THREADGROUP_SIZE 1024
 #define GetNearbyCluster2_CS_THREADGROUP_SIZE 1024
 
 NAMESPACE_SHADERIO_END()

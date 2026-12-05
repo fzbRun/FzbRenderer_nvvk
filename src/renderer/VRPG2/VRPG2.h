@@ -1,6 +1,7 @@
 #pragma once
 
 #include "./VRPG2Shaderio.h"
+#include <glm/glm.hpp>
 #include "renderer/PathTracingRenderer/hard/PathTracingRenderer.h"
 
 #include <feature/ShadowMap/ShadowMap.h>
@@ -26,6 +27,13 @@ struct VRPGSetting {
 
 	bool staticScene = true;
 	bool rebuildPerFrame = false;
+	// RIS tables only depend on geometry/light/camera-independent data, so a static scene can
+	// reuse them. risRandomRotateMatrix is the frozen bin rotation shared by RIS and PathGuiding.
+	bool risChange = true;
+	// Whether the outgoing direction bins are randomly rotated every frame (RIS and PathGuiding).
+	bool rotateOutgoing = true;
+	bool temporalBinRotation = false; // low-discrepancy per-cluster rotation over frames
+	glm::mat3 risRandomRotateMatrix{ 1.0f };
 
 	//GeometryInjection
 	bool geometryChange = false;
@@ -76,6 +84,8 @@ struct VRPGSource {
 	std::vector<nvvk::Buffer> clusterInfoBuffer_Octree;	//label_indivisible
 	nvvk::Buffer clusterInfoBuffer_SVO;		//layerIndex, nodeIndex
 	nvvk::Buffer nearbyClusterInfoBuffer;
+	nvvk::Buffer clusterLabelGridBuffer; // per (normal, voxel): G cluster label + layer/node
+	nvvk::Buffer sortedCandidateRangeBuffer; // per (cluster, candidate): sorted light-leaf ranges
 
 	std::vector<nvvk::Buffer> lightNodeDataBuffer_Octree;
 

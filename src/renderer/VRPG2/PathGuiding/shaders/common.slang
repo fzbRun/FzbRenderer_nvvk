@@ -10,6 +10,8 @@
 [[vk::binding(PathGuidingBindingPoints_VRPG2::eClusterInfo_Octree)]] RWStructuredBuffer<ClusterInfo_Octree_VRPG, ScalarDataLayout> ClusterInfo_Octree[];
 [[vk::binding(PathGuidingBindingPoints_VRPG2::eLightNodeData_Octree)]] RWStructuredBuffer<LightNodeData_Octree_VRPG, ScalarDataLayout> LightNodeData_Octree[];
 [[vk::binding(PathGuidingBindingPoints_VRPG2::eNearbyClusterInfos)]] RWStructuredBuffer<NearbyClusterInfo_VRPG, ScalarDataLayout> NearbyClusterInfoBuffer;
+[[vk::binding(PathGuidingBindingPoints_VRPG2::eClusterLabelGrid)]] RWStructuredBuffer<uint2> ClusterLabelGrid;
+[[vk::binding(PathGuidingBindingPoints_VRPG2::eSortedCandidateRanges)]] RWStructuredBuffer<SortedCandidateRange_VRPG2> SortedCandidateRangeBuffer;
 
 [[vk::binding(PathGuidingBindingPoints_VRPG2::eGlobalInfo)]] RWStructuredBuffer<GlobalInfo_VRPG2, ScalarDataLayout> GlobalInfoBuffer;
 
@@ -29,6 +31,24 @@ struct VRPGGuideHit {
     float2 texCoords;
     BSDFMaterial material;
 };
+
+// Any-hit shadow test: only visibility matters, so the traversal stops at the first hit
+// instead of finding the closest one. All BLAS geometry is marked opaque
+// (VK_GEOMETRY_OPAQUE_BIT_KHR), so RAY_FLAG_FORCE_OPAQUE keeps the current
+// "every triangle hit is solid" behaviour.
+bool hitTestTraceRayFast(RayDesc ray, inout HitTestPayload payload)
+{
+    const uint rayFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(topLevelAS, rayFlags, 0xFF, ray);
+    while (q.Proceed()) {}
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        payload.distance = q.CommittedRayT();
+        return true;
+    }
+    return false;
+}
 
 float3 getDirectionLight2(VRPGGuideHit hit, float3 outgoing, bool isExt, SceneInfo sceneInfo) {
     float3x3 TBN;
@@ -54,7 +74,7 @@ float3 getDirectionLight2(VRPGGuideHit hit, float3 outgoing, bool isExt, SceneIn
             HitTestPayload tempPayload;
             tempPayload.distance = MISS_DISTANCE;
 
-            hitTestTraceRay(tempRay, tempPayload);
+            hitTestTraceRayFast(tempRay, tempPayload);
             if (tempPayload.distance != MISS_DISTANCE) continue;
 
             float3 bsdf = getBSDF(hit.material, sampleDir, hit.hitNormal, outgoing, TBN, isExt);

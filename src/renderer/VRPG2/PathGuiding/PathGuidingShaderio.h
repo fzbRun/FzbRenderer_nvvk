@@ -42,7 +42,7 @@ struct PathGuidingPushConstant_VRPG2
 
 	float3x3 randomRotateMatrix;
 	uint2 dispatchOffset;
-	int padding1;
+	int padding1; // reused: 1 = per-cluster outgoing rotation enabled
 
 	SceneInfo* sceneInfoAddress;
 	uint2 sceneSize;
@@ -64,6 +64,8 @@ enum class PathGuidingBindingPoints_VRPG2 : uint32_t
 
 	eClusterData_Octree,
 	eNearbyClusterInfos,
+	eClusterLabelGrid,
+	eSortedCandidateRanges,
 
 	eOutImage = 0,
 	eTextures = 1,

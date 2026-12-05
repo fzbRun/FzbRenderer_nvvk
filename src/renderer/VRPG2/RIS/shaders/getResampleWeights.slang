@@ -1,6 +1,7 @@
 #include "common/Shader/Slang/commonFunction.slang"
 #include "renderer/VRPG2/VRPG2Shaderio.h"
 #include "renderer/VRPG2/RIS/RISShaderio.h"
+#include "renderer/VRPG2/shaders/outgoingRotation.slang"
 #include "feature/PathTracing/shaders/pathTracingCommon.slang"
 
 [[vk::push_constant]] ConstantBuffer<RISPushConstant_VRPG2> pushConst;
@@ -17,6 +18,7 @@
 [[vk::binding(RISBindingPoints_VRPG2::eClusterPairHitInfo)]] RWStructuredBuffer<ClusterPairHitInfo_VRPG2, ScalarDataLayout> clusterPairHitTestInfoBuffer;
 
 [[vk::binding(RISBindingPoints_VRPG2::eCandidateSubTreeInfo)]] RWStructuredBuffer<CandidateSubTreeInfo_VRPG2, ScalarDataLayout> candidateSubTreeInfoBuffer;
+[[vk::binding(RISBindingPoints_VRPG2::eCandidatePoolInfo)]] RWStructuredBuffer<CandidatePoolInfo_VRPG2> candidatePoolInfoBuffer;
 [[vk::binding(RISBindingPoints_VRPG2::eCandidateLeafNodeData)]] RWStructuredBuffer<CandidateLeafNodeData_VRPG2, ScalarDataLayout> candidateLeafNodeDataBuffer;
 
 [[vk::binding(RISBindingPoints_VRPG2::eCandidateSampleData)]] RWStructuredBuffer<CandidateSampleData_VRPG2, ScalarDataLayout> candidateSampleDataBuffer;
@@ -189,6 +191,9 @@ void computeMain_getCandidateLeafNodes(uint threadIndex: SV_DispatchThreadID, ui
         int candidateNodeIndex = clusterPairInfo.clusterIndex * Candidate_Samples_Count + clusterPairInfo.candidateNodeIndex;
         subTreeData.subTreeNodeIndex_layer = (clusterPairInfo.nodeIndex_E << 4) | clusterPairInfo.layerIndex_E;
         subTreeData.ESum = dot(LightNodeData_Octree[clusterPairInfo.layerIndex_E][clusterPairInfo.nodeIndex_E].radiance, 1.0f);
+        const int subTreeLeafNodeCount = 1 << (3 * (int(pushConst.lightOctreeMaxLayer) - clusterPairInfo.layerIndex_E));
+        subTreeData.leafStart = clusterPairInfo.nodeIndex_E * subTreeLeafNodeCount;
+        subTreeData.leafEnd = subTreeData.leafStart + subTreeLeafNodeCount;
         candidateSubTreeInfoBuffer[candidateNodeIndex] = subTreeData;
 
         CandidateLeafNodeData_VRPG2 leafNodeData;
@@ -283,102 +288,93 @@ void computeMain_clusterPairHitTest(uint threadIndex: SV_DispatchThreadID, uint 
     clusterPairHitTestInfoBuffer[clusterPairIndex * HITTEST_COUNT_VRPG2 + hitTestIndex] = hitInfo;
 }
 //--------------------------------------------------------------------------------------------------------------------------------------------------------
+
 groupshared uint groupClusterCount;
-groupshared SceneInfo groupSceneInfo;
-groupshared ClusterPairInfo_VRPG2 groupClusterPairInfo_VRPG2;
-groupshared ClusterPairHitInfo_VRPG2 groupClusterPairHitInfo_VRPG2[HITTEST_COUNT_VRPG2];
-groupshared LightNodeData_Octree_VRPG groupLeafNodeData_E;
 
 [numthreads(RIS_GET_CANDIDATE_NODE_WEIGHTS_CS_THREADGROUP_SIZE, 1, 1)]
 [shader("compute")]
 void computeMain_getCandidateNodeWeight(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
-    int clusterPairIndex = threadGroupIndex;
-    int hitTestIndex = groupThreadIndex & (HITTEST_COUNT_VRPG2 - 1);
+    // One warp per cluster pair: 32 lanes cover 4 outgoing directions x 8 hit tests per batch,
+    // looping over the 16 batches of OUTGOING_COUNT_VRPG2. Per-lane uniform data (cluster pair,
+    // leaf node, hit info, material) is loaded once and reused for all batches.
+    const int clusterPairIndex = threadGroupIndex;
+    const int lane = int(groupThreadIndex) & 31;
+    const int hitTestIndex = lane & (HITTEST_COUNT_VRPG2 - 1);
+    const int laneHit = hitTestIndex;
+    const int clusterPairCount = int(risGlobalInfoBuffer[0].clusterPairCount);
+    const int clusterCount = int(GlobalInfoBuffer[0].ClusterCount);
+    if (threadIndex == 0) GlobalInfoBuffer[0].cmd.x = OUTGOING_COUNT_VRPG2 * clusterCount;
+    if (clusterPairIndex >= clusterPairCount) return;
 
-    int warpIndex = groupThreadIndex / 32;
-    int warpLane = groupThreadIndex & 31;
-    #if RIS_GET_CANDIDATE_NODE_WEIGHTS_CS_THREADGROUP_SIZE > 160
-    if (warpIndex < 4 && warpLane == 0) {
-        if (warpIndex == 0) groupSceneInfo = pushConst.sceneInfoAddress[0];
-        else if (warpIndex == 1) groupClusterCount = GlobalInfoBuffer[0].ClusterCount;
-        else if (warpIndex == 2) groupClusterPairCount = risGlobalInfoBuffer[0].clusterPairCount;
-        else if (warpIndex == 3) {
-            ClusterPairInfo_VRPG2 clusterPairInfo = clusterPairInfoBuffer[threadGroupIndex];
-            groupClusterPairInfo_VRPG2 = clusterPairInfo;
-            if (clusterPairInfo.leafNodeIndex_E >= 0)
-                groupLeafNodeData_E = LightNodeData_Octree[pushConst.lightOctreeMaxLayer][clusterPairInfo.leafNodeIndex_E];
-            else groupLeafNodeData_E.radiance = 0.0f;
+    const ClusterPairInfo_VRPG2 clusterPairInfo = clusterPairInfoBuffer[clusterPairIndex];
+    const bool pairValid = clusterPairInfo.leafNodeIndex_E >= 0;
+    LightNodeData_Octree_VRPG leafNodeData_E;
+    if (pairValid) leafNodeData_E = LightNodeData_Octree[pushConst.lightOctreeMaxLayer][clusterPairInfo.leafNodeIndex_E];
+    if (!pairValid || all(leafNodeData_E.radiance == 0.0f)) {
+        // No clear pass any more: explicitly zero this pair's candidate weights for every outgoing.
+        [unroll]
+        for (int o = 0; o < 2; ++o) {
+            int outgoingIndex = lane + o * 32;
+            int candidateIndex = outgoingIndex * clusterCount * Candidate_Samples_Count +
+                                 clusterPairInfo.clusterIndex * Candidate_Samples_Count + clusterPairInfo.candidateNodeIndex;
+            CandidateSampleData_VRPG2 zeroData; zeroData.w = 0.0f; zeroData.p_hat = 0.0f;
+            candidateSampleDataBuffer[candidateIndex] = zeroData;
+        }
+        return;
+    }
+
+    const ClusterPairHitInfo_VRPG2 hitInfo = clusterPairHitTestInfoBuffer[clusterPairIndex * HITTEST_COUNT_VRPG2 + hitTestIndex];
+
+    BSDFMaterial material;
+    const bool hasHit = hitInfo.isHit > 0;
+    if (hasHit) material = pushConst.sceneInfoAddress[0].materials[hitInfo.materialIndex];
+
+    float3 tangent, bitangent;
+    orthonormalBasis(hitInfo.normal_G, tangent, bitangent);
+    float3x3 TBN_G = float3x3(tangent, bitangent, hitInfo.normal_G);
+
+    const float p = clusterPairInfo.leafNodePdf;
+    const float3 leafRadiance = leafNodeData_E.radiance;
+    const int clusterIndex = clusterPairInfo.clusterIndex;
+    const int candidateNodeIndex = clusterPairInfo.candidateNodeIndex;
+    const int blockBase = lane & ~(HITTEST_COUNT_VRPG2 - 1);
+    const int outgoingInBatch = lane / HITTEST_COUNT_VRPG2; // 0..3
+
+    float3x3 binRotation = float3x3(1.0f);
+    if (pushConst.useOutgoingRotation == 1)
+        binRotation = vrpgClusterOutgoingRotation(clusterPairInfo.clusterIndex);
+    else if (pushConst.useOutgoingRotation == 2)
+        binRotation = vrpgClusterTemporalRotation(clusterPairInfo.clusterIndex, uint(pushConst.randomFrameIndex));
+    [loop]
+    for (int batch = 0; batch < OUTGOING_COUNT_VRPG2 / 4; ++batch) {
+        const int outgoingIndex = batch * 4 + outgoingInBatch;
+        float3 f = 0.0f;
+        if (hasHit) {
+            float3 outgoing = mul(getOutgoing_VRPG2(outgoingIndex, OUTGOING_COUNT_VRPG2), binRotation);
+            float3 bsdf = getBSDF(material, -hitInfo.sampleDir, hitInfo.normal_G, outgoing, TBN_G, true);
+            float d = hitInfo.d;
+            f = leafRadiance * bsdf * hitInfo.cosine * hitInfo.cosine_Light / max(d * d, 1e-3f);
+        }
+
+        // 8-lane tree reduction (same order as before); only laneHit == 0 is used.
+        [unroll]
+        for (int offset = HITTEST_COUNT_VRPG2 / 2; offset > 0; offset /= 2) {
+            f += WaveReadLaneAt(f, uint(blockBase + laneHit + offset));
+        }
+
+        if (laneHit == 0) {
+            f /= HITTEST_COUNT_VRPG2;
+            float p_hat = dot(f, 1.0f);
+            CandidateSampleData_VRPG2 candidateNodeData;
+            candidateNodeData.w = p_hat > 0.0f ? p_hat / max(p, 1e-6f) : 0.0f;
+            candidateNodeData.p_hat = p_hat;
+            int candidateIndex = outgoingIndex * clusterCount * Candidate_Samples_Count +
+                                 clusterIndex * Candidate_Samples_Count + candidateNodeIndex;
+            candidateSampleDataBuffer[candidateIndex] = candidateNodeData;
         }
     }
-    if (warpIndex == 4 && warpLane < HITTEST_COUNT_VRPG2) {
-        int hitInfoIndex = clusterPairIndex * HITTEST_COUNT_VRPG2 + warpLane;
-        groupClusterPairHitInfo_VRPG2[warpLane] = clusterPairHitTestInfoBuffer[hitInfoIndex];
-    }
-    #else
-    if (groupThreadIndex == 0) {
-        groupSceneInfo = pushConst.sceneInfoAddress[0];
-        groupClusterCount = GlobalInfoBuffer[0].ClusterCount;
-        ClusterPairInfo_VRPG2 clusterPairInfo = clusterPairInfoBuffer[threadGroupIndex];
-        groupClusterPairInfo_VRPG2 = clusterPairInfo;
-        if (clusterPairInfo.leafNodeIndex_E >= 0)
-            groupLeafNodeData_E = LightNodeData_Octree[pushConst.lightOctreeMaxLayer][clusterPairInfo.leafNodeIndex_E];
-        else groupLeafNodeData_E.radiance = 0.0f;
-    }
-    if (groupThreadIndex < HITTEST_COUNT_VRPG2) {
-        int hitInfoIndex = clusterPairIndex * HITTEST_COUNT_VRPG2 + groupThreadIndex;
-        groupClusterPairHitInfo_VRPG2[groupThreadIndex] = clusterPairHitTestInfoBuffer[hitInfoIndex];
-    }
-    #endif
-    GroupMemoryBarrierWithGroupSync();
-    int clusterPairCount = groupClusterPairCount;
-    int outgoingIndex = groupThreadIndex / HITTEST_COUNT_VRPG2;
-    if (threadIndex >= clusterPairCount * OUTGOING_COUNT_VRPG2 * HITTEST_COUNT_VRPG2) return;
-    if (threadIndex == 0) GlobalInfoBuffer[0].cmd.x = OUTGOING_COUNT_VRPG2 * groupClusterCount;
-    if (all(groupLeafNodeData_E.radiance == 0.0f)) return;
-
-    uint seed = xxhash32(uint3(clusterPairIndex, hitTestIndex, (uint)pushConst.randomFrameIndex));
-
-    ClusterPairHitInfo_VRPG2 hitInfo = groupClusterPairHitInfo_VRPG2[hitTestIndex];
-    float3 f = 0.0f;
-    if (hitInfo.isHit > 0) {
-        LightNodeData_Octree_VRPG leafNodeData_E = groupLeafNodeData_E;
-
-        float3 outgoing = mul(getOutgoing_VRPG2(outgoingIndex, OUTGOING_COUNT_VRPG2), pushConst.randomRotateMatrix);
-
-        float3 tangent, bitangent;
-        orthonormalBasis(hitInfo.normal_G, tangent, bitangent);
-        float3x3 TBN_G = float3x3(tangent, bitangent, hitInfo.normal_G);
-
-        BSDFMaterial material = groupSceneInfo.materials[hitInfo.materialIndex];
-        float3 bsdf = getBSDF(material, -hitInfo.sampleDir, hitInfo.normal_G, outgoing, TBN_G, true);
-        float d = hitInfo.d;
-        f = leafNodeData_E.radiance * bsdf * hitInfo.cosine * hitInfo.cosine_Light / max(d * d, 1e-3f);
-    }
-
-    for (int offset = HITTEST_COUNT_VRPG2 / 2; offset > 0; offset /= 2) {
-        uint targetLane = warpLane + offset;
-        f += WaveReadLaneAt(f, targetLane);
-    }
-
-    int clusterPairFirstWarpLane = ((groupThreadIndex / HITTEST_COUNT_VRPG2) * HITTEST_COUNT_VRPG2) & 31;
-    if (warpLane == clusterPairFirstWarpLane) {
-        f /= HITTEST_COUNT_VRPG2;
-        float p_hat = dot(f, 1.0f);
-        if (p_hat == 0.0f) return;
-
-        float p = groupClusterPairInfo_VRPG2.leafNodePdf;
-        float m = 1.0f;
-        float w = m * p_hat / max(p, 1e-6f);
-
-        CandidateSampleData_VRPG2 candidateNodeData;
-        candidateNodeData.w = w;
-        candidateNodeData.p_hat = p_hat;
-        int candidateNodeIndex = outgoingIndex * groupClusterCount * Candidate_Samples_Count +
-                                 groupClusterPairInfo_VRPG2.clusterIndex * Candidate_Samples_Count +
-                                 groupClusterPairInfo_VRPG2.candidateNodeIndex;
-        candidateSampleDataBuffer[candidateNodeIndex] = candidateNodeData;
-    }
 }
+
 //--------------------------------------------------------------------------------------------------------------------------------------------------------
 groupshared float groupWSums[Candidate_Samples_Count / 32];
 
@@ -387,14 +383,16 @@ groupshared float groupWSums[Candidate_Samples_Count / 32];
 void computeMain_createCandidatePrefixWSum(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
     if (groupThreadIndex == 0) groupClusterCount = GlobalInfoBuffer[0].ClusterCount;
     GroupMemoryBarrierWithGroupSync();
-    int clusterCount = groupClusterCount;
+    int clusterCount = int(groupClusterCount);
 
     int clusterIndex = threadGroupIndex % clusterCount;
     int outgoingIndex = threadGroupIndex / clusterCount;
     int candidateNodeIndex = groupThreadIndex;
 
-    int candidateNodeGlobalIndex = outgoingIndex * groupClusterCount * Candidate_Samples_Count + clusterIndex * Candidate_Samples_Count + candidateNodeIndex;
-    float w = candidateSampleDataBuffer[candidateNodeGlobalIndex].w;
+    int candidateNodeGlobalIndex = outgoingIndex * clusterCount * Candidate_Samples_Count + clusterIndex * Candidate_Samples_Count + candidateNodeIndex;
+    // The init pass no longer clears the whole candidate weight table; mask the stale slots.
+    const int nodeCount = int(candidatePoolInfoBuffer[clusterIndex].candidateNodeCount);
+    float w = candidateNodeIndex < nodeCount ? candidateSampleDataBuffer[candidateNodeGlobalIndex].w : 0.0f;
 
     int warpIndex = groupThreadIndex / 32;
     int warpLane = groupThreadIndex & 31;

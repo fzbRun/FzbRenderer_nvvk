@@ -61,6 +61,7 @@ void LightClustering_VRPG::clean() {
 }
 void LightClustering_VRPG::uiRender() {
 #ifndef NDEBUG
+	bool& UIModified = Application::UIModified;
 	namespace PE = nvgui::PropertyEditor;
 	if (ImGui::CollapsingHeader(std::string("Light Clustering ").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
 		ImGui::Indent(20.0f);
@@ -69,7 +70,7 @@ void LightClustering_VRPG::uiRender() {
 		std::vector<const char*> normalIndexNames_pointers;
 		for (const auto& normalIndexName : normalIndexNames)
 			normalIndexNames_pointers.push_back(normalIndexName.c_str());
-		ImGui::Combo("normal_E", &debugPushConstant.normalIndex_E, normalIndexNames_pointers.data(), static_cast<int>(normalIndexNames_pointers.size()));
+		UIModified |= ImGui::Combo("normal_E", &debugPushConstant.normalIndex_E, normalIndexNames_pointers.data(), static_cast<int>(normalIndexNames_pointers.size()));
 
 		int maxLayer = int(VRPG2Renderer::setting.lightOctreeDepth);
 		std::vector<std::string> layerMapNames(maxLayer + 1);
@@ -77,9 +78,9 @@ void LightClustering_VRPG::uiRender() {
 		std::vector<const char*> layerMapNames_pointers;
 		for (const auto& layerMapName : layerMapNames)
 			layerMapNames_pointers.push_back(layerMapName.c_str());
-		ImGui::Combo("Light Tree Layer", &debugPushConstant.curLayer_E, layerMapNames_pointers.data(), static_cast<int>(layerMapNames_pointers.size()));
+		UIModified |= ImGui::Combo("Light Tree Layer", &debugPushConstant.curLayer_E, layerMapNames_pointers.data(), static_cast<int>(layerMapNames_pointers.size()));
 
-		ImGui::Checkbox("Show Light Tree", &showLightTree);
+		UIModified |= ImGui::Checkbox("Show Light Tree", &showLightTree);
 
 		ImGui::Unindent(20.0f);
 	}

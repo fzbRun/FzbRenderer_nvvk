@@ -42,11 +42,13 @@ void computeMain_init(uint threadIndex: SV_DispatchThreadID, uint threadGroupInd
     int threadTotalCount = OUTGOING_COUNT_VRPG2 * clusterCount * Candidate_Samples_Count;
     if (threadIndex >= threadTotalCount) return;
 
-    CandidateSampleData_VRPG2 candidateData;
-    candidateData.w = 0.0f;
-    candidateData.p_hat = 0.0f;
-    candidateSampleDataBuffer[threadIndex] = candidateData;
     if (threadIndex < clusterCount * Candidate_Samples_Count) candidateSubTreeInfoBuffer[threadIndex].subTreeNodeIndex_layer = -1;
+    if (threadIndex < clusterCount * Candidate_Samples_Count)
+    {
+        candidateSubTreeInfoBuffer[threadIndex].subTreeNodeIndex_layer = -1;
+        candidateSubTreeInfoBuffer[threadIndex].leafStart = 0;
+        candidateSubTreeInfoBuffer[threadIndex].leafEnd = 0;
+    }
 
     if (threadIndex < clusterCount) {
         candidatePoolInfoBuffer[threadIndex].candidateNodeCount = 1;

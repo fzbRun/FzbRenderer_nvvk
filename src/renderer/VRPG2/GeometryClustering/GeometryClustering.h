@@ -52,8 +52,35 @@ private:	void createSource();
 	nvvk::Buffer nearbyClusterTempInfoBuffer;
 	VkShaderEXT computeShader_dispatchGetNearbyCluster{};
 	VkShaderEXT computeShader_getNearbyCluster1{};
+	VkShaderEXT computeShader_getNearbyCluster1Warp{};
 	VkShaderEXT computeShader_getNearbyCluster2{};
+	VkShaderEXT computeShader_FillNearbyExtraInfo{};
+	VkShaderEXT computeShader_ClusterLabelGrid{};
 	void getNearbyClusterInfo(VkCommandBuffer cmd);
+	void createClusterLabelGrid(VkCommandBuffer cmd);
+
+	// TEMP(perf): GPU timestamp timing for the nearby-cluster passes (removed after this series).
+	bool       gcTimingEnabled = false;
+	bool       gcTimingPending = false;
+	VkQueryPool gcTimingQueryPool = VK_NULL_HANDLE;
+	nvvk::Buffer gcTimingReadback;
+	float      gcTimingTimestampPeriod = 0.0f;
+	double     gcTimingSumMs = 0.0;
+	int        gcTimingCount = 0;
+	int        gcTimingPrintFrame = 512;
+	void createGpuTimingResources();
+	void readGpuTiming();
+	void beginGpuTiming(VkCommandBuffer cmd);
+	void endGpuTiming(VkCommandBuffer cmd);
+
+	// TEMP(debug): NearbyClusterInfo dump to validate the neighbour pass (removed with the perf series).
+	nvvk::Buffer nearbyDumpBuffer;
+	bool         nearbyDumpEnabled = false;
+	bool         nearbyDumpPending = false;
+	int          nearbyDumpFrame = 6;
+	void readNearbyDump();
+
+
 
 	shaderio::GeometryClusteringPushConstant_VRPG pushConstant{};
 	VkPushConstantsInfo pushInfo;

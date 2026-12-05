@@ -45,6 +45,8 @@ struct LightInjectGlobalInfo_VRPG {
 };
 
 #define LIGHTINJECT_CS_THREADGROUP_SIZE 256
+// One warp handles one light tree node: lane = sample index (looped when spv > 32).
+#define LIGHTINJECT_SAMPLES_PER_WARP 32
 
 //------------------------------------------------------------------------------------------
 // Debug GBuffer of the light injection (VRPG: LightInjectGBuffer::LightInjectResult). The

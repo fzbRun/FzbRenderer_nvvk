@@ -1,4 +1,20 @@
 #pragma once
+int getVoxelIndexFromCoord(int3 voxelIndex, int voxelCount) {
+    int voxelTotalCount = voxelCount * voxelCount * voxelCount;
+    int voxelIndexU = 0;
+    while (voxelTotalCount > 1) {
+        voxelCount = voxelCount / 2;
+        voxelTotalCount = voxelTotalCount / 8;
+        uint3 offset = voxelIndex / voxelCount;
+        voxelIndexU += offset.z * 4 * voxelTotalCount;
+        voxelIndex.z -= offset.z * voxelCount;
+        voxelIndexU += offset.y * 2 * voxelTotalCount;
+        voxelIndex.y -= offset.y * voxelCount;
+        voxelIndexU += offset.x * voxelTotalCount;
+        voxelIndex.x -= offset.x * voxelCount;
+    }
+    return voxelIndexU;
+}
 int getVoxelIndex(float3 worldPos, float3 voxelGroupStartPos, float3 voxelSize, int voxelCount) {
     /*
     We determine whether a pos is located in a node by checking whether it is contained within the aabb of the node in the order of 0-7.

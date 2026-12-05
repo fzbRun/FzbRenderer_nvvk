@@ -383,6 +383,13 @@ bool isPosInDirectionLight(float3 pos, Light light) {
     }
     return false;
 }
+bool isPosInLight(float3 pos, SceneInfo* sceneInfo) {
+    for(int i = 0; i < NEE_MAX_SAMPLE_NUM; ++i) {
+        Light light = sceneInfo.lights[i];
+        if (isPosInDirectionLight(pos, light)) return true;
+    }
+    return false;
+}
 
 bool hitRectangle(inout float3 hitPos, float3 rayOrigin, float3 rayDirection, float3 rectanglePos, float3 E1, float3 E2) {
     float3 S = rayOrigin - rectanglePos;

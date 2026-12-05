@@ -13,6 +13,25 @@
 [[vk::binding(RISBindingPoints_VRPG2::eGlobalInfo)]] RWStructuredBuffer<GlobalInfo_VRPG2, ScalarDataLayout> GlobalInfoBuffer;
 [[vk::binding(RISBindingPoints_VRPG2::eRISGlobalInfo)]] RWStructuredBuffer<RISGlobalInfo_VRPG2, ScalarDataLayout> risGlobalInfoBuffer;
 
+// TEMP(debug): capacity guards for the M>32 candidate passes. A violation must never corrupt
+// neighbouring GPU memory; it is reported through RISGlobalInfo_VRPG2::errorFlags instead.
+#define RIS_POOL_NODE_CAPACITY (ClusterMaxCount_VRPG * Candidate_Samples_Count)
+#define RIS_CLUSTER_PAIR_CAPACITY (ClusterMaxCount_VRPG * Candidate_Samples_Count)
+void risMarkError(uint flag) { InterlockedOr(risGlobalInfoBuffer[0].errorFlags, flag); }
+
+// TEMP(debug): bounded writes for the NDEBUG-only candidate debug views. A stale/out-of-range
+// index must never fault the GPU in Debug builds.
+void risDebugNodeCount(int iteration, int count) {
+    if (iteration >= 0 && iteration < MAX_OCTREE_LAYER_VRPG2)
+        pushConst.globalInfoAddress.candidateNodeCounts[iteration] = count;
+}
+void risDebugIterResult(int iteration, int index, int layer, int node) {
+    if (iteration >= 0 && iteration < MAX_OCTREE_LAYER_VRPG2 && index >= 0 && index < Candidate_Samples_Count) {
+        pushConst.globalInfoAddress.itertionResult[iteration][index] = { layer, node };
+    }
+}
+
+
 [[vk::binding(RISBindingPoints_VRPG2::eClusterPairInfo)]] RWStructuredBuffer<ClusterPairInfo_VRPG2, ScalarDataLayout> clusterPairInfoBuffer;
 [[vk::binding(RISBindingPoints_VRPG2::eClusterPairHitInfo)]] RWStructuredBuffer<ClusterPairHitInfo_VRPG2, ScalarDataLayout> clusterPairHitTestInfoBuffer;
 
@@ -194,6 +213,112 @@ bool traceRay2(RayDesc ray, float3 nodeNormal, AABB nodeAabb, inout HitInfo hitI
     return true;
 }
 
+//------------------------------------------------------------------------------------------------------------------------
+// Candidate-pool scope. M == 32 keeps the original one-warp-per-cluster code (single warp).
+// For M > 32 the shaders use one threadgroup of M threads per cluster (M <= 1024): warp-level
+// reductions are completed inside the threadgroup through groupshared memory, so no cross-
+// threadgroup synchronization is required. Candidate_Samples_Count must be a multiple of 32.
+//------------------------------------------------------------------------------------------------------------------------
+void risWritePoolNode(int index, CandidatePoolNodeInfo_VRPG2 value) {
+    if (index >= 0 && index < RIS_POOL_NODE_CAPACITY) candidatePoolNodeInfoBuffer[index] = value;
+    else risMarkError(1u);
+}
+void risWriteClusterPair(int index, ClusterPairInfo_VRPG2 value) {
+    if (index >= 0 && index < RIS_CLUSTER_PAIR_CAPACITY) clusterPairInfoBuffer[index] = value;
+    else risMarkError(2u);
+}
+
+#if Candidate_Samples_Count > 32
+#define RIS_CANDIDATE_WARPS (Candidate_Samples_Count / 32)
+groupshared uint  gCandidateWarpSums[RIS_CANDIDATE_WARPS];
+groupshared uint  gCandidateWarpAll[RIS_CANDIDATE_WARPS];
+groupshared float gCandidateWarpMin[RIS_CANDIDATE_WARPS];
+groupshared uint  gCandidateWarpFirst[RIS_CANDIDATE_WARPS];
+groupshared uint  gCandidateBroadcastUint;
+groupshared int   gCandidateBroadcastInt;
+
+uint risCandidateSum(uint groupThreadIndex, uint value) {
+    const uint warp = groupThreadIndex >> 5u;
+    const uint warpSum = WaveActiveSum(value);
+    if ((groupThreadIndex & 31u) == 0u) gCandidateWarpSums[warp] = warpSum;
+    GroupMemoryBarrierWithGroupSync();
+    uint total = 0u;
+    for (uint i = 0u; i < RIS_CANDIDATE_WARPS; ++i) total += gCandidateWarpSums[i];
+    return total;
+}
+
+uint risCandidatePrefixSum(uint groupThreadIndex, uint value) {
+    const uint warp = groupThreadIndex >> 5u;
+    const uint lanePrefix = WavePrefixSum(value);
+    const uint warpSum = WaveActiveSum(value);
+    if ((groupThreadIndex & 31u) == 0u) gCandidateWarpSums[warp] = warpSum;
+    GroupMemoryBarrierWithGroupSync();
+    uint base = 0u;
+    for (uint i = 0u; i < warp; ++i) base += gCandidateWarpSums[i];
+    return base + lanePrefix;
+}
+
+bool risCandidateAllTrue(uint groupThreadIndex, bool value) {
+    const uint warp = groupThreadIndex >> 5u;
+    const bool warpAll = WaveActiveAllTrue(value);
+    if ((groupThreadIndex & 31u) == 0u) gCandidateWarpAll[warp] = warpAll ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    bool result = true;
+    for (uint i = 0u; i < RIS_CANDIDATE_WARPS; ++i) result = result && (gCandidateWarpAll[i] != 0u);
+    return result;
+}
+
+float risCandidateMin(uint groupThreadIndex, float value) {
+    const uint warp = groupThreadIndex >> 5u;
+    const float warpMin = WaveActiveMin(value);
+    if ((groupThreadIndex & 31u) == 0u) gCandidateWarpMin[warp] = warpMin;
+    GroupMemoryBarrierWithGroupSync();
+    float result = gCandidateWarpMin[0];
+    for (uint i = 1u; i < RIS_CANDIDATE_WARPS; ++i) result = min(result, gCandidateWarpMin[i]);
+    return result;
+}
+
+uint risCandidateFirstIndex(uint groupThreadIndex, bool predicate) {
+    const uint warp = groupThreadIndex >> 5u;
+    const uint mask = WaveActiveBallot(predicate).x;
+    uint first = 0xFFFFFFFFu;
+    if (mask != 0u) first = warp * 32u + firstbitlow(mask);
+    if ((groupThreadIndex & 31u) == 0u) gCandidateWarpFirst[warp] = first;
+    GroupMemoryBarrierWithGroupSync();
+    uint result = 0xFFFFFFFFu;
+    for (uint i = 0u; i < RIS_CANDIDATE_WARPS; ++i) result = min(result, gCandidateWarpFirst[i]);
+    return result;
+}
+
+uint risCandidateBroadcastUint(uint groupThreadIndex, uint value) {
+    if (groupThreadIndex == 0u) gCandidateBroadcastUint = value;
+    GroupMemoryBarrierWithGroupSync();
+    return gCandidateBroadcastUint;
+}
+
+int risCandidateBroadcastIntWriter(uint groupThreadIndex, int value, bool writer) {
+    if (writer) gCandidateBroadcastInt = value;
+    GroupMemoryBarrierWithGroupSync();
+    return gCandidateBroadcastInt;
+}
+
+bool ScaleCandidateNodes(uint groupThreadIndex, float BSum, inout uint validChildNodeCount, inout int candidateNodeCount, inout int offsetInGroup) {
+    bool noExpand = false;
+    offsetInGroup = int(risCandidatePrefixSum(groupThreadIndex, validChildNodeCount));
+    bool allSubTreeInPool = risCandidateAllTrue(groupThreadIndex, offsetInGroup + int(validChildNodeCount) <= Candidate_Samples_Count);
+
+    BSum = validChildNodeCount <= 1 ? 3.4e38f : BSum;
+    while (!allSubTreeInPool) {
+        const float minB = risCandidateMin(groupThreadIndex, BSum);
+        const uint victim = risCandidateFirstIndex(groupThreadIndex, BSum == minB);
+        if (groupThreadIndex == victim) { validChildNodeCount = 1; noExpand = true; BSum = 3.4e38f; }
+        candidateNodeCount = int(risCandidateSum(groupThreadIndex, validChildNodeCount));
+        offsetInGroup = int(risCandidatePrefixSum(groupThreadIndex, validChildNodeCount));
+        allSubTreeInPool = risCandidateAllTrue(groupThreadIndex, offsetInGroup + int(validChildNodeCount) <= Candidate_Samples_Count);
+    }
+    return noExpand;
+}
+#else
 bool ScaleCandidateNodes(int warpLane, float BSum, inout uint validChildNodeCount, inout int candidateNodeCount, inout int offsetInWarp) {
     offsetInWarp = WavePrefixSum(validChildNodeCount);
     bool allSubTreeInPool = offsetInWarp + validChildNodeCount <= Candidate_Samples_Count;
@@ -212,6 +337,7 @@ bool ScaleCandidateNodes(int warpLane, float BSum, inout uint validChildNodeCoun
     }
     return noExpand;
 }
+#endif
 //----------------------------------------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------------------------------------
 // Shared candidate pool expansion, used by both the expand only pass (_1) and the
@@ -219,6 +345,7 @@ bool ScaleCandidateNodes(int warpLane, float BSum, inout uint validChildNodeCoun
 //----------------------------------------------------------------------------------------------------------------------------------------------------
 #define DEBUG_Cluster_Index 215
 
+#if Candidate_Samples_Count == 32
 [numthreads(32, 1, 1)]
 [shader("compute")]
 void computeMain_getCandidateNodes_1(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
@@ -318,16 +445,16 @@ void computeMain_getCandidateNodes_1(uint threadIndex: SV_DispatchThreadID, uint
 
     #ifndef NDEBUG
     if (clusterIndex == pushConst.globalInfoAddress.clusterIndex_G){
-        if (offsetInWarp == 0) pushConst.globalInfoAddress.candidateNodeCounts[pushConst.iterationIndex] = candidateNodeCount;
+        if (offsetInWarp == 0) risDebugNodeCount(int(pushConst.iterationIndex), int(candidateNodeCount));
         if (isLeafNode || noExpand) {
-            pushConst.globalInfoAddress.itertionResult[pushConst.iterationIndex][offsetInWarp] = { candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E};
+            risDebugIterResult(int(pushConst.iterationIndex), offsetInWarp, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
         } else {
             candidatePoolNodeInfo.layer_E = subNodeLayerIndex;
             int validNodeIndex = 0;
             for (int i = 0; i < 8; ++i) {
                 if (Bs[i] == 0.0f) continue;
                 candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
-                pushConst.globalInfoAddress.itertionResult[pushConst.iterationIndex][offsetInWarp + validNodeIndex] = { candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E};
+                risDebugIterResult(int(pushConst.iterationIndex), offsetInWarp + validNodeIndex, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
 
                 ++validNodeIndex;
             }
@@ -336,7 +463,7 @@ void computeMain_getCandidateNodes_1(uint threadIndex: SV_DispatchThreadID, uint
     #endif
 
     if (isLeafNode || noExpand) {
-        candidatePoolNodeInfoBuffer[clusterIndex * Candidate_Samples_Count + offsetInWarp] = candidatePoolNodeInfo;
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInWarp, candidatePoolNodeInfo);
         return;
     }
 
@@ -345,13 +472,121 @@ void computeMain_getCandidateNodes_1(uint threadIndex: SV_DispatchThreadID, uint
     for (int i = 0; i < 8; ++i) {
         if (Bs[i] == 0.0f) continue;
         candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
-        candidatePoolNodeInfoBuffer[clusterIndex * Candidate_Samples_Count + offsetInWarp + validNodeIndex] = candidatePoolNodeInfo;
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInWarp + validNodeIndex, candidatePoolNodeInfo);
 
         ++validNodeIndex;
     }
 }
+#else
+[numthreads(Candidate_Samples_Count, 1, 1)]
+[shader("compute")]
+void computeMain_getCandidateNodes_1(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
+    int clusterCount = GlobalInfoBuffer[0].ClusterCount;
+    int clusterIndex = threadGroupIndex;
+    if (clusterIndex >= clusterCount) return;
+    if (threadIndex == 0) GlobalInfoBuffer[0].cmd.x = clusterCount;
+
+    CandidatePoolInfo_VRPG2 candidatePoolInfo = candidatePoolInfoBuffer[clusterIndex];
+    const bool active = groupThreadIndex < candidatePoolInfo.candidateNodeCount;
+    CandidatePoolNodeInfo_VRPG2 candidatePoolNodeInfo;
+    candidatePoolNodeInfo.valid = false; candidatePoolNodeInfo.layer_E = 0; candidatePoolNodeInfo.nodeIndex_E = 0;
+    if (active) candidatePoolNodeInfo = candidatePoolNodeInfoBuffer[clusterIndex * Candidate_Samples_Count + groupThreadIndex];
+    const bool candidateNodeValid = active && candidatePoolNodeInfo.valid == 1;
+    int candidateNodeCount = int(risCandidateSum(groupThreadIndex, candidateNodeValid ? 1u : 0u));
+    if (candidateNodeCount == 0) {
+        if (groupThreadIndex == 0) candidatePoolInfoBuffer[clusterIndex].candidateNodeCount = 0;
+        return;
+    }
+
+    OctreeNodeInfo_VRPG2 clusterInfo = ClusterInfo_SVO[clusterIndex];
+    ClusterData_Octree_VRPG nodeData_G = ClusterData_Octree[clusterInfo.layerIndex][clusterInfo.nodeIndex];
+    float3 nodeCenterPos_G = (nodeData_G.aabb.maximum + nodeData_G.aabb.minimum) * 0.5f;
+
+    uint seed = xxhash32(uint3(clusterIndex, groupThreadIndex, (uint)pushConst.frameIndex));
+    seed = risCandidateBroadcastUint(groupThreadIndex, seed);
+
+    const bool isLeafNode = candidateNodeValid && candidatePoolNodeInfo.layer_E == pushConst.lightOctreeMaxLayer;
+    int subNodeLayerIndex = candidatePoolNodeInfo.layer_E + 1;
+    int subNodeStartIndex = candidatePoolNodeInfo.nodeIndex_E * 8;
+
+    float BSum = 0.0f; float Bs[8];
+    for (int i = 0; i < 8; ++i) Bs[i] = 0.0f;
+    uint validChildNodeCount = isLeafNode ? 1u : 0u;
+    if (candidateNodeValid && !isLeafNode) {
+        for (int i = 0; i < 8; ++i) {
+            if (subNodeLayerIndex == 0 && i >= 6) break;
+            int subNodeIndex = subNodeStartIndex + i;
+            LightNodeData_Octree_VRPG nodeData_E = LightNodeData_Octree[subNodeLayerIndex][subNodeIndex];
+            if (all(nodeData_E.radiance == 0.0f)) continue;
+            if (length(nodeData_E.meanNormal.xyz) > 1e-6f) {
+                float3 lightNormal = normalize(nodeData_E.meanNormal.xyz);
+                float3 lightMin = nodeData_E.aabb.minimum;
+                float3 lightMax = nodeData_E.aabb.maximum;
+                float minProjection = dot(lightNormal, float3(
+                    lightNormal.x >= 0.0f ? lightMin.x : lightMax.x,
+                    lightNormal.y >= 0.0f ? lightMin.y : lightMax.y,
+                    lightNormal.z >= 0.0f ? lightMin.z : lightMax.z));
+                float gProjection = dot(lightNormal, nodeCenterPos_G);
+                if (gProjection - minProjection <= 0.01f) continue;
+            }
+            float I = dot(nodeData_E.radiance, 1.0f);
+            float3 MUpperBound = MaxCosToAABB(nodeCenterPos_G, nodeData_G.meanNormal.xyz, nodeData_E.aabb.minimum, nodeData_E.aabb.maximum);
+            float GUpperBound = getLightGUpperBound(nodeData_E, nodeCenterPos_G);
+            float3 center = (nodeData_E.aabb.maximum + nodeData_E.aabb.minimum) * 0.5f;
+            float diagonalLength = length(nodeData_E.aabb.maximum - nodeData_E.aabb.minimum);
+            float dd = max(length(nodeCenterPos_G - center), diagonalLength + 1e-3f);
+            float B = I * dot(MUpperBound, 1.0f) * GUpperBound / (dd * dd);
+            if (B == 0.0f) continue;
+            Bs[i] = B;
+            BSum += B;
+            ++validChildNodeCount;
+        }
+    }
+    const int groupValidChildCount = int(risCandidateSum(groupThreadIndex, validChildNodeCount));
+    if (groupValidChildCount == 0) return;
+
+    candidateNodeCount = groupValidChildCount;
+    int offsetInGroup = 0;
+    bool noExpand = ScaleCandidateNodes(groupThreadIndex, BSum, validChildNodeCount, candidateNodeCount, offsetInGroup);
+    const bool firstContributor = validChildNodeCount > 0u && offsetInGroup == 0;
+    if (firstContributor) candidatePoolInfoBuffer[clusterIndex].candidateNodeCount = candidateNodeCount;
+
+    #ifndef NDEBUG
+    if (clusterIndex == pushConst.globalInfoAddress.clusterIndex_G) {
+        if (offsetInGroup == 0) risDebugNodeCount(int(pushConst.iterationIndex), int(candidateNodeCount));
+        if (isLeafNode || noExpand) {
+            risDebugIterResult(int(pushConst.iterationIndex), offsetInGroup, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
+        } else {
+            candidatePoolNodeInfo.layer_E = subNodeLayerIndex;
+            int validNodeIndex = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (Bs[i] == 0.0f) continue;
+                candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
+                risDebugIterResult(int(pushConst.iterationIndex), offsetInGroup + validNodeIndex, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
+                ++validNodeIndex;
+            }
+        }
+    }
+    #endif
+
+    if (validChildNodeCount == 0u) return;
+    if (isLeafNode || noExpand) {
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInGroup, candidatePoolNodeInfo);
+        return;
+    }
+    candidatePoolNodeInfo.layer_E = subNodeLayerIndex;
+    int validNodeIndex = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (Bs[i] == 0.0f) continue;
+        candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInGroup + validNodeIndex, candidatePoolNodeInfo);
+        ++validNodeIndex;
+    }
+}
+#endif
 //----------------------------------------------------------------------------------------------------------------------------------------------------
-// Candidate_Samples_Count must equal 32
+#if Candidate_Samples_Count == 32
+// M == 32: one warp per cluster (see the #else branch for M > 32).
 [numthreads(32, 1, 1)]
 [shader("compute")]
 void computeMain_getCandidateNodes_2(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
@@ -469,16 +704,16 @@ void computeMain_getCandidateNodes_2(uint threadIndex: SV_DispatchThreadID, uint
 
     #ifndef NDEBUG
     if (clusterIndex == pushConst.globalInfoAddress.clusterIndex_G){
-        if (offsetInWarp == 0) pushConst.globalInfoAddress.candidateNodeCounts[pushConst.iterationIndex] = candidateNodeCount;
+        if (offsetInWarp == 0) risDebugNodeCount(int(pushConst.iterationIndex), int(candidateNodeCount));
         if (isLeafNode || noExpand) {
-            pushConst.globalInfoAddress.itertionResult[pushConst.iterationIndex][offsetInWarp] = { candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E};
+            risDebugIterResult(int(pushConst.iterationIndex), offsetInWarp, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
         } else {
             candidatePoolNodeInfo.layer_E = subNodeLayerIndex;
             int validNodeIndex = 0;
             for (int i = 0; i < 8; ++i) {
                 if (Bs[i] == 0.0f) continue;
                 candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
-                pushConst.globalInfoAddress.itertionResult[pushConst.iterationIndex][offsetInWarp + validNodeIndex] = { candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E};
+                risDebugIterResult(int(pushConst.iterationIndex), offsetInWarp + validNodeIndex, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
 
                 ++validNodeIndex;
             }
@@ -488,7 +723,7 @@ void computeMain_getCandidateNodes_2(uint threadIndex: SV_DispatchThreadID, uint
 
     ClusterPairInfo_VRPG2 clusterPairInfo;
     if (isLeafNode || noExpand) {
-        candidatePoolNodeInfoBuffer[clusterIndex * Candidate_Samples_Count + offsetInWarp] = candidatePoolNodeInfo;
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInWarp, candidatePoolNodeInfo);
 
         clusterPairInfo.layerIndex_G = clusterInfo.layerIndex;
         clusterPairInfo.nodeIndex_G = clusterInfo.nodeIndex;
@@ -496,7 +731,7 @@ void computeMain_getCandidateNodes_2(uint threadIndex: SV_DispatchThreadID, uint
         clusterPairInfo.layerIndex_E = candidatePoolNodeInfo.layer_E;
         clusterPairInfo.nodeIndex_E = candidatePoolNodeInfo.nodeIndex_E;
         clusterPairInfo.candidateNodeIndex = offsetInWarp;
-        clusterPairInfoBuffer[clusterPairOffset + offsetInWarp] = clusterPairInfo;
+        risWriteClusterPair(clusterPairOffset + offsetInWarp, clusterPairInfo);
 
         return;
     }
@@ -506,7 +741,7 @@ void computeMain_getCandidateNodes_2(uint threadIndex: SV_DispatchThreadID, uint
     for (int i = 0; i < 8; ++i) {
         if (Bs[i] == 0.0f) continue;
         candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
-        candidatePoolNodeInfoBuffer[clusterIndex * Candidate_Samples_Count + offsetInWarp + validNodeIndex] = candidatePoolNodeInfo;
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInWarp + validNodeIndex, candidatePoolNodeInfo);
 
         clusterPairInfo.layerIndex_G = clusterInfo.layerIndex;
         clusterPairInfo.nodeIndex_G = clusterInfo.nodeIndex;
@@ -514,18 +749,149 @@ void computeMain_getCandidateNodes_2(uint threadIndex: SV_DispatchThreadID, uint
         clusterPairInfo.layerIndex_E = subNodeLayerIndex;
         clusterPairInfo.nodeIndex_E = subNodeStartIndex + i;
         clusterPairInfo.candidateNodeIndex = offsetInWarp + validNodeIndex;
-        clusterPairInfoBuffer[clusterPairOffset + offsetInWarp + validNodeIndex] = clusterPairInfo;
+        risWriteClusterPair(clusterPairOffset + offsetInWarp + validNodeIndex, clusterPairInfo);
 
         ++validNodeIndex;
     }
 }
 
+#else
+[numthreads(Candidate_Samples_Count, 1, 1)]
+[shader("compute")]
+void computeMain_getCandidateNodes_2(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
+    if (threadIndex == 0) GlobalInfoBuffer[0].cmd.x = 1;
+
+    int clusterCount = GlobalInfoBuffer[0].ClusterCount;
+    int clusterIndex = threadGroupIndex;
+    if (clusterIndex >= clusterCount) return;
+
+    CandidatePoolInfo_VRPG2 candidatePoolInfo = candidatePoolInfoBuffer[clusterIndex];
+    const bool active = groupThreadIndex < candidatePoolInfo.candidateNodeCount;
+    CandidatePoolNodeInfo_VRPG2 candidatePoolNodeInfo;
+    candidatePoolNodeInfo.valid = false; candidatePoolNodeInfo.layer_E = 0; candidatePoolNodeInfo.nodeIndex_E = 0;
+    if (active) candidatePoolNodeInfo = candidatePoolNodeInfoBuffer[clusterIndex * Candidate_Samples_Count + groupThreadIndex];
+    const bool candidateNodeValid = active && candidatePoolNodeInfo.valid == 1;
+    int candidateNodeCount = int(risCandidateSum(groupThreadIndex, candidateNodeValid ? 1u : 0u));
+    if (candidateNodeCount == 0) {
+        if (groupThreadIndex == 0) candidatePoolInfoBuffer[clusterIndex].candidateNodeCount = 0;
+        return;
+    }
+
+    OctreeNodeInfo_VRPG2 clusterInfo = ClusterInfo_SVO[clusterIndex];
+    ClusterData_Octree_VRPG nodeData_G = ClusterData_Octree[clusterInfo.layerIndex][clusterInfo.nodeIndex];
+    float3 nodeCenterPos_G = (nodeData_G.aabb.maximum + nodeData_G.aabb.minimum) * 0.5f;
+
+    uint seed = xxhash32(uint3(clusterIndex, groupThreadIndex, (uint)pushConst.frameIndex));
+    seed = risCandidateBroadcastUint(groupThreadIndex, seed);
+
+    const bool isLeafNode = candidateNodeValid && candidatePoolNodeInfo.layer_E == pushConst.lightOctreeMaxLayer;
+    int subNodeLayerIndex = candidatePoolNodeInfo.layer_E + 1;
+    int subNodeStartIndex = candidatePoolNodeInfo.nodeIndex_E * 8;
+
+    float BSum = 0.0f; float Bs[8];
+    for (int i = 0; i < 8; ++i) Bs[i] = 0.0f;
+    uint validChildNodeCount = isLeafNode ? 1u : 0u;
+    if (candidateNodeValid && !isLeafNode) {
+        for (int i = 0; i < 8; ++i) {
+            if (subNodeLayerIndex == 0 && i >= 6) break;
+            int subNodeIndex = subNodeStartIndex + i;
+            LightNodeData_Octree_VRPG nodeData_E = LightNodeData_Octree[subNodeLayerIndex][subNodeIndex];
+            if (all(nodeData_E.radiance == 0.0f)) continue;
+            if (length(nodeData_E.meanNormal.xyz) > 1e-6f) {
+                float3 lightNormal = normalize(nodeData_E.meanNormal.xyz);
+                float3 lightMin = nodeData_E.aabb.minimum;
+                float3 lightMax = nodeData_E.aabb.maximum;
+                float minProjection = dot(lightNormal, float3(
+                    lightNormal.x >= 0.0f ? lightMin.x : lightMax.x,
+                    lightNormal.y >= 0.0f ? lightMin.y : lightMax.y,
+                    lightNormal.z >= 0.0f ? lightMin.z : lightMax.z));
+                float gProjection = dot(lightNormal, nodeCenterPos_G);
+                if (gProjection - minProjection <= 0.01f) continue;
+            }
+            float I = dot(nodeData_E.radiance, 1.0f);
+            float3 MUpperBound = MaxCosToAABB(nodeCenterPos_G, nodeData_G.meanNormal.xyz, nodeData_E.aabb.minimum, nodeData_E.aabb.maximum);
+            float GUpperBound = getLightGUpperBound(nodeData_E, nodeCenterPos_G);
+            float3 center = (nodeData_E.aabb.maximum + nodeData_E.aabb.minimum) * 0.5f;
+            float diagonalLength = length(nodeData_E.aabb.maximum - nodeData_E.aabb.minimum);
+            float dd = max(length(nodeCenterPos_G - center), diagonalLength + 1e-3f);
+            float B = I * dot(MUpperBound, 1.0f) * GUpperBound / (dd * dd);
+            if (B == 0.0f) continue;
+            Bs[i] = B;
+            BSum += B;
+            ++validChildNodeCount;
+        }
+    }
+    const int groupValidChildCount = int(risCandidateSum(groupThreadIndex, validChildNodeCount));
+    if (groupValidChildCount == 0) {
+        if (groupThreadIndex == 0) candidatePoolInfoBuffer[clusterIndex].candidateNodeCount = 0;
+        return;
+    }
+
+    candidateNodeCount = groupValidChildCount;
+    int offsetInGroup = 0;
+    bool noExpand = ScaleCandidateNodes(groupThreadIndex, BSum, validChildNodeCount, candidateNodeCount, offsetInGroup);
+    const bool firstContributor = validChildNodeCount > 0u && offsetInGroup == 0;
+    int clusterPairOffset = 0;
+    if (firstContributor) {
+        candidatePoolInfoBuffer[clusterIndex].candidateNodeCount = candidateNodeCount;
+        InterlockedAdd(risGlobalInfoBuffer[0].clusterPairCount, candidateNodeCount, clusterPairOffset);
+    }
+    clusterPairOffset = risCandidateBroadcastIntWriter(groupThreadIndex, clusterPairOffset, firstContributor);
+
+    #ifndef NDEBUG
+    if (clusterIndex == pushConst.globalInfoAddress.clusterIndex_G) {
+        if (offsetInGroup == 0) risDebugNodeCount(int(pushConst.iterationIndex), int(candidateNodeCount));
+        if (isLeafNode || noExpand) {
+            risDebugIterResult(int(pushConst.iterationIndex), offsetInGroup, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
+        } else {
+            candidatePoolNodeInfo.layer_E = subNodeLayerIndex;
+            int validNodeIndex = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (Bs[i] == 0.0f) continue;
+                candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
+                risDebugIterResult(int(pushConst.iterationIndex), offsetInGroup + validNodeIndex, candidatePoolNodeInfo.layer_E, candidatePoolNodeInfo.nodeIndex_E);
+                ++validNodeIndex;
+            }
+        }
+    }
+    #endif
+
+    if (validChildNodeCount == 0u) return;
+    ClusterPairInfo_VRPG2 clusterPairInfo;
+    clusterPairInfo.layerIndex_G = clusterInfo.layerIndex;
+    clusterPairInfo.nodeIndex_G = clusterInfo.nodeIndex;
+    clusterPairInfo.clusterIndex = threadGroupIndex;
+    if (isLeafNode || noExpand) {
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInGroup, candidatePoolNodeInfo);
+        clusterPairInfo.layerIndex_E = candidatePoolNodeInfo.layer_E;
+        clusterPairInfo.nodeIndex_E = candidatePoolNodeInfo.nodeIndex_E;
+        clusterPairInfo.candidateNodeIndex = offsetInGroup;
+        risWriteClusterPair(clusterPairOffset + offsetInGroup, clusterPairInfo);
+        return;
+    }
+    candidatePoolNodeInfo.layer_E = subNodeLayerIndex;
+    int validNodeIndex = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (Bs[i] == 0.0f) continue;
+        candidatePoolNodeInfo.nodeIndex_E = subNodeStartIndex + i;
+        risWritePoolNode(clusterIndex * Candidate_Samples_Count + offsetInGroup + validNodeIndex, candidatePoolNodeInfo);
+        clusterPairInfo.layerIndex_E = subNodeLayerIndex;
+        clusterPairInfo.nodeIndex_E = subNodeStartIndex + i;
+        clusterPairInfo.candidateNodeIndex = offsetInGroup + validNodeIndex;
+        risWriteClusterPair(clusterPairOffset + offsetInGroup + validNodeIndex, clusterPairInfo);
+        ++validNodeIndex;
+    }
+}
+#endif
 //--------------------------------------------------------------------------------------------------------------------------------------------------------
 #define HitTestCount 4
 
 [numthreads(1, 1, 1)]
 [shader("compute")]
 void computeMain_getCandidateNodes_3() {
+    // TEMP(debug): the candidate pair table has ClusterMaxCount * M entries; report overflow.
+    if (risGlobalInfoBuffer[0].clusterPairCount > uint(RIS_CLUSTER_PAIR_CAPACITY))
+        InterlockedOr(risGlobalInfoBuffer[0].errorFlags, 4u);
     GlobalInfoBuffer[0].cmd.x = (risGlobalInfoBuffer[0].clusterPairCount * HitTestCount + 255) / 256;
 }
 //----------------------------------------------------------------------------------------------------------------------------------------------------
@@ -621,6 +987,7 @@ void computeMain_getCandidateNodes_4(uint threadIndex: SV_DispatchThreadID, uint
     if (threadIndex == 0) GlobalInfoBuffer[0].cmd.x = GlobalInfoBuffer[0].ClusterCount;
 }
 //--------------------------------------------------------------------------------------------------------------------------------------------------------
+#if Candidate_Samples_Count == 32
 [numthreads(32, 1, 1)]
 [shader("compute")]
 void computeMain_getCandidateNodes_5(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
@@ -656,11 +1023,50 @@ void computeMain_getCandidateNodes_5(uint threadIndex: SV_DispatchThreadID, uint
     clusterPairInfo.layerIndex_E = candidatePoolNodeInfo.layer_E;
     clusterPairInfo.nodeIndex_E = candidatePoolNodeInfo.nodeIndex_E;
     clusterPairInfo.candidateNodeIndex = validNodeIndex;
-    clusterPairInfoBuffer[clusterPairOffset + validNodeIndex] = clusterPairInfo;
+    risWriteClusterPair(clusterPairOffset + validNodeIndex, clusterPairInfo);
 
     if (threadIndex == 0) GlobalInfoBuffer[0].cmd.x = 1;
 }
 
+#else
+[numthreads(Candidate_Samples_Count, 1, 1)]
+[shader("compute")]
+void computeMain_getCandidateNodes_5(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
+    int clusterCount = GlobalInfoBuffer[0].ClusterCount;
+    int clusterIndex = threadGroupIndex;
+    if (clusterIndex >= clusterCount) return;
+
+    CandidatePoolInfo_VRPG2 candidatePoolInfo = candidatePoolInfoBuffer[clusterIndex];
+    const bool active = groupThreadIndex < candidatePoolInfo.candidateNodeCount;
+    CandidatePoolNodeInfo_VRPG2 candidatePoolNodeInfo;
+    candidatePoolNodeInfo.valid = false; candidatePoolNodeInfo.layer_E = 0; candidatePoolNodeInfo.nodeIndex_E = 0;
+    if (active) candidatePoolNodeInfo = candidatePoolNodeInfoBuffer[clusterIndex * Candidate_Samples_Count + groupThreadIndex];
+    const bool candidateNodeValid = active && candidatePoolNodeInfo.valid == 1;
+    int candidateNodeCount = int(risCandidateSum(groupThreadIndex, candidateNodeValid ? 1u : 0u));
+    int validNodeIndex = int(risCandidatePrefixSum(groupThreadIndex, candidateNodeValid ? 1u : 0u));
+
+    int clusterPairOffset = 0;
+    const bool writerThread = groupThreadIndex == 0;
+    if (writerThread) {
+        candidatePoolInfoBuffer[clusterIndex].candidateNodeCount = candidateNodeCount;
+        InterlockedAdd(risGlobalInfoBuffer[0].clusterPairCount, candidateNodeCount, clusterPairOffset);
+    }
+    clusterPairOffset = risCandidateBroadcastIntWriter(groupThreadIndex, clusterPairOffset, writerThread);
+
+    if (!active) return;
+    OctreeNodeInfo_VRPG2 clusterInfo = ClusterInfo_SVO[clusterIndex];
+    ClusterPairInfo_VRPG2 clusterPairInfo;
+    clusterPairInfo.layerIndex_G = clusterInfo.layerIndex;
+    clusterPairInfo.nodeIndex_G = clusterInfo.nodeIndex;
+    clusterPairInfo.clusterIndex = threadGroupIndex;
+    clusterPairInfo.layerIndex_E = candidatePoolNodeInfo.layer_E;
+    clusterPairInfo.nodeIndex_E = candidatePoolNodeInfo.nodeIndex_E;
+    clusterPairInfo.candidateNodeIndex = validNodeIndex;
+    risWriteClusterPair(clusterPairOffset + validNodeIndex, clusterPairInfo);
+
+    if (threadIndex == 0) GlobalInfoBuffer[0].cmd.x = 1;
+}
+#endif
 //-------------------------------------------------------------------------------------
 #define LIGHTCUT_RELATIVE_ERROR 0.0001f
 

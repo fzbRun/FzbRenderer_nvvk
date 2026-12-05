@@ -16,6 +16,7 @@ struct GeometryInjectionPushConstant_VRPG
 	int instanceIndex;
 	SceneInfo* sceneInfoAddress;
 	int frameIndex;
+	int abVariant = 1; // 0 = per-fragment atomics, 1 = warp-aggregated atomics
 };
 enum class GeometryInjectionBinding_VRPG
 {

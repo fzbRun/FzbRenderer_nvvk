@@ -101,19 +101,30 @@ void computeMain_GetDebugClusterG(uint threadIndex: SV_DispatchThreadID) {
     CallablePayload payload;
     if (!traceRay(ray, payload)) {
         pushConst.globalInfoAddress.clusterIndex_G = -1;
-        printf("not hit geometry!\n");
         return;
     }
     float3 hitPos = payload.hitPos;
     float3 hitNormal = payload.hitNormal;
-    printf("hitPos: %f %f %f, hitNormal: %f %f %f\n", hitPos.x, hitPos.y, hitPos.z, hitNormal.x, hitNormal.y, hitNormal.z);
 
     uint normalIndex = getNormalIndex(payload.hitNormal);
-    int voxelIndex = getVoxelIndex(hitPos, pushConst.VGBStartPos_Size.xyz, pushConst.VGBVoxelSize.xyz, (int)pushConst.VGBStartPos_Size.w);
+    // Debug safety: hits outside the geometry VGB would produce an out-of-range voxel index and
+    // fault the GPU while exploring the debug views.
+    const int vgbResolution = int(pushConst.VGBStartPos_Size.w);
+    const float3 vgbRel = (hitPos - pushConst.VGBStartPos_Size.xyz) / pushConst.VGBVoxelSize.xyz;
+    const int3 vgbVoxel = int3(floor(vgbRel));
+    if (any(vgbVoxel < int3(0)) || any(vgbVoxel >= int3(vgbResolution))) {
+        pushConst.globalInfoAddress.clusterIndex_G = -1;
+        return;
+    }
+    int voxelIndex = vgbVoxel.x + vgbResolution * (vgbVoxel.y + vgbResolution * vgbVoxel.z);
+    if (voxelIndex < 0 || voxelIndex >= int(pushConst.VGBVoxelTotalCount))
+    {
+        pushConst.globalInfoAddress.clusterIndex_G = -1;
+        return;
+    }
     voxelIndex += normalIndex * pushConst.VGBVoxelTotalCount;
     ClusterData_Octree_VRPG nodeData = ClusterData_Octree[pushConst.octreeMaxLayer][voxelIndex];
     if (nodeData.meanNormal.w == 0.0f) {
-        printf("voxel not has geometry!\n");
         return;
     }
 
@@ -122,7 +133,6 @@ void computeMain_GetDebugClusterG(uint threadIndex: SV_DispatchThreadID) {
     bool hasData = nodeLabel_G >= 0;
     if (!hasData) {
         pushConst.globalInfoAddress.clusterIndex_G = -1;
-        printf("normal tree not has geometry!\n");
         return;
     }
 
@@ -137,9 +147,10 @@ void computeMain_GetDebugClusterG(uint threadIndex: SV_DispatchThreadID) {
         float3 nodeStartPos = pushConst.VGBStartPos_Size.xyz;
 
         for (layerIndex_G = 1; layerIndex_G <= pushConst.octreeMaxLayer; ++layerIndex_G) {
-            int3 nodeIndex3 = min(int3((hitPos - nodeStartPos) / nodeSize), 1);
+            int3 nodeIndex3 = clamp(int3((hitPos - nodeStartPos) / nodeSize), int3(0), int3(1));
             int subNodeIndex = nodeIndex3.z * 4 + nodeIndex3.y * 2 + nodeIndex3.x;
             nodeIndex_G = nodeIndex_G * 8 + subNodeIndex;
+            if (nodeIndex_G < 0 || nodeIndex_G >= (6 << (3 * layerIndex_G))) break;
 
             nodeInfo_G = ClusterInfo_Octree[layerIndex_G][nodeIndex_G];
 
@@ -160,23 +171,19 @@ void computeMain_GetDebugClusterG(uint threadIndex: SV_DispatchThreadID) {
     }
     if (!hitIndivisible) {
         pushConst.globalInfoAddress.clusterIndex_G = -1;
-        printf("not Indivisible!\n");
         return;
     }
 
     pushConst.globalInfoAddress.clusterIndex_G = nodeLabel_G;
-    printf("frameIndex: %d, clusterGIndex: %d  totalIndivisible: %d\n", 
-        pushConst.frameIndex, nodeLabel_G, GlobalInfoBuffer[0].ClusterCount);
 
     if (nodeLabel_G >= 0 && nodeLabel_G < int(GlobalInfoBuffer[0].ClusterCount)) {
         OctreeNodeInfo_VRPG2 debugClusterInfo = ClusterInfo_SVO[nodeLabel_G];
+        if (debugClusterInfo.layerIndex < 0 || debugClusterInfo.layerIndex > int(pushConst.octreeMaxLayer) ||
+            debugClusterInfo.nodeIndex < 0 || debugClusterInfo.nodeIndex >= (6 << (3 * debugClusterInfo.layerIndex))) {
+            pushConst.globalInfoAddress.clusterIndex_G = -1;
+            return;
+        }
         ClusterData_Octree_VRPG debugClusterData = ClusterData_Octree[debugClusterInfo.layerIndex][debugClusterInfo.nodeIndex];
-        printf("cluster debug: layer=%d node=%d\nnormal: %f %f %f\naabb=(%f %f %f)-(%f %f %f)\n\n",
-               debugClusterInfo.layerIndex, debugClusterInfo.nodeIndex,
-               debugClusterData.meanNormal.x, debugClusterData.meanNormal.y, debugClusterData.meanNormal.z,
-               debugClusterData.aabb.minimum.x, debugClusterData.aabb.minimum.y, debugClusterData.aabb.minimum.z,
-               debugClusterData.aabb.maximum.x, debugClusterData.aabb.maximum.y, debugClusterData.aabb.maximum.z,
-        );
     }
 }
 
@@ -194,7 +201,11 @@ struct PSout
 VSout vertexMain(uint vertexIndex: SV_VertexID, int instanceIndex: SV_InstanceID) {
     VSout output;
 
-    bool show = pushConst.globalInfoAddress.clusterIndex_G >= 0;
+    const int clusterIndexG = pushConst.globalInfoAddress.clusterIndex_G;
+    const int clusterCount = int(GlobalInfoBuffer[0].ClusterCount);
+    // Debug safety: the selected cluster index can become stale after a clustering rebuild;
+    // an out-of-range SVO/candidate index would make the debug draw fault the GPU.
+    bool show = clusterIndexG >= 0 && clusterIndexG < clusterCount && clusterCount > 0;
     if (!show) {
         output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
         return output;
@@ -205,39 +216,60 @@ VSout vertexMain(uint vertexIndex: SV_VertexID, int instanceIndex: SV_InstanceID
     if (pushConst.mode == 3) {
         int idx = instanceIndex;
         if (idx == 0) {
-            nodeInfo = ClusterInfo_SVO[pushConst.globalInfoAddress.clusterIndex_G];
+            nodeInfo = ClusterInfo_SVO[clusterIndexG];
             output.color = float4(1.0f, 0.0f, 0.0f, 1.0f);
         }
         else {
-            OctreeNodeInfo_VRPG2 nearby = NearbyClusterInfoBuffer[pushConst.globalInfoAddress.clusterIndex_G].nearbyClusterInfos[idx - 1];
-            if (nearby.layerIndex < 0) {
+            if (idx - 1 < 0 || idx - 1 >= VRPG_NEARBY_CLUSTER_COUNT) {
+                output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
+                return output;
+            }
+            OctreeNodeInfo_VRPG2 nearby = NearbyClusterInfoBuffer[clusterIndexG].nearbyClusterInfos[idx - 1];
+            if (nearby.layerIndex < 0 || nearby.layerIndex > int(pushConst.octreeMaxLayer) ||
+                nearby.nodeIndex < 0 || nearby.nodeIndex >= (6 << (3 * nearby.layerIndex))) {
                 output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
                 return output;
             }
             nodeInfo = nearby;
             output.color = float4(0.1f, 1.0f, 0.1f, 1.0f);
         }
+        if (nodeInfo.layerIndex < 0 || nodeInfo.layerIndex > int(pushConst.octreeMaxLayer) ||
+            nodeInfo.nodeIndex < 0 || nodeInfo.nodeIndex >= (6 << (3 * nodeInfo.layerIndex))) {
+            output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
+            return output;
+        }
         nodeAABB = ClusterData_Octree[nodeInfo.layerIndex][nodeInfo.nodeIndex].aabb;
     }
     else {
-        nodeInfo = ClusterInfo_SVO[pushConst.globalInfoAddress.clusterIndex_G];
+        nodeInfo = ClusterInfo_SVO[clusterIndexG];
+        if (nodeInfo.layerIndex < 0 || nodeInfo.layerIndex > int(pushConst.octreeMaxLayer) ||
+            nodeInfo.nodeIndex < 0 || nodeInfo.nodeIndex >= (6 << (3 * nodeInfo.layerIndex))) {
+            output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
+            return output;
+        }
         nodeAABB = ClusterData_Octree[nodeInfo.layerIndex][nodeInfo.nodeIndex].aabb;
         output.color = float4(1.0f, 0.0f, 0.0f, 1.0f);
     }
 
+    const int outgoingIndex = clamp(pushConst.outgoingIndex, 0, OUTGOING_COUNT_VRPG2 - 1);
     if (pushConst.mode == 3) {}
     else if (pushConst.mode == 0) {}
     else if (pushConst.mode == 1) {
-        float3 outgoing = getOutgoing_VRPG2(pushConst.outgoingIndex, OUTGOING_COUNT_VRPG2);
+        float3 outgoing = getOutgoing_VRPG2(outgoingIndex, OUTGOING_COUNT_VRPG2);
         float3 nodeCenter = (nodeAABB.maximum + nodeAABB.minimum) * 0.5f;
         output.sv_position.xyz = vertexIndex == 0 ? nodeCenter : nodeCenter + outgoing;
         output.sv_position = mul(float4(output.sv_position.xyz, 1.0f), pushConst.sceneInfoAddress[0].viewProjMatrix);
         output.color.xyz = float3(0.0f, 0.0f, 1.0f);
         return output;
     } else {
-        int candidateIndex = pushConst.outgoingIndex * GlobalInfoBuffer[0].ClusterCount * Candidate_Samples_Count + pushConst.globalInfoAddress.clusterIndex_G * Candidate_Samples_Count + instanceIndex;
+        int candidateIndex = outgoingIndex * GlobalInfoBuffer[0].ClusterCount * Candidate_Samples_Count + clusterIndexG * Candidate_Samples_Count + instanceIndex;
 
         if (pushConst.mode2 == 2) {
+            if (pushConst.iteration < 0 || pushConst.iteration >= MAX_OCTREE_LAYER_VRPG2 ||
+                instanceIndex < 0 || instanceIndex >= Candidate_Samples_Count) {
+                output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
+                return output;
+            }
             if (instanceIndex < pushConst.globalInfoAddress.candidateNodeCounts[pushConst.iteration]) {
                 int layerIndex = pushConst.globalInfoAddress.itertionResult[pushConst.iteration][instanceIndex].layerIndex;
                 if (layerIndex < 0) {
@@ -247,11 +279,17 @@ VSout vertexMain(uint vertexIndex: SV_VertexID, int instanceIndex: SV_InstanceID
                 else {
                     int nodeIndex = pushConst.globalInfoAddress.itertionResult[pushConst.iteration][instanceIndex].nodeIndex;
                     int normalIndex = nodeIndex / (1 << (3 * layerIndex));
-                    if (normalIndex != pushConst.normalIndex) {
+                    // normalIndex 6 in the debug UI means "all six normal partitions".
+                    if (pushConst.normalIndex < 6 && normalIndex != pushConst.normalIndex) {
                         output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
                         return output;
                     }
 
+                    if (layerIndex > int(pushConst.lightOctreeMaxLayer) || nodeIndex < 0 ||
+                        nodeIndex >= (6 << (3 * layerIndex))) {
+                        output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
+                        return output;
+                    }
                     LightNodeData_Octree_VRPG nodeData = LightNodeData_Octree[layerIndex][nodeIndex];
 
                     nodeAABB = nodeData.aabb;

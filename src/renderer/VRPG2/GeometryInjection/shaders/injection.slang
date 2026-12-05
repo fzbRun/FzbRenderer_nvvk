@@ -22,12 +22,14 @@ void atomicAABB(float3 aabbMin, float3 aabbMax, int voxelIndexU, int VGBIndex) {
     InterlockedMax<int>(VGBs[VGBIndex][voxelIndexU].aabbI.maximum.y, maxY);
     InterlockedMax<int>(VGBs[VGBIndex][voxelIndexU].aabbI.maximum.z, maxZ);
 }
+void atomicNormalGCount(float3 normalSum, float count, int voxelIndexU, int VGBIndex) {
+    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.w, count);
+    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.x, normalSum.x);
+    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.y, normalSum.y);
+    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.z, normalSum.z);
+}
 void atomicNormalG(float3 normal, int voxelIndexU, int VGBIndex) {
-    float3 normal_G = normalize(normal);
-    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.w, 1.0f);
-    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.x, normal_G.x);
-    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.y, normal_G.y);
-    InterlockedAdd<float>(VGBs[VGBIndex][voxelIndexU].sumNormal_G.z, normal_G.z);
+    atomicNormalGCount(normalize(normal), 1.0f, voxelIndexU, VGBIndex);
 }
 //-------------------------------------------------------------------------------------------------
 struct VSout {
@@ -113,6 +115,48 @@ void fragmentMain(GSout input) {
     atomicAABB(aabbMin, aabbMax, voxelIndexU, VGBIndex);
 
     atomicNormalG(input.worldNormal, voxelIndexU, VGBIndex);
+}
+
+// Warp-aggregated variant: adjacent rasterizer pixels usually map to the same voxel/normal bin,
+// so reduce the 10 atomics per fragment to one aggregated update per coherent warp and fall back
+// to the per-fragment path for warp boundaries.
+[shader("pixel")]
+void fragmentMain_Agg(GSout input) {
+    int3 voxelIndex = int3((input.worldPos - pushConst.voxelGroupStartPos) / pushConst.voxelSize_Count.xyz);
+    int voxelIndexU = getVoxelIndexFromCoord(voxelIndex, (int)pushConst.voxelSize_Count.w);
+    int VGBIndex = getNormalIndex(input.worldNormal);
+
+    float3 halfPixelSizeX = abs(ddx(input.worldPos)) * 0.5f;
+    float3 halfPixelSizeY = abs(ddy(input.worldPos)) * 0.5f;
+    float3 maximum = input.worldPos + halfPixelSizeX + halfPixelSizeY;
+    float3 minimum = input.worldPos - halfPixelSizeX - halfPixelSizeY;
+
+    AABB voxelRange;
+    voxelRange.minimum = voxelIndex * pushConst.voxelSize_Count.xyz + pushConst.voxelGroupStartPos;
+    voxelRange.maximum = voxelRange.minimum + pushConst.voxelSize_Count.xyz;
+    float3 aabbMin = max(minimum, voxelRange.minimum);
+    float3 aabbMax = min(maximum, voxelRange.maximum);
+    float3 normal = normalize(input.worldNormal);
+
+    int firstVoxelIndexU = WaveReadLaneAt(voxelIndexU, 0);
+    int firstVGBIndex = WaveReadLaneAt(VGBIndex, 0);
+    bool sameVoxel = (voxelIndexU == firstVoxelIndexU) && (VGBIndex == firstVGBIndex);
+    if (WaveActiveAllTrue(sameVoxel)) {
+        float3 warpMin = float3(WaveActiveMin(aabbMin.x), WaveActiveMin(aabbMin.y), WaveActiveMin(aabbMin.z));
+        float3 warpMax = float3(WaveActiveMax(aabbMax.x), WaveActiveMax(aabbMax.y), WaveActiveMax(aabbMax.z));
+        float3 warpNormal = float3(WaveActiveSum(normal.x), WaveActiveSum(normal.y), WaveActiveSum(normal.z));
+        // Avoid WaveGetLaneIndex/WaveGetLaneCount in the fragment stage: they lower to the
+        // SubgroupLocalInvocationId input builtin, which SPIR-V requires to be Flat-decorated
+        // (spirv-val VUID-StandaloneSpirv-Flat-04744). Prefix-sum of 1 marks the first lane.
+        const float warpCount = WaveActiveSum(1.0f);
+        if (WavePrefixSum(1.0f) == 1.0f) {
+            atomicAABB(warpMin, warpMax, firstVoxelIndexU, firstVGBIndex);
+            atomicNormalGCount(warpNormal, warpCount, firstVoxelIndexU, firstVGBIndex);
+        }
+    } else {
+        atomicAABB(aabbMin, aabbMax, voxelIndexU, VGBIndex);
+        atomicNormalGCount(normal, 1.0f, voxelIndexU, VGBIndex);
+    }
 }
 //--------------------------------------------threeView---------------------------------------
 struct GSout_ThreeView {

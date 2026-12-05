@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
+#include <algorithm>
 
 using namespace FzbRenderer;
 
@@ -16,6 +18,8 @@ constexpr uint32_t kClusterMaxCount = ClusterMaxCount_VRPG;
 constexpr uint32_t kCandidateSamples = Candidate_Samples_Count;
 constexpr uint32_t kOutgoingCount = OUTGOING_COUNT_VRPG2;
 constexpr uint32_t kHitTestCount = HITTEST_COUNT_VRPG2;
+static_assert(kCandidateSamples <= 1024u && (kCandidateSamples % 32u) == 0u,
+	"VRPG2 mode-1 Candidate_Samples_Count must be a multiple of 32 and <= 1024");
 }
 
 RIS_VRPG::RIS_VRPG(pugi::xml_node& featureNode) {}
@@ -26,6 +30,19 @@ void RIS_VRPG::init() {
 	createDescriptorSet();
 	createPipeline();
 	compileAndCreateShaders();
+	createGpuTimingResources();
+	{
+		const char* diagEnv = std::getenv("VRPG2_RIS_DEBUG");
+		risDiagEnabled = diagEnv && std::atoi(diagEnv) != 0;
+		if (risDiagEnabled)
+		{
+			const char* frameEnv = std::getenv("VRPG2_SAVE_FRAME");
+			risDiagFrame = frameEnv ? std::atoi(frameEnv) : 48;
+			Application::allocator.createBuffer(risDiagReadback, sizeof(shaderio::RISGlobalInfo_VRPG2),
+				VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+				VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+		}
+	}
 
 #ifndef NDEBUG
 	// Debug render target of clusterPairDebug (VRPG: Octree_VRPG::init).
@@ -49,10 +66,12 @@ void RIS_VRPG::clean() {
 	Feature::clean();
 
 	Application::allocator.destroyBuffer(RISGlobalInfoBuffer);
+	if (risDiagReadback.buffer != VK_NULL_HANDLE) Application::allocator.destroyBuffer(risDiagReadback);
 	Application::allocator.destroyBuffer(clusterPairDebugGlobalInfoBuffer);
 
 	VkDevice device = Application::app->getDevice();
 	vkDestroyShaderEXT(device, computeShader_init, nullptr);
+	vkDestroyShaderEXT(device, computeShader_dispatchInit, nullptr);
 
 	vkDestroyShaderEXT(device, computeShader_getCandidateNodes_1, nullptr);
 	vkDestroyShaderEXT(device, computeShader_getCandidateNodes_2, nullptr);
@@ -67,13 +86,22 @@ void RIS_VRPG::clean() {
 	vkDestroyShaderEXT(device, computeShader_clusterPairHitTest, nullptr);
 	vkDestroyShaderEXT(device, computeShader_getCandidateNodeWeight, nullptr);
 	vkDestroyShaderEXT(device, computeShader_createCandidatePrefixWSum, nullptr);
+	vkDestroyShaderEXT(device, computeShader_sortCandidateRanges, nullptr);
 
 	vkDestroyShaderEXT(device, computeShader_GetDebugClusterG, nullptr);
 	vkDestroyShaderEXT(device, vertexShader_ClusterPairDebug, nullptr);
 	vkDestroyShaderEXT(device, fragmentShader_ClusterPairDebug, nullptr);
+
+	if (risTimingQueryPool != VK_NULL_HANDLE)
+	{
+		vkDestroyQueryPool(device, risTimingQueryPool, nullptr);
+		risTimingQueryPool = VK_NULL_HANDLE;
+	}
+	if (risTimingReadback.buffer != VK_NULL_HANDLE) Application::allocator.destroyBuffer(risTimingReadback);
 }
 void RIS_VRPG::uiRender() {
 #ifndef NDEBUG
+	bool& UIModified = Application::UIModified;
 	namespace PE = nvgui::PropertyEditor;
 
 	std::vector<std::string> normalIndexNames = { "left", "right", "bottom", "up", "back", "forward", "all"};
@@ -88,16 +116,16 @@ void RIS_VRPG::uiRender() {
 			ImGui::Indent(20.0f);
 
 			std::vector<const char*> showModeNames = { "StochasticLightCut LeafNode", "Candidate Node Pool", "Iteration Result"};
-			ImGui::Combo("Cluster Struct", &debugPushConstant2.mode2, showModeNames.data(), static_cast<int>(showModeNames.size()));
+			UIModified |= ImGui::Combo("Cluster Struct", &debugPushConstant2.mode2, showModeNames.data(), static_cast<int>(showModeNames.size()));
 
-			ImGui::DragInt("OutogingIndex", (int*)&debugPushConstant2.outgoingIndex, 0, OUTGOING_COUNT_VRPG2, 1);
+			UIModified |= ImGui::DragInt("OutogingIndex", (int*)&debugPushConstant2.outgoingIndex, 0, OUTGOING_COUNT_VRPG2, 1);
 
-			ImGui::Checkbox("Show Nearby Clusters", &showNearbyClusters);
+			UIModified |= ImGui::Checkbox("Show Nearby Clusters", &showNearbyClusters);
 
-			ImGui::DragInt("iteration: ", (int*)&debugPushConstant2.iteration, 1, 0, 5);
-			ImGui::Combo("normal", &debugPushConstant2.normalIndex,
+			UIModified |= ImGui::DragInt("iteration: ", (int*)&debugPushConstant2.iteration, 1, 0, 5);
+			UIModified |= ImGui::Combo("normal", &debugPushConstant2.normalIndex,
 				normalIndexNames_pointers.data(), static_cast<int>(normalIndexNames_pointers.size()));
-			ImGui::Checkbox("Show RIS Result", &showClusterPairDebugMap);
+			UIModified |= ImGui::Checkbox("Show RIS Result", &showClusterPairDebugMap);
 			if (showClusterPairDebugMap) Application::viewportImage = gBuffers.getDescriptorSet((uint32_t)GBuffers_RIS_VRPG2::eClusterPairResult);
 
 			ImGui::Unindent(20.0f);
@@ -192,9 +220,14 @@ void RIS_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 	pushConstant.iterationIndex = 0;
 	pushConstant.globalInfoAddress = (shaderio::ClusterPairDebugGlobalInfo_VRPG2*)clusterPairDebugGlobalInfoBuffer.address;
+#ifndef NDEBUG
+	if (clusterPairDebugGlobalInfoBuffer.address == 0)
+		std::fprintf(stderr, "VRPG2 ERROR: clusterPairDebugGlobalInfoBuffer has no device address; debug writes would fault the GPU\n");
+#endif
 
-	float angle = FzbRenderer::rand(pushConstant.randomFrameIndex) * glm::two_pi<float>();
-	pushConstant.randomRotateMatrix = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::vec3(0, 0, 1)));
+	// Shared with PathGuiding: frozen while the RIS tables are cached.
+	pushConstant.randomRotateMatrix = VRPG2Renderer::setting.risRandomRotateMatrix;
+	pushConstant.useOutgoingRotation = VRPG2Renderer::setting.rotateOutgoing ? (VRPG2Renderer::setting.temporalBinRotation ? 2 : 1) : 0;
 
 	pushInfo = {
 		.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO,
@@ -208,6 +241,8 @@ void RIS_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 void RIS_VRPG::render(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd, "RIS_render");
 
+	readRisDiag();
+	readGpuTiming();
 	updateDataPerFrame(cmd);
 
 	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -220,9 +255,13 @@ void RIS_VRPG::render(VkCommandBuffer cmd) {
 
 	vkCmdPushConstants2(cmd, &pushInfo);
 
+	beginGpuTiming(cmd);
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_dispatchInit);
+	vkCmdDispatch(cmd, 1, 1, 1);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+
 	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_init);
-	uint32_t initThreadCount = kOutgoingCount * kClusterMaxCount * kCandidateSamples;
-	vkCmdDispatch(cmd, (initThreadCount + 1023) / 1024, 1, 1);
+	vkCmdDispatchIndirect(cmd, VRPG2Renderer::source.globalInfoBuffer.buffer, 0);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
 
 #if VRPG_Candidate_Samples_SampleMode == 1
@@ -287,6 +326,29 @@ void RIS_VRPG::render(VkCommandBuffer cmd) {
 	// 6. prefix sum over the M candidates of every (outgoing, cluster)
 	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_createCandidatePrefixWSum);
 	vkCmdDispatchIndirect(cmd, VRPG2Renderer::source.globalInfoBuffer.buffer, 0);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+	// 7. sort the M candidate light-subtree ranges of every cluster (one warp per cluster)
+#if VRPG_Candidate_Samples_SampleMode == 1
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_sortCandidateRanges);
+#if Candidate_Samples_Count == 32
+	constexpr uint32_t kSortThreadCount = kClusterMaxCount * kCandidateSamples;
+	vkCmdDispatch(cmd, (kSortThreadCount + 255u) / 256u, 1, 1);
+#else
+	// one threadgroup of Candidate_Samples_Count threads per cluster
+	vkCmdDispatch(cmd, kClusterMaxCount, 1, 1);
+#endif
+#endif
+	endGpuTiming(cmd);
+
+	if (risDiagEnabled)
+	{
+		const VkBufferCopy region{ .srcOffset = 0, .dstOffset = 0, .size = sizeof(shaderio::RISGlobalInfo_VRPG2) };
+		vkCmdCopyBuffer(cmd, RISGlobalInfoBuffer.buffer, risDiagReadback.buffer, 1, &region);
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT);
+		risDiagPending = true;
+	}
 }
 void RIS_VRPG::postProcess(VkCommandBuffer cmd) {
 #ifndef NDEBUG
@@ -326,6 +388,11 @@ void RIS_VRPG::createSource() {
 	allocator->createBuffer(VRPG2Renderer::source.candidateSubTreeInfoBuffer, size, usage);
 	NVVK_DBG_NAME(VRPG2Renderer::source.candidateSubTreeInfoBuffer.buffer);
 
+	size = VkDeviceSize(kClusterMaxCount) * kCandidateSamples * sizeof(shaderio::SortedCandidateRange_VRPG2);
+	allocator->createBuffer(VRPG2Renderer::source.sortedCandidateRangeBuffer, size, usage);
+
+	NVVK_DBG_NAME(VRPG2Renderer::source.sortedCandidateRangeBuffer.buffer);
+
 	size = VkDeviceSize(kClusterMaxCount) * kCandidateSamples * sizeof(shaderio::CandidateLeafNodeData_VRPG2);
 	allocator->createBuffer(VRPG2Renderer::source.candidateLeafNodeDataBuffer, size, usage);
 	NVVK_DBG_NAME(VRPG2Renderer::source.candidateLeafNodeDataBuffer.buffer);
@@ -341,7 +408,7 @@ void RIS_VRPG::createSource() {
 #ifndef NDEBUG
 	// VRPG: Octree_VRPG::createOctreeArray, the geometric cluster picked by the debug compute pass.
 	size = sizeof(shaderio::ClusterPairDebugGlobalInfo_VRPG2);
-	allocator->createBuffer(clusterPairDebugGlobalInfoBuffer, size, usage);
+	allocator->createBuffer(clusterPairDebugGlobalInfoBuffer, size, usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
 	NVVK_DBG_NAME(clusterPairDebugGlobalInfoBuffer.buffer);
 
 	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
@@ -394,6 +461,8 @@ void RIS_VRPG::createDescriptorSetLayout() {
 		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL });
 	bindings.addBinding({ .binding = (uint32_t)shaderio::RISBindingPoints_VRPG2::eCandidateSamplePrefixWSum,
 		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL });
+	bindings.addBinding({ .binding = (uint32_t)shaderio::RISBindingPoints_VRPG2::eSortedCandidateRanges,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL });
 	bindings.addBinding({ .binding = (uint32_t)shaderio::RISBindingPoints_VRPG2::eNearbyClusterInfos,
 		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL });
 
@@ -442,6 +511,7 @@ void RIS_VRPG::createDescriptorSet() {
 	writeOne(shaderio::RISBindingPoints_VRPG2::eCandidateLeafNodeData, VRPG2Renderer::source.candidateLeafNodeDataBuffer);
 	writeOne(shaderio::RISBindingPoints_VRPG2::eCandidateSampleData, VRPG2Renderer::source.candidateSampleDataBuffer);
 	writeOne(shaderio::RISBindingPoints_VRPG2::eCandidateSamplePrefixWSum, VRPG2Renderer::source.candidateSamplePrefixWSumBuffer);
+	writeOne(shaderio::RISBindingPoints_VRPG2::eSortedCandidateRanges, VRPG2Renderer::source.sortedCandidateRangeBuffer);
 	writeOne(shaderio::RISBindingPoints_VRPG2::eNearbyClusterInfos, VRPG2Renderer::source.nearbyClusterInfoBuffer);
 
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
@@ -499,8 +569,12 @@ void RIS_VRPG::compileAndCreateShaders() {
 	std::filesystem::path initSource = shaderPath / "init.slang";
 	std::filesystem::path candidateSource = shaderPath / "getCandidateNodes.slang";
 	std::filesystem::path weightSource = shaderPath / "getResampleWeights.slang";
+	std::filesystem::path sortRangeSource = shaderPath / "sortCandidateRanges.slang";
 
 	create("computeMain_init", computeShader_init, initSource);
+
+	std::filesystem::path initDispatchSource = shaderPath / "dispatchInit.slang";
+	create("computeMain_dispatchInit", computeShader_dispatchInit, initDispatchSource);
 
 #if VRPG_Candidate_Samples_SampleMode == 1
 	create("computeMain_getCandidateNodes_1", computeShader_getCandidateNodes_1, candidateSource);
@@ -516,6 +590,7 @@ void RIS_VRPG::compileAndCreateShaders() {
 	create("computeMain_clusterPairHitTest", computeShader_clusterPairHitTest, weightSource);
 	create("computeMain_getCandidateNodeWeight", computeShader_getCandidateNodeWeight, weightSource);
 	create("computeMain_createCandidatePrefixWSum", computeShader_createCandidatePrefixWSum, weightSource);
+	create("computeMain_sortCandidateRanges", computeShader_sortCandidateRanges, sortRangeSource);
 
 	//---------------------------------Debug-------------------------------------
 	// VRPG: Octree_VRPG::compileAndCreateShaders, Debug_ClusterPair.slang
@@ -561,10 +636,14 @@ void RIS_VRPG::clusterPairDebug(VkCommandBuffer cmd) {
 		debugPushConstant2.VGBStartPos_Size = glm::vec4(VRPG2Renderer::setting.voxelGridStartPos, VRPG2Renderer::setting.voxelGridResolution);
 		debugPushConstant2.VGBVoxelSize = glm::vec4(VRPG2Renderer::setting.voxelSize, 1.0f);
 		debugPushConstant2.octreeMaxLayer = uint32_t(VRPG2Renderer::setting.geometryOctreeDepth);
+		debugPushConstant2.lightOctreeMaxLayer = uint32_t(VRPG2Renderer::setting.lightOctreeDepth);
 		debugPushConstant2.spatialReuse = VRPG_SPATIAL_REUSE;
 		debugPushConstant2.screenSize = { gBuffers.getSize().width, gBuffers.getSize().height };
 		debugPushConstant2.sceneInfoAddress = pushConstant.sceneInfoAddress;
 		debugPushConstant2.globalInfoAddress = (shaderio::ClusterPairDebugGlobalInfo_VRPG2*)clusterPairDebugGlobalInfoBuffer.address;
+		// Clamp the debug indices so a stale/mis-set UI value can never index the debug tables out of range.
+		debugPushConstant2.iteration = std::clamp(debugPushConstant2.iteration, 0, MAX_OCTREE_LAYER_VRPG2 - 1);
+		debugPushConstant2.outgoingIndex = std::clamp(debugPushConstant2.outgoingIndex, 0, OUTGOING_COUNT_VRPG2 - 1);
 
 		debugPushInfo = {
 			.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO,
@@ -689,3 +768,80 @@ void RIS_VRPG::clusterPairDebug(VkCommandBuffer cmd) {
 }
 
 
+
+// TEMP(perf): GPU timestamp timing for the RIS passes (removed after the optimization series).
+void RIS_VRPG::createGpuTimingResources() {
+	const char* env = std::getenv("VRPG2_GPU_TIMING");
+	risTimingEnabled = env && std::atoi(env) != 0;
+	if (!risTimingEnabled) return;
+	const char* printEnv = std::getenv("VRPG2_SAVE_FRAME");
+	risTimingPrintFrame = printEnv ? std::atoi(printEnv) : 512;
+
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(Application::app->getPhysicalDevice(), &props);
+	risTimingTimestampPeriod = props.limits.timestampPeriod;
+
+	VkQueryPoolCreateInfo qci{ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+	if (vkCreateQueryPool(Application::app->getDevice(), &qci, nullptr, &risTimingQueryPool) != VK_SUCCESS)
+	{
+		risTimingEnabled = false;
+		return;
+	}
+	Application::allocator.createBuffer(risTimingReadback, 2 * sizeof(uint64_t), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+		VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+		VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+}
+
+void RIS_VRPG::readGpuTiming() {
+	if (!risTimingEnabled || !risTimingPending || risTimingReadback.mapping == nullptr) return;
+	risTimingPending = false;
+	uint64_t ts[2] = { 0, 0 };
+	const VkResult qr = vkGetQueryPoolResults(Application::app->getDevice(), risTimingQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+		VK_QUERY_RESULT_64_BIT);
+	if (qr != VK_SUCCESS) std::fprintf(stderr, "VRPG2 DIAG: RIS query results failed (%d)\n", (int)qr);
+	const double ms = double(ts[1] - ts[0]) * double(risTimingTimestampPeriod) / 1e6;
+	if (Application::frameIndex > 8)
+	{
+		risTimingSumMs += ms;
+		++risTimingCount;
+	}
+	if (Application::frameIndex == risTimingPrintFrame)
+	{
+		std::fprintf(stderr, "VRPG2 DIAG: RIS GPU avg %.4f ms (frames 9..%d, n=%d)\n",
+			risTimingSumMs / std::max(1, risTimingCount), risTimingPrintFrame, risTimingCount);
+		std::fflush(stderr);
+	}
+}
+
+void RIS_VRPG::beginGpuTiming(VkCommandBuffer cmd) {
+	if (!risTimingEnabled) return;
+	vkCmdResetQueryPool(cmd, risTimingQueryPool, 0, 2);
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, risTimingQueryPool, 0);
+}
+
+void RIS_VRPG::endGpuTiming(VkCommandBuffer cmd) {
+	if (!risTimingEnabled) return;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, risTimingQueryPool, 1);
+	risTimingPending = true;
+}
+
+// TEMP(debug): RIS global-info readback for M>32 validation (removed with the perf series).
+void RIS_VRPG::readRisDiag() {
+	if (!risDiagEnabled || !risDiagPending || risDiagReadback.mapping == nullptr) return;
+	risDiagPending = false;
+	const shaderio::RISGlobalInfo_VRPG2* info = (const shaderio::RISGlobalInfo_VRPG2*)risDiagReadback.mapping;
+	const uint32_t capacity = uint32_t(kClusterMaxCount) * uint32_t(kCandidateSamples);
+	if (info->errorFlags != 0u || info->clusterPairCount > capacity)
+	{
+		std::fprintf(stderr, "VRPG2 DIAG: RIS M=%u OUT OF BOUNDS errorFlags=0x%x clusterPairCount=%u capacity=%u\r\n",
+			(uint32_t)kCandidateSamples, info->errorFlags, info->clusterPairCount, capacity);
+		std::fflush(stderr);
+	}
+	else if (!risDiagPrinted)
+	{
+		risDiagPrinted = true;
+		std::fprintf(stderr, "VRPG2 DIAG: RIS M=%u OK clusterPairCount=%u capacity=%u\r\n",
+			(uint32_t)kCandidateSamples, info->clusterPairCount, capacity);
+		std::fflush(stderr);
+	}
+}

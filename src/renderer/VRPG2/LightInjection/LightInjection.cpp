@@ -9,6 +9,9 @@
 #include <cstring>
 #include <nvgui/property_editor.hpp>
 #include <nvvk/compute_pipeline.hpp>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
 
 using namespace FzbRenderer;
 
@@ -54,6 +57,7 @@ void LightInjection_VRPG::init() {
 		NVVK_DBG_NAME(pipelineLayout);
 	}
 	compileAndCreateShaders();
+	createGpuTimingResources();
 
 }
 void LightInjection_VRPG::clean() {
@@ -68,6 +72,12 @@ void LightInjection_VRPG::clean() {
 	vkDestroyShaderEXT(device, computeShader_init, nullptr);
 	vkDestroyShaderEXT(device, computeShader_dispatchLightInjection, nullptr);
 	vkDestroyShaderEXT(device, computeShader_lightInjection, nullptr);
+	if (liTimingQueryPool != VK_NULL_HANDLE)
+	{
+		vkDestroyQueryPool(device, liTimingQueryPool, nullptr);
+		liTimingQueryPool = VK_NULL_HANDLE;
+	}
+	if (liTimingReadback.buffer != VK_NULL_HANDLE) Application::allocator.destroyBuffer(liTimingReadback);
 #ifndef NDEBUG
 	vkDestroyShaderEXT(device, vertexShader_Cube, nullptr);
 	vkDestroyShaderEXT(device, fragmentShader_Cube, nullptr);
@@ -79,13 +89,19 @@ void LightInjection_VRPG::uiRender() {
 	namespace PE = nvgui::PropertyEditor;
 	if (ImGui::CollapsingHeader(std::string("Light Injection ").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
 		PE::begin();
-		bool spvChange = PE::SliderInt("SPV", &VRPG2Renderer::setting.spv_lightInjection, 1, LIGHTINJECT_SAMPLE_COUNT_STATIC_SCENE, "%d", ImGuiSliderFlags_AlwaysClamp, "Sample Count Per Voxel");
-		bool bounceChange = PE::SliderInt("Bounces", &VRPG2Renderer::setting.bounces_lightInjection, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp, "Light Injection Bounces");
+		PE::SliderInt("SPV", &VRPG2Renderer::setting.spv_lightInjection, 1, LIGHTINJECT_SAMPLE_COUNT_STATIC_SCENE, "%d", ImGuiSliderFlags_AlwaysClamp, "Sample Count Per Voxel");
+		bool spvCommit = ImGui::IsItemDeactivatedAfterEdit();
+		PE::SliderInt("Bounces", &VRPG2Renderer::setting.bounces_lightInjection, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp, "Light Injection Bounces");
+		bool bounceCommit = ImGui::IsItemDeactivatedAfterEdit();
 		PE::end();
-		UIModified |= spvChange || bounceChange;
-		VRPG2Renderer::setting.lightChange |= spvChange || bounceChange;
+		// Debounce: rebuild the light chain only when the user releases the slider, not on every
+		// drag tick (dragging used to trigger a full light injection rebuild per frame).
+		if (spvCommit || bounceCommit) {
+			UIModified = true;
+			VRPG2Renderer::setting.lightChange = true;
+		}
 #ifndef NDEBUG
-		ImGui::Checkbox("Show Light Injection", &showInjectionResult);
+		UIModified |= ImGui::Checkbox("Show Light Injection", &showInjectionResult);
 #endif
 	}
 #ifndef NDEBUG
@@ -135,8 +151,12 @@ void LightInjection_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 	pushConstant.frameIndex = VRPG2Renderer::setting.frameIndex;
 	pushConstant.randomFrameIndex = VRPG2Renderer::setting.randomFrameIndex;
 
-	pushConstant.spv = VRPG2Renderer::setting.spv_lightInjection;
-	pushConstant.bounces = VRPG2Renderer::setting.bounces_lightInjection;
+	// Budget the light-injection work: the total number of traced samples per voxel is
+	// spv * bounces, so with bounces > 1 the per-bounce sample count is reduced to keep the total
+	// bounded (the UI allows up to 10 bounces). This avoids extremely long kernels on large scenes.
+	const int liBounces = std::clamp(VRPG2Renderer::setting.bounces_lightInjection, 1, 8);
+	pushConstant.bounces = liBounces;
+	pushConstant.spv = static_cast<uint32_t>(std::max(1, VRPG2Renderer::setting.spv_lightInjection / liBounces));
 
 	int layerDiff = VRPG2Renderer::setting.geometryOctreeDepth - VRPG2Renderer::setting.lightOctreeDepth;
 	pushConstant.nodeSize = shaderio::float4(VRPG2Renderer::setting.voxelSize * float(1 << layerDiff), 1.0f);
@@ -151,6 +171,7 @@ void LightInjection_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 void LightInjection_VRPG::render(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd);
 
+	readGpuTiming();
 	updateDataPerFrame(cmd);
 
 	pushInfo = {
@@ -162,7 +183,9 @@ void LightInjection_VRPG::render(VkCommandBuffer cmd) {
 		.pValues = &pushConstant,
 	};
 
+	beginGpuTiming(cmd);
 	injection(cmd);
+	endGpuTiming(cmd);
 }
 void LightInjection_VRPG::postProcess(VkCommandBuffer cmd) {
 #ifndef NDEBUG
@@ -396,14 +419,9 @@ void LightInjection_VRPG::injection(VkCommandBuffer cmd) {
 	vkCmdDispatch(cmd, 1, 1, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
 
-	for (int i = 0; i < VRPG2Renderer::setting.spv_lightInjection; ++i) {
-		pushConstant.sampleIndex = i;
-		vkCmdPushConstants2(cmd, &pushInfo);
-
-		vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_lightInjection);
-		vkCmdDispatchIndirect(cmd, VRPG2Renderer::source.globalInfoBuffer.buffer, 0);
-		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-	}
+	pushConstant.sampleIndex = 0;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_lightInjection);
+	vkCmdDispatchIndirect(cmd, VRPG2Renderer::source.globalInfoBuffer.buffer, 0);
 }
 
 #ifndef NDEBUG
@@ -478,3 +496,59 @@ void LightInjection_VRPG::injectionCube(VkCommandBuffer cmd) {
 	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getDepthImage(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS} });
 }
 #endif
+
+// TEMP(perf): GPU timestamp timing for the injection passes (removed after the optimization series).
+void LightInjection_VRPG::createGpuTimingResources() {
+	const char* env = std::getenv("VRPG2_GPU_TIMING");
+	liTimingEnabled = env && std::atoi(env) != 0;
+	if (!liTimingEnabled) return;
+	const char* printEnv = std::getenv("VRPG2_SAVE_FRAME");
+	liTimingPrintFrame = printEnv ? std::atoi(printEnv) : 512;
+
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(Application::app->getPhysicalDevice(), &props);
+	liTimingTimestampPeriod = props.limits.timestampPeriod;
+
+	VkQueryPoolCreateInfo qci{ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+	if (vkCreateQueryPool(Application::app->getDevice(), &qci, nullptr, &liTimingQueryPool) != VK_SUCCESS)
+	{
+		liTimingEnabled = false;
+		return;
+	}
+	Application::allocator.createBuffer(liTimingReadback, 2 * sizeof(uint64_t), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+		VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+		VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+}
+
+void LightInjection_VRPG::readGpuTiming() {
+	if (!liTimingEnabled || !liTimingPending || liTimingReadback.mapping == nullptr) return;
+	liTimingPending = false;
+	uint64_t ts[2] = { 0, 0 };
+	const VkResult qr = vkGetQueryPoolResults(Application::app->getDevice(), liTimingQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+		VK_QUERY_RESULT_64_BIT);
+	if (qr != VK_SUCCESS) std::fprintf(stderr, "VRPG2 DIAG: LI query results failed (%d)\n", (int)qr);
+	const double ms = double(ts[1] - ts[0]) * double(liTimingTimestampPeriod) / 1e6;
+	if (Application::frameIndex > 8)
+	{
+		liTimingSumMs += ms;
+		++liTimingCount;
+	}
+	if (Application::frameIndex == liTimingPrintFrame)
+	{
+		std::fprintf(stderr, "VRPG2 DIAG: LightInjection GPU avg %.4f ms (frames 9..%d, n=%d)\n",
+			liTimingSumMs / std::max(1, liTimingCount), liTimingPrintFrame, liTimingCount);
+		std::fflush(stderr);
+	}
+}
+
+void LightInjection_VRPG::beginGpuTiming(VkCommandBuffer cmd) {
+	if (!liTimingEnabled) return;
+	vkCmdResetQueryPool(cmd, liTimingQueryPool, 0, 2);
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, liTimingQueryPool, 0);
+}
+
+void LightInjection_VRPG::endGpuTiming(VkCommandBuffer cmd) {
+	if (!liTimingEnabled) return;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, liTimingQueryPool, 1);
+	liTimingPending = true;
+}

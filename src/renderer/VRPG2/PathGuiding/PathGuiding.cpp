@@ -5,6 +5,9 @@
 #include <nvvk/compute_pipeline.hpp>
 #include <nvvk/default_structs.hpp>
 #include <nvgui/property_editor.hpp>
+#include <cstdlib>
+#include <cstdio>
+#include <algorithm>
 
 using namespace FzbRenderer;
 
@@ -21,6 +24,8 @@ void PathGuiding_VRPG::init(PathGuidingCreateInfo_VRPG2 createInfo) {
 	createDescriptorSet();
 	createPipeline();
 	compileAndCreateShaders();
+
+	createGpuTimingResources();
 }
 
 void PathGuiding_VRPG::clean() {
@@ -29,6 +34,16 @@ void PathGuiding_VRPG::clean() {
 	staticDescPack.deinit();
 	dynamicDescPack.deinit();
 	vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+
+	if (gpuTimingQueryPool != VK_NULL_HANDLE)
+	{
+		vkDestroyQueryPool(device, gpuTimingQueryPool, nullptr);
+		gpuTimingQueryPool = VK_NULL_HANDLE;
+	}
+	if (gpuTimingReadback.buffer != VK_NULL_HANDLE)
+	{
+		Application::allocator.destroyBuffer(gpuTimingReadback);
+	}
 }
 
 void PathGuiding_VRPG::uiRender() {}
@@ -58,8 +73,9 @@ void PathGuiding_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 	pushConstant.jitterRadiusScale = VRPG2Renderer::setting.jitterRadiusScale;
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 
-	float angle = FzbRenderer::rand(pushConstant.randomFrameIndex) * glm::two_pi<float>();
-	pushConstant.randomRotateMatrix = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::vec3(0, 0, 1)));
+	// Must match the rotation the cached RIS tables were built with.
+	pushConstant.randomRotateMatrix = VRPG2Renderer::setting.risRandomRotateMatrix;
+	pushConstant.padding1 = VRPG2Renderer::setting.rotateOutgoing ? (VRPG2Renderer::setting.temporalBinRotation ? 2 : 1) : 0;
 
 	VkExtent2D sceneSize = Application::renderResolution;
 	pushConstant.sceneSize = shaderio::uint2(sceneSize.width, sceneSize.height);
@@ -77,8 +93,69 @@ void PathGuiding_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 	};
 }
 
+void PathGuiding_VRPG::createGpuTimingResources() {
+	const char* env = std::getenv("VRPG2_GPU_TIMING");
+	gpuTimingEnabled = env && std::atoi(env) != 0;
+	if (!gpuTimingEnabled) return;
+	const char* printEnv = std::getenv("VRPG2_SAVE_FRAME");
+	gpuTimingPrintFrame = printEnv ? std::atoi(printEnv) : 512;
+
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(Application::app->getPhysicalDevice(), &props);
+	gpuTimingTimestampPeriod = props.limits.timestampPeriod;
+
+	VkQueryPoolCreateInfo qci{ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+	if (vkCreateQueryPool(Application::app->getDevice(), &qci, nullptr, &gpuTimingQueryPool) != VK_SUCCESS)
+	{
+		gpuTimingEnabled = false;
+		return;
+	}
+	Application::allocator.createBuffer(gpuTimingReadback, 2 * sizeof(uint64_t), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+		VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+		VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+}
+
+void PathGuiding_VRPG::readGpuTiming() {
+	if (!gpuTimingEnabled || !gpuTimingPending || gpuTimingReadback.mapping == nullptr) return;
+	gpuTimingPending = false;
+	uint64_t ts[2] = { 0, 0 };
+	const VkResult qr = vkGetQueryPoolResults(Application::app->getDevice(), gpuTimingQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+		VK_QUERY_RESULT_64_BIT);
+	if (qr != VK_SUCCESS) std::fprintf(stderr, "VRPG2 DIAG: query results failed (%d)\n", (int)qr);
+	const double ms = double(ts[1] - ts[0]) * double(gpuTimingTimestampPeriod) / 1e6;
+	if (Application::frameIndex <= 12)
+	{
+		std::fprintf(stderr, "VRPG2 DIAG: ts0=%llu ts1=%llu period=%.3f ms=%.4f\n", (unsigned long long)ts[0], (unsigned long long)ts[1], (double)gpuTimingTimestampPeriod, ms);
+		std::fflush(stderr);
+	}
+	if (Application::frameIndex > 8) { gpuTimingSumMs += ms; ++gpuTimingCount; }
+	if (Application::frameIndex == gpuTimingPrintFrame)
+	{
+		std::fprintf(stderr, "VRPG2 DIAG: PathGuiding GPU avg %.4f ms (frames 9..%d, n=%d)\n",
+			gpuTimingSumMs / std::max(1, gpuTimingCount), gpuTimingPrintFrame, gpuTimingCount);
+
+
+
+		std::fflush(stderr);
+	}
+}
+
+void PathGuiding_VRPG::beginGpuTiming(VkCommandBuffer cmd) {
+	if (!gpuTimingEnabled) return;
+	vkCmdResetQueryPool(cmd, gpuTimingQueryPool, 0, 2);
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, gpuTimingQueryPool, 0);
+}
+
+void PathGuiding_VRPG::endGpuTiming(VkCommandBuffer cmd) {
+	if (!gpuTimingEnabled) return;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, gpuTimingQueryPool, 1);
+	gpuTimingPending = true;
+}
+
 void PathGuiding_VRPG::render(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd, "PathGuiding_render");
+
+	readGpuTiming();
 
 	updateDataPerFrame(cmd);
 
@@ -96,6 +173,8 @@ void PathGuiding_VRPG::render(VkCommandBuffer cmd) {
 	const VkExtent2D groupSize = nvvk::getGroupCounts(sceneSize, VkExtent2D{ FZB_PATHGUIDING_THREADGROUP_SIZE_X, FZB_PATHGUIDING_THREADGROUP_SIZE_Y });
 
 	// long paths exceed the GPU watchdog in one dispatch, split the image into horizontal bands
+	beginGpuTiming(cmd);
+
 	const uint32_t bandCount = pushConstant.maxDepth >= 8 ? 4u : 1u;
 	const uint32_t bandGroupHeight = (groupSize.height + bandCount - 1u) / bandCount;
 	for (uint32_t band = 0; band < bandCount; ++band) {
@@ -107,6 +186,8 @@ void PathGuiding_VRPG::render(VkCommandBuffer cmd) {
 		vkCmdPushConstants2(cmd, &pushInfo);
 		vkCmdDispatch(cmd, groupSize.width, dispatchGroupHeight, 1);
 	}
+
+	endGpuTiming(cmd);
 }
 
 void PathGuiding_VRPG::createDescriptorSetLayout() {
@@ -138,6 +219,11 @@ void PathGuiding_VRPG::createDescriptorSetLayout() {
 		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		.descriptorCount = (uint32_t)VRPG2Renderer::source.clusterDataBuffer_Octree.size(), .stageFlags = VK_SHADER_STAGE_ALL });
 	bindings.addBinding({ .binding = (uint32_t)shaderio::PathGuidingBindingPoints_VRPG2::eNearbyClusterInfos,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL });
+
+	bindings.addBinding({ .binding = (uint32_t)shaderio::PathGuidingBindingPoints_VRPG2::eClusterLabelGrid,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL });
+	bindings.addBinding({ .binding = (uint32_t)shaderio::PathGuidingBindingPoints_VRPG2::eSortedCandidateRanges,
 		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL });
 
 	staticDescPack.init(bindings, Application::app->getDevice(), 1, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
@@ -181,6 +267,8 @@ void PathGuiding_VRPG::createDescriptorSet() {
 	writeOne(shaderio::PathGuidingBindingPoints_VRPG2::eCandidateSampleData, VRPG2Renderer::source.candidateSampleDataBuffer);
 	writeOne(shaderio::PathGuidingBindingPoints_VRPG2::eCandidateSamplePrefixWSum, VRPG2Renderer::source.candidateSamplePrefixWSumBuffer);
 	writeOne(shaderio::PathGuidingBindingPoints_VRPG2::eNearbyClusterInfos, VRPG2Renderer::source.nearbyClusterInfoBuffer);
+	writeOne(shaderio::PathGuidingBindingPoints_VRPG2::eClusterLabelGrid, VRPG2Renderer::source.clusterLabelGridBuffer);
+	writeOne(shaderio::PathGuidingBindingPoints_VRPG2::eSortedCandidateRanges, VRPG2Renderer::source.sortedCandidateRangeBuffer);
 
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
 }

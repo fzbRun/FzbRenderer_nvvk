@@ -44,6 +44,24 @@ private:
 	VkPipelineLayout pipelineLayout{};
 
 	VkShaderEXT computeShader_pathGuiding{};
+
+	// TEMP(perf): GPU timestamp measurement of the PathGuiding dispatch. Enabled by env
+	// VRPG2_GPU_TIMING=1, printed at the frame given by VRPG2_SAVE_FRAME. Remove after the series.
+	void createGpuTimingResources();
+	void readGpuTiming();
+	void beginGpuTiming(VkCommandBuffer cmd);
+	void endGpuTiming(VkCommandBuffer cmd);
+	VkQueryPool gpuTimingQueryPool = VK_NULL_HANDLE;
+	nvvk::Buffer gpuTimingReadback{};
+	bool  gpuTimingEnabled = false;
+	bool  gpuTimingPending = false;
+	float gpuTimingTimestampPeriod = 0.0f;
+	double gpuTimingSumMs = 0.0;
+	int   gpuTimingCount = 0;
+	int   gpuTimingPrintFrame = -1;
+
+
+
 };
 }
 #endif

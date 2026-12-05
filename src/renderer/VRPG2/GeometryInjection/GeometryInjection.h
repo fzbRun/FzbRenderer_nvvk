@@ -4,6 +4,7 @@
 #include <pugixml.hpp>
 #include "./GeometryInjectionShaderio.h"
 #include <nvvk/context.hpp>
+#include <nvvk/resource_allocator.hpp>
 
 #ifndef FZBRENDERER_Geometry_Injection_VRPG
 #define FZBRENDERER_Geometry_Injection_VRPG
@@ -44,7 +45,25 @@ private:
 	VkShaderEXT vertexShader{};
 	VkShaderEXT geometryShader{};
 	VkShaderEXT fragmentShader{};
+	VkShaderEXT fragmentShader_Agg{};
 	void injection(VkCommandBuffer cmd);
+
+	// TEMP(perf): GPU timestamp timing for the injection passes (removed after the optimization series).
+	void createGpuTimingResources();
+	void readGpuTiming();
+	void beginGpuTiming(VkCommandBuffer cmd);
+	void endGpuTiming(VkCommandBuffer cmd);
+	VkQueryPool giTimingQueryPool{};
+	nvvk::Buffer giTimingReadback;
+	bool giTimingEnabled = false;
+	bool giTimingPending = false;
+	int giTimingPrintFrame = -1;
+	int giTimingPendingVariant = 0;
+	float giTimingTimestampPeriod = 1.0f;
+	double giTimingSumMs = 0.0;
+	int giTimingCount = 0;
+	double giAbSum[2] = { 0.0, 0.0 };
+	int giAbCount[2] = { 0, 0 };
 
 	bool showThreeView = false;
 	VkShaderEXT geometryShader_ThreeView{};

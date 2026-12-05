@@ -4,6 +4,7 @@
 #include "renderer/VRPG2/RIS/RISShaderio.h"
 #include "renderer/VRPG2/shaders/VRPGCommon.slang"
 #include "renderer/VRPG2/PathGuiding/shaders/common.slang"
+#include "renderer/VRPG2/shaders/outgoingRotation.slang"
 
 //---------------------------------------------------------------------------------------------------
 struct VRSampleData {
@@ -75,29 +76,33 @@ bool SphericalRectangleSample(AABB aabb, float3 hitPos, inout uint randomSeed, i
 
     return true;
 }
+// Same octree index, but the per-level 1/2 and 1/8 divisions become shifts (voxelCount is always
+// a power of two, offset is in {0,1}), which avoids the runtime integer divisions in the loop.
 int getNodeIndex_E(float3 hitPos, float3 hitNormal) {
     int3 voxelIndex = int3((hitPos - pushConst.lightVGBStartPos_Size.xyz) / pushConst.lightVGBVoxelSize.xyz);
-    int voxelCount = 1 << pushConst.lightMaxOctreeLayer;
+    const int maxLayer = pushConst.lightMaxOctreeLayer;
+    const int voxelCount = 1 << maxLayer;
     voxelIndex = clamp(voxelIndex, 0, voxelCount - 1);
     int voxelTotalCount = voxelCount * voxelCount * voxelCount;
 
-    uint normalIndex = getNormalIndex(hitNormal);
-    int nodeIndex_E = voxelTotalCount * normalIndex;
+    const uint normalIndex = getNormalIndex(hitNormal);
+    int nodeIndex_E = voxelTotalCount * int(normalIndex);
 
+    int shift = maxLayer;
     while (voxelTotalCount > 1) {
-        voxelCount = voxelCount / 2;
-        voxelTotalCount = voxelTotalCount / 8;
+        --shift;
+        voxelTotalCount >>= 3;
 
-        uint3 offset = voxelIndex / voxelCount;
+        const int3 offset = voxelIndex >> shift;
 
         nodeIndex_E += offset.z * 4 * voxelTotalCount;
-        voxelIndex.z -= offset.z * voxelCount;
+        voxelIndex.z -= offset.z << shift;
 
         nodeIndex_E += offset.y * 2 * voxelTotalCount;
-        voxelIndex.y -= offset.y * voxelCount;
+        voxelIndex.y -= offset.y << shift;
 
         nodeIndex_E += offset.x * voxelTotalCount;
-        voxelIndex.x -= offset.x * voxelCount;
+        voxelIndex.x -= offset.x << shift;
     }
 
     return nodeIndex_E;
@@ -118,30 +123,55 @@ int getGlobalGLabelFromInfo(int2 info) {
 // whose length is the coherence (1 = perfectly aligned normals, 0 = mixed/crease). The score is the
 // direction cosine weighted by both coherences and by a smooth spatial falloff of the jittered
 // point to the candidate AABB. A negative result means "do not use this candidate".
-float vrpgClusterJitterScore(ClusterData_Octree_VRPG reference, ClusterData_Octree_VRPG candidate,
-                             float3 p, float radius)
+// Jitter score with the per-cluster invariants (reference coherence, inverse squared radius) and the
+// candidate AABB passed in, so the 4-neighbour loop does not recompute them for every candidate.
+float vrpgClusterJitterScore(float3 refNormal, float coherenceRef, float3 candNormal, float coherenceCandidate,
+                                 float3 p, float invRadius2, AABB candAABB)
 {
-    const float coherenceRef = length(reference.meanNormal.xyz);
-    const float coherenceCandidate = length(candidate.meanNormal.xyz);
     if (coherenceRef <= 1e-6f || coherenceCandidate <= 1e-6f)
         return -1.0f;
 
-    const float cosine = dot(reference.meanNormal.xyz, candidate.meanNormal.xyz)
-                       / (coherenceRef * coherenceCandidate);
+    const float cosine = dot(refNormal, candNormal) / (coherenceRef * coherenceCandidate);
     const float similarity = max(0.0f, cosine);
     if (similarity < VRPG_COSINE_MIN_DOT)
         return -1.0f;
 
-    const float3 center = (candidate.aabb.minimum + candidate.aabb.maximum) * 0.5f;
+    const float3 center = (candAABB.minimum + candAABB.maximum) * 0.5f;
     const float d2 = dot(p - center, p - center);
-    const float falloff = 1.0f / (1.0f + d2 / max(radius * radius, 1e-12f));
+    const float falloff = 1.0f / (1.0f + d2 * invRadius2);
 
-    return pow(similarity, VRPG_COSINE_POWER)
+    return (similarity * similarity)
+         * clamp(coherenceRef, 0.0f, 1.0f) * clamp(coherenceCandidate, 0.0f, 1.0f) * falloff;
+}
+
+// Same score, but the candidate center/coherence come from the precomputed nearby cache.
+float vrpgClusterJitterScoreCached(float3 refNormal, float coherenceRef, float3 candNormal, float coherenceCandidate,
+                                   float3 candCenter, float3 p, float invRadius2)
+{
+    if (coherenceRef <= 1e-6f || coherenceCandidate <= 1e-6f)
+        return -1.0f;
+
+    const float cosine = dot(refNormal, candNormal) / (coherenceRef * coherenceCandidate);
+    const float similarity = max(0.0f, cosine);
+    if (similarity < VRPG_COSINE_MIN_DOT)
+        return -1.0f;
+
+    const float d2 = dot(p - candCenter, p - candCenter);
+    const float falloff = 1.0f / (1.0f + d2 * invRadius2);
+
+    return (similarity * similarity)
          * clamp(coherenceRef, 0.0f, 1.0f) * clamp(coherenceCandidate, 0.0f, 1.0f) * falloff;
 }
 
 int sampleJitteredClusterG(int currentNodeLabel, int currentLayer, int currentNodeIndex, float3 hitPos, float materialRoughness, inout uint randomSeed) {
     ClusterData_Octree_VRPG currentNode = ClusterData_Octree[currentLayer][currentNodeIndex];
+    // With the jitter disabled the jittered point degenerates to the hit position, so the current
+    // cluster always wins. Consume the same two randoms to keep the random stream unchanged.
+    if (pushConst.jitterRadiusScale <= 0.0f)
+    {
+        rand(randomSeed); rand(randomSeed);
+        return currentNodeLabel;
+    }
     float3 normal = normalize(currentNode.meanNormal.xyz + float3(1e-8f));
 
     float3 tangent, bitangent;
@@ -157,26 +187,28 @@ int sampleJitteredClusterG(int currentNodeLabel, int currentLayer, int currentNo
     float theta = 2.0f * M_PI * rand(randomSeed);
     float3 jitteredPos = hitPos + (cos(theta) * tangent + sin(theta) * bitangent) * r;
 
-    // Choose the current cluster or one of its stored neighbour clusters for the jittered point.
-    // The score is cosine + coherence weighted, so the jitter can cross normal partition boundaries
-    // while creases (low coherence) are still rejected.
     const int clusterCount = int(GlobalInfoBuffer[0].ClusterCount);
     if (currentNodeLabel < 0 || currentNodeLabel >= clusterCount || clusterCount <= 0)
         return currentNodeLabel;
 
+    // Hoist the per-cluster invariants out of the candidate loop.
+    const float coherenceRef = length(currentNode.meanNormal.xyz);
+    const float invRadius2 = 1.0f / max(radius * radius, 1e-12f);
     int selectedLabel = currentNodeLabel;
-    float bestScore = vrpgClusterJitterScore(currentNode, currentNode, jitteredPos, radius);
+    float bestScore = vrpgClusterJitterScore(currentNode.meanNormal.xyz, coherenceRef,
+                                                 currentNode.meanNormal.xyz, coherenceRef,
+                                                 jitteredPos, invRadius2, currentNode.aabb);
+    // Candidate score/label come from the precomputed nearby cache (nearbyClusterExtra), so the
+    // hot path needs one small load per neighbour instead of ClusterData_Octree + label walks.
     for (int i = 0; i < VRPG_NEARBY_CLUSTER_COUNT; ++i) {
-        OctreeNodeInfo_VRPG2 nearbyInfo = NearbyClusterInfoBuffer[currentNodeLabel].nearbyClusterInfos[i];
-        if (nearbyInfo.layerIndex < 0 || nearbyInfo.layerIndex > pushConst.maxOctreeLayer) continue;
-        int layerNodeCount = 6 * (1 << (3 * nearbyInfo.layerIndex));
-        if (nearbyInfo.nodeIndex < 0 || nearbyInfo.nodeIndex >= layerNodeCount) continue;
-        ClusterData_Octree_VRPG nearbyNode = ClusterData_Octree[nearbyInfo.layerIndex][nearbyInfo.nodeIndex];
-        float score = vrpgClusterJitterScore(currentNode, nearbyNode, jitteredPos, radius);
+        NearbyClusterExtraInfo_VRPG extra = NearbyClusterInfoBuffer[currentNodeLabel].nearbyClusterExtra[i];
+        if (extra.label < 0 || extra.label >= clusterCount) continue;
+        float score = vrpgClusterJitterScoreCached(currentNode.meanNormal.xyz, coherenceRef,
+                                                  extra.meanNormal, length(extra.meanNormal),
+                                                  extra.center, jitteredPos, invRadius2);
         if (score > bestScore) {
             bestScore = score;
-            int label = getGlobalGLabelFromInfo(int2(nearbyInfo.layerIndex, nearbyInfo.nodeIndex));
-            if (label >= 0 && label < clusterCount) selectedLabel = label;
+            selectedLabel = extra.label;
         }
     }
     return selectedLabel;
@@ -199,8 +231,34 @@ bool getNodeAABB_E_VRPG(inout VRSampleData sampleData, inout HitPayload_VRPG pay
     bool indivisible = (nodeInfo_G.label_indivisible & 1u) == 1;
     bool hitIndivisible = false;
     int layerIndex_G = 0; int nodeIndex_G = normalIndex;
-    if (indivisible) hitIndivisible = true;
-    else {
+    // Fast path: lookup the G cluster from the per-voxel label grid built by
+    // GeometryClustering::createClusterLabelGrid (1 load instead of walking the cluster octree).
+    // Hits outside the geometry VGB fall through to the traversal below; an invalid grid entry means
+    // there is no cluster data at this voxel, which is exactly what the traversal would report.
+    {
+        const uint resolution = uint(pushConst.VGBStartPos_Size.w);
+        const uint voxelTotalCount = resolution * resolution * resolution;
+        const float3 rel = (hitPos - pushConst.VGBStartPos_Size.xyz) / pushConst.VGBVoxelSize;
+        const int3 vi = int3(floor(rel));
+        if (all(vi >= int3(0)) && all(vi < int3(int(resolution)))) {
+            const uint voxelLinear = uint(vi.x) + resolution * (uint(vi.y) + resolution * uint(vi.z));
+            const uint2 entry = ClusterLabelGrid[normalIndex * voxelTotalCount + voxelLinear];
+            const int gridLabel = int(entry.x);
+            const int gridLayer = int(entry.y & 15u);
+            const int gridNode = int(entry.y >> 4);
+            if (gridLabel >= 0 && gridLabel < int(GlobalInfoBuffer[0].ClusterCount)) {
+                nodeLabel_G = gridLabel;
+                layerIndex_G = gridLayer;
+                nodeIndex_G = gridNode;
+                hitIndivisible = true;
+            } else {
+                return false; // no cluster data at this voxel, same as the traversal result
+            }
+        }
+    }
+    if (!hitIndivisible) {
+        if (indivisible) hitIndivisible = true;
+        else {
         nodeLabel_G = GlobalInfoBuffer[0].layerInfos_G[0].indivisibleNodeCount;
 
         float3 nodeSize = pushConst.VGBVoxelSize * (1 << (pushConst.maxOctreeLayer - 1));
@@ -231,6 +289,7 @@ bool getNodeAABB_E_VRPG(inout VRSampleData sampleData, inout HitPayload_VRPG pay
             nodeSize /= 2.0f;
         }
     }
+    }
     if (!hitIndivisible) return false;
 
     #if VRPG_JITTER_SAMPLING == 1
@@ -241,10 +300,19 @@ bool getNodeAABB_E_VRPG(inout VRSampleData sampleData, inout HitPayload_VRPG pay
     }
     #endif
 
-    float weightSampleProbability = rand(payload.randomSeed);
-    float3 outgoing = mul(pushConst.randomRotateMatrix, payload.outgoing);
-    float3 hitNormal = mul(pushConst.randomRotateMatrix, payload.hitNormal);
-    int outgoingIndex = inverseOutgoing_VRPG2(outgoing, OUTGOING_COUNT_VRPG2, weightSampleProbability, hitNormal);
+    // The random rotation is still consumed to keep the random stream identical, but the outgoing
+    // bin is picked deterministically (nearest front-facing Fibonacci bin). The stochastic 9-tap
+    // rotation of inverseSF was ~7% of the whole PathGuiding pass and does not change the estimate:
+    // the sampling pdf is evaluated with the same (table) index, so any bin choice stays unbiased.
+    rand(payload.randomSeed);
+    float3x3 binRotation = float3x3(1.0f);
+    if (pushConst.padding1 == 1)
+        binRotation = vrpgClusterOutgoingRotation(nodeLabel_G);
+    else if (pushConst.padding1 == 2)
+        binRotation = vrpgClusterTemporalRotation(nodeLabel_G, uint(pushConst.randomFrameIndex));
+    float3 outgoing = mul(binRotation, payload.outgoing);
+    float3 hitNormal = mul(binRotation, payload.hitNormal);
+    int outgoingIndex = int(inverseOutgoing_VRPG2(outgoing, OUTGOING_COUNT_VRPG2, hitNormal));
 
     uint ClusterCount = GlobalInfoBuffer[0].ClusterCount;
 
@@ -350,30 +418,52 @@ float getPgPdf_SPReuse(float wSum, float3 bsdfSamplePos, float3 bsdfSampleNormal
 }
 
 float getPgPdf(float wSum, int label_G, int outgoingIndex, float3 bsdfSamplePos, float3 bsdfSampleNormal, float3 hitPos, float3 sampleDir, float3 bsdf_cosine) {
+    // Cheap early outs before the 32-candidate search / E-node lookups: in both cases the
+    // returned pdf is zero, so the work would be wasted.
+    if (!(wSum > 0.0f)) return 0.0f;
+    if (max(max(bsdf_cosine.x, bsdf_cosine.y), bsdf_cosine.z) <= 0.0f) return 0.0f;
+
     int gCount = int(GlobalInfoBuffer[0].ClusterCount);
     if (label_G < 0 || label_G >= gCount || outgoingIndex < 0 || outgoingIndex >= OUTGOING_COUNT_VRPG2) return 0.0f;
 
-    uint nodeIndex_E = getNodeIndex_E(hitPos, bsdfSampleNormal);
+    const uint nodeIndex_E = uint(getNodeIndex_E(hitPos, bsdfSampleNormal));
 
     float ESum = 0.0f; float wi_ori = 0.0f;
+    // The RIS sort pass keeps the candidate ranges sorted by leafStart, so the candidate that
+    // contains nodeIndex_E is found in log2(Candidate_Samples_Count) steps.
+#if VRPG_Candidate_Samples_SampleMode == 1
+    {
+        int lo = 0;
+        int hi = Candidate_Samples_Count - 1;
+        int found = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >> 1;
+            SortedCandidateRange_VRPG2 rangeEntry = SortedCandidateRangeBuffer[label_G * Candidate_Samples_Count + mid];
+            if (rangeEntry.leafStart <= int(nodeIndex_E)) { found = mid; lo = mid + 1; }
+            else { hi = mid - 1; }
+        }
+        if (found >= 0) {
+            SortedCandidateRange_VRPG2 rangeEntry = SortedCandidateRangeBuffer[label_G * Candidate_Samples_Count + found];
+            if (rangeEntry.originalCandidateIndex >= 0 && int(nodeIndex_E) < rangeEntry.leafEnd) {
+                ESum = rangeEntry.ESum;
+                int candidateIndex = outgoingIndex * gCount * Candidate_Samples_Count + label_G * Candidate_Samples_Count + rangeEntry.originalCandidateIndex;
+                wi_ori = candidateSampleDataBuffer[candidateIndex].w;
+            }
+        }
+    }
+#else
     for (int i = 0; i < Candidate_Samples_Count; ++i) {
         int subTreeIndex = label_G * Candidate_Samples_Count + i;
         CandidateSubTreeInfo_VRPG2 subTreeInfo = candidateSubTreeDataBuffer[subTreeIndex];
-        int subTreeNodeIndex_layer = subTreeInfo.subTreeNodeIndex_layer;
-        if (subTreeNodeIndex_layer == -1) break;
-
-        subTreeIndex = subTreeNodeIndex_layer >> 4;
-        int subTreeLayer = subTreeNodeIndex_layer & 15;
-        int subTreeLeafNodeCount = (1 << (3 * (pushConst.lightMaxOctreeLayer - subTreeLayer)));
-        int subTreeLeafNodeStartIndex = subTreeLeafNodeCount * subTreeIndex;
-        int subTreeLeafNodeEndIndex = subTreeLeafNodeStartIndex + subTreeLeafNodeCount;
-        if (nodeIndex_E >= subTreeLeafNodeStartIndex && nodeIndex_E < subTreeLeafNodeEndIndex) {
+        if (subTreeInfo.subTreeNodeIndex_layer == -1) break;
+        if (nodeIndex_E >= subTreeInfo.leafStart && nodeIndex_E < subTreeInfo.leafEnd) {
             ESum = subTreeInfo.ESum;
             int candidateIndex = outgoingIndex * gCount * Candidate_Samples_Count + label_G * Candidate_Samples_Count + i;
             wi_ori = candidateSampleDataBuffer[candidateIndex].w;
             break;
         }
     }
+#endif
     if (ESum == 0.0f) return 0.0f;
 
     LightNodeData_Octree_VRPG nodeData_E = LightNodeData_Octree[pushConst.lightMaxOctreeLayer][nodeIndex_E];

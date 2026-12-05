@@ -9,6 +9,9 @@
 #include <cstring>
 #include <nvgui/property_editor.hpp>
 #include <nvvk/compute_pipeline.hpp>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
 
 using namespace FzbRenderer;
 
@@ -70,6 +73,7 @@ void GeometryInjection_VRPG::init() {
 	createDescriptorSet();
 	Feature::createPipelineLayout(sizeof(shaderio::GeometryInjectionPushConstant_VRPG));
 	compileAndCreateShaders();
+	createGpuTimingResources();
 }
 void GeometryInjection_VRPG::clean() {
 	Feature::clean();
@@ -79,6 +83,13 @@ void GeometryInjection_VRPG::clean() {
 	vkDestroyShaderEXT(device, vertexShader, nullptr);
 	vkDestroyShaderEXT(device, geometryShader, nullptr);
 	vkDestroyShaderEXT(device, fragmentShader, nullptr);
+	vkDestroyShaderEXT(device, fragmentShader_Agg, nullptr);
+	if (giTimingQueryPool != VK_NULL_HANDLE)
+	{
+		vkDestroyQueryPool(device, giTimingQueryPool, nullptr);
+		giTimingQueryPool = VK_NULL_HANDLE;
+	}
+	if (giTimingReadback.buffer != VK_NULL_HANDLE) Application::allocator.destroyBuffer(giTimingReadback);
 #ifndef NDEBUG
 	vkDestroyShaderEXT(device, geometryShader_ThreeView, nullptr);
 	vkDestroyShaderEXT(device, fragmentShader_ThreeView, nullptr);
@@ -92,7 +103,7 @@ void GeometryInjection_VRPG::uiRender() {
 	if (ImGui::CollapsingHeader(std::string("Geometry Injection ").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
 		ImGui::TextDisabled("Geometry VGB: %d^3", int(VRPG2Renderer::setting.voxelGridResolution));
 
-		ImGui::Checkbox("Show Three View Rsult", &showThreeView);
+		UIModified |= ImGui::Checkbox("Show Three View Rsult", &showThreeView);
 		if(showThreeView) Application::viewportImage = gBuffers.getDescriptorSet(0);
 	}
 #endif
@@ -105,10 +116,16 @@ void GeometryInjection_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 
 	// frameIndex is reset by resetFrame(), so a camera / UI reset also rebuilds the VGB
 	VRPG2Renderer::setting.geometryChange = !Application::sceneResource.isStaticScene || VRPG2Renderer::setting.rebuildPerFrame || VRPG2Renderer::setting.randomFrameIndex == 0 || showThreeView;
+
+	// TEMP(perf) A/B: VRPG2_GI_FORCE=0/1 pins the variant, VRPG2_GI_AB=1 alternates it per frame.
+	static const int giAbForced = [] { const char* e = std::getenv("VRPG2_GI_FORCE"); return e ? std::atoi(e) : -1; }();
+	static const bool giAbEnabled = [] { const char* e = std::getenv("VRPG2_GI_AB"); return e && std::atoi(e) != 0; }();
+	pushConstant.abVariant = giAbForced >= 0 ? (giAbForced != 0 ? 1 : 0) : (giAbEnabled ? int(Application::frameIndex & 1) : 1);
 }
 void GeometryInjection_VRPG::render(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd, "GeometryInjection_render");
 
+	readGpuTiming();
 	updateDataPerFrame(cmd);
 
 	pushInfo = {
@@ -120,11 +137,13 @@ void GeometryInjection_VRPG::render(VkCommandBuffer cmd) {
 		.pValues = &pushConstant,
 	};
 	
+	beginGpuTiming(cmd);
 	initVGB(cmd);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
 
 	if (showThreeView) injection_ThreeView(cmd);
 	else injection(cmd);
+	endGpuTiming(cmd);
 }
 
 void GeometryInjection_VRPG::createVGBs() {
@@ -297,6 +316,15 @@ void GeometryInjection_VRPG::compileAndCreateShaders() {
 		vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &fragmentShader);
 		NVVK_DBG_NAME(fragmentShader);
 
+		vkDestroyShaderEXT(device, fragmentShader_Agg, nullptr);
+		shaderInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+		shaderInfo.nextStage = 0;
+		shaderInfo.pName = "fragmentMain_Agg";
+		shaderInfo.codeSize = shaderCode.codeSize;
+		shaderInfo.pCode = shaderCode.pCode;
+		vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &fragmentShader_Agg);
+		NVVK_DBG_NAME(fragmentShader_Agg);
+
 #ifndef NDEBUG
 		//------------------------------------------ThreeView--------------------------------------
 		vkDestroyShaderEXT(device, geometryShader_ThreeView, nullptr);
@@ -360,7 +388,8 @@ void GeometryInjection_VRPG::injection(VkCommandBuffer cmd) {
 	graphicsDynamicPipeline.cmdApplyAllStates(cmd);
 	vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
 	graphicsDynamicPipeline.cmdSetViewportAndScissor(cmd, resolution);
-	graphicsDynamicPipeline.cmdBindShaders(cmd, { .vertex = vertexShader, .fragment = fragmentShader, .geometry = geometryShader });
+	VkShaderEXT activeFragmentShader = pushConstant.abVariant == 0 ? fragmentShader : fragmentShader_Agg;
+	graphicsDynamicPipeline.cmdBindShaders(cmd, { .vertex = vertexShader, .fragment = activeFragmentShader, .geometry = geometryShader });
 
 	VkVertexInputBindingDescription2EXT bindingDescription{};
 	VkVertexInputAttributeDescription2EXT attributeDescription = {};
@@ -457,4 +486,69 @@ void GeometryInjection_VRPG::injection_ThreeView(VkCommandBuffer cmd) {
 	vkCmdEndRendering(cmd);
 
 	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getColorImage(0), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL });
+}
+
+// TEMP(perf): GPU timestamp timing for the injection passes (removed after the optimization series).
+void GeometryInjection_VRPG::createGpuTimingResources() {
+	const char* env = std::getenv("VRPG2_GPU_TIMING");
+	giTimingEnabled = env && std::atoi(env) != 0;
+	if (!giTimingEnabled) return;
+	const char* printEnv = std::getenv("VRPG2_SAVE_FRAME");
+	giTimingPrintFrame = printEnv ? std::atoi(printEnv) : 512;
+
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(Application::app->getPhysicalDevice(), &props);
+	giTimingTimestampPeriod = props.limits.timestampPeriod;
+
+	VkQueryPoolCreateInfo qci{ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+	if (vkCreateQueryPool(Application::app->getDevice(), &qci, nullptr, &giTimingQueryPool) != VK_SUCCESS)
+	{
+		giTimingEnabled = false;
+		return;
+	}
+	Application::allocator.createBuffer(giTimingReadback, 2 * sizeof(uint64_t), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+		VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+		VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+}
+
+void GeometryInjection_VRPG::readGpuTiming() {
+	if (!giTimingEnabled || !giTimingPending || giTimingReadback.mapping == nullptr) return;
+	giTimingPending = false;
+	uint64_t ts[2] = { 0, 0 };
+	const VkResult qr = vkGetQueryPoolResults(Application::app->getDevice(), giTimingQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+		VK_QUERY_RESULT_64_BIT);
+	if (qr != VK_SUCCESS) std::fprintf(stderr, "VRPG2 DIAG: GI query results failed (%d)\n", (int)qr);
+	const double ms = double(ts[1] - ts[0]) * double(giTimingTimestampPeriod) / 1e6;
+	if (Application::frameIndex > 8)
+	{
+		giTimingSumMs += ms;
+		++giTimingCount;
+		if (giTimingPendingVariant == 0) { giAbSum[0] += ms; ++giAbCount[0]; }
+		else { giAbSum[1] += ms; ++giAbCount[1]; }
+	}
+	if (Application::frameIndex == giTimingPrintFrame)
+	{
+		std::fprintf(stderr, "VRPG2 DIAG: GeometryInjection GPU avg %.4f ms (frames 9..%d, n=%d)\n",
+			giTimingSumMs / std::max(1, giTimingCount), giTimingPrintFrame, giTimingCount);
+		if (giAbCount[0] + giAbCount[1] > 0)
+		{
+			std::fprintf(stderr, "VRPG2 DIAG: GI_AB: v0=%.4f ms (n=%d) v1=%.4f ms (n=%d) delta=%+.4f ms\n",
+				giAbSum[0] / std::max(1, giAbCount[0]), giAbCount[0], giAbSum[1] / std::max(1, giAbCount[1]), giAbCount[1],
+				giAbSum[1] / std::max(1, giAbCount[1]) - giAbSum[0] / std::max(1, giAbCount[0]));
+		}
+		std::fflush(stderr);
+	}
+}
+
+void GeometryInjection_VRPG::beginGpuTiming(VkCommandBuffer cmd) {
+	if (!giTimingEnabled) return;
+	vkCmdResetQueryPool(cmd, giTimingQueryPool, 0, 2);
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, giTimingQueryPool, 0);
+}
+
+void GeometryInjection_VRPG::endGpuTiming(VkCommandBuffer cmd) {
+	if (!giTimingEnabled) return;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, giTimingQueryPool, 1);
+	giTimingPendingVariant = pushConstant.abVariant;
+	giTimingPending = true;
 }

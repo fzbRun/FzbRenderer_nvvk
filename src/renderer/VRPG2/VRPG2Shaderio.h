@@ -38,8 +38,12 @@ static const uint OctreeLayerStartIndex_VRPG2[4] = { 0, 8, 56, 384 };
 
 #if VRPG_Candidate_Samples_SampleMode == 1
 #undef Candidate_Samples_Count
-//don't change
-#define Candidate_Samples_Count 32
+// Mode 1 supports M == 32 (original one-warp-per-cluster path) and M > 32 (one threadgroup of M
+// threads per cluster: warp operations are combined through groupshared memory, avoiding any
+// cross-threadgroup synchronization). M must be a multiple of 32 and <= 1024. Larger M gives
+// better guide quality, but candidateSampleData/PrefixWSum memory and RIS cost scale with M.
+// Default is 64: measured to be stable with the threadgroup candidate path; 32 remains a valid fallback.
+#define Candidate_Samples_Count 64
 #endif
 
 #endif
