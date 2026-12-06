@@ -211,9 +211,9 @@ struct ReSTIR_GI2Constant {
 	int        mCap              = 20;  // 72
 	// Phase C acceptance: 1 = shadeMain writes the per pixel (direct, reservoir) term statistics into
 	// termStatsBuffer (env RESTIR_GI2_TERM_STATS, default 0 = one bool test, nothing written).  It
-	// occupies the slot that used to be padding5, so the push constant is still 96 B and every other
-	// offset is unchanged.  It is a measurement switch only: no weight, no sample and no random
-	// number depends on it.
+	// occupies the slot that used to be padding5, so no existing offset moved (the block grew to
+	// 104 B only when Phase D appended neeAtX1 / zeroDeclaredEmitterHit after lightMask).
+	// It is a measurement switch only: no weight, no sample and no random number depends on it.
 	int        termStats         = 0;   // 76  (was padding5)
 	// M5b: seed base for the paired-seed matrix experiment.  Every pass derives its random stream from
 	// xxhash32(pixel, frameIndex + seedBase * 0x9E3779B1u); with the default 0 that term is exactly 0,
@@ -232,6 +232,26 @@ struct ReSTIR_GI2Constant {
 	//                The bit range is numLights (SceneInfo.numLights, at most LIGHT_COUNT).
 	int        directOnly        = 0;   // 88
 	uint       lightMask         = 0xFFFFFFFFu;  // 92  all lights allowed
+	// Phase D: "does x1 run NEE?"  Source priority: env RESTIR_GI2_NEE_X1 > xml <neeAtX1> > default 1.
+	//   1 = initialMain runs evalNEE() at x1 and shadeMain adds the direct term (the historical
+	//       behaviour; every certified baseline was produced with this value).
+	//   0 = the direct term is DROPPED, not re-estimated: pixelData.directLight = 0 and initialMain
+	//       rolls the random stream back to the state before evalNEE(), so x2 and every downstream
+	//       pass draw exactly the same numbers as with 1 -- the two modes then differ by the direct
+	//       term only.  The declared <light> emitters contribute NOTHING to such a run (evalNEE is
+	//       skipped and rule 1 still zeroes x2 hits on them), so the image loses all lamp
+	//       illumination.  A diagnostic switch, NOT an unbiased BSDF-only reference; for that pair it
+	//       with zeroDeclaredEmitterHit = 0.
+	int        neeAtX1           = 1;   // 96
+	// Phase D: rule 1 switch (Phase C: "x2 on a declared emitter -> radiance 0").
+	//   1 = the historical rule: the emitter -> x1 -> eye transport is what the NEE at x1 already
+	//       estimated, so baking the emitter's radiance into the x2 BSDF sample would count it twice.
+	//   0 = x2 takes the material emissive of the declared emitter instead.  Together with
+	//       neeAtX1 = 0 this is a genuine BSDF-only estimator (unbiased, noisy): both arms estimate
+	//       the same integral, so the two converged images must agree -- that agreement is the check.
+	// Rules 2/3/4 (unlisted emitter, environment miss, ordinary surface) are NOT affected by either
+	// switch and stay exactly as Phase C defined them.
+	int        zeroDeclaredEmitterHit = 1;  // 100
 };
 CHECK_STRUCT_ALIGNMENT(ReSTIR_GI2Constant)
 
@@ -283,7 +303,7 @@ static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_last
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, instanceIndex) == 128, "GBuffer pc.instanceIndex");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, sceneInfoAddress) == 136, "GBuffer pc.sceneInfoAddress");
 
-static_assert(sizeof(ReSTIR_GI2Constant) == 96, "ReSTIR_GI2Constant sizeof changed");
+static_assert(sizeof(ReSTIR_GI2Constant) == 104, "ReSTIR_GI2Constant sizeof changed");
 static_assert(sizeof(ReSTIR_GI2Constant) <= 256, "push constant must stay <= 256 B");
 static_assert(offsetof(ReSTIR_GI2Constant, maxFrameCount) == 8, "pc.maxFrameCount");
 static_assert(offsetof(ReSTIR_GI2Constant, areaSampler) == 16, "pc.areaSampler");
@@ -303,6 +323,8 @@ static_assert(offsetof(ReSTIR_GI2Constant, termStats) == 76, "pc.termStats");
 static_assert(offsetof(ReSTIR_GI2Constant, seedBase) == 80, "pc.seedBase");
 static_assert(offsetof(ReSTIR_GI2Constant, directOnly) == 88, "pc.directOnly");
 static_assert(offsetof(ReSTIR_GI2Constant, lightMask) == 92, "pc.lightMask");
+static_assert(offsetof(ReSTIR_GI2Constant, neeAtX1) == 96, "pc.neeAtX1");
+static_assert(offsetof(ReSTIR_GI2Constant, zeroDeclaredEmitterHit) == 100, "pc.zeroDeclaredEmitterHit");
 #endif
 
 NAMESPACE_SHADERIO_END()

@@ -28,6 +28,15 @@
 // same seed (xxhash32(pixel, frame)), so the two runs differ only by the reservoir bookkeeping.
 // Temporal reuse only runs in mode 1, so mode 0 is the untouched M0/M1 single sample baseline.
 //
+// Phase D diagnostic switches (both default 1 = the Phase C behaviour certified by the 6 frame
+// baseline).  pushConst.neeAtX1 = 0 drops the direct term at x1 (evalNEE is still called and its
+// random stream is rolled back, so every downstream draw stays bit identical); that is NOT a BSDF-only
+// estimator, because the declared lights are still zeroed at x2 by rule 1, so they contribute nothing
+// at all and the image loses all lamp illumination.  pushConst.zeroDeclaredEmitterHit = 0 disables
+// rule 1, so x2 takes the declared emitter's material emissive instead; paired with neeAtX1 = 0 this
+// is a genuine BSDF-only estimator, and the convergence check is that its image agrees with the
+// neeAtX1 = 1 image.
+//
 // <accumulate> (default **0** from M2 on) is the temporary M1 device: it sums the shaded color over
 // frames in PixelData.accum / sampleCount and outputs the mean.  It MUST stay off now that the
 // reservoir itself is reused across frames, otherwise the temporal reuse and this sliding average

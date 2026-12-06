@@ -76,8 +76,20 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const bool isLightSurface = luminance(payload.material.emissive) > 0.0f;
         if (!isLightSurface) {
             // Direct light at x1 (SPEC 2.2: separate pass, never folded into radiance or W).
-            pixelData.directLight = evalNEE(randomSeed, payload.hitPos, payload.hitNormal,
-                                            payload.outgoing, payload.TBN, payload.material, payload.isExt);
+            // Phase D: pushConst.neeAtX1 = 0 (diagnostic switch) drops the term.  evalNEE() is called
+            // unconditionally and its random stream is then rolled back, because evalNEE() consumes a
+            // *geometry dependent* number of rand() draws (it returns early before the light sample
+            // when there is no light / no sample / etc.), so merely skipping the call would shift every
+            // downstream draw (r1/r2 of the hemisphere sample and the x2 payload seed).
+            const uint seedBeforeNEE = randomSeed;
+            const float3 nee = evalNEE(randomSeed, payload.hitPos, payload.hitNormal,
+                                       payload.outgoing, payload.TBN, payload.material, payload.isExt);
+            // neeAtX1 = 0: drop the direct term AND roll the RNG back, so x2 / downstream draws are
+            // bit identical to the neeAtX1 = 1 case.  The two modes then differ by exactly the direct
+            // term.  The shadow ray is still traced on purpose: keeping the random stream identical
+            // matters more than the saved work for a diagnostic switch -- do NOT "optimise" this away.
+            pixelData.directLight = (pushConst.neeAtX1 != 0) ? nee : float3(0.0f);
+            if (pushConst.neeAtX1 == 0) randomSeed = seedBeforeNEE;
 
             // Canonical GI sample: uniform hemisphere around n1 (p_omega = 1/(2 pi) exactly,
             // which is what makes the SPEC 3.4 identity W * p_omega == 1 checkable).
@@ -141,7 +153,15 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                     // Note that traceSurface() already multiplied a back facing material emissive by
                     // 0, so case (2) never returns the emission of a surface we are behind.
                     //--------------------------------------------------------------------------------
-                    if (isPosOnNeeLightList(payload2.hitPos, sceneInfo)) {
+                    // Phase D: rule 1 (case (1) above) is behind pushConst.zeroDeclaredEmitterHit.
+                    // With 1 (default) the behaviour is exactly Phase C.  With 0 the declared emitter's
+                    // own material emissive is used, i.e. the BSDF sample takes over the transport the
+                    // x1 NEE would otherwise estimate (rules 2/3/4 are unchanged).  Paired with
+                    // neeAtX1 = 0 this is a genuine BSDF-only estimator: it is unbiased, its image is
+                    // noisy, and it must converge to the neeAtX1 = 1 image.  That agreement is the
+                    // self check -- if the two converged runs disagree, the NEE/BSDF bookkeeping is
+                    // wrong, not the noise.
+                    if (pushConst.zeroDeclaredEmitterHit != 0 && isPosOnNeeLightList(payload2.hitPos, sceneInfo)) {
                         radiance = float3(0.0f);                      // (1) already in the x1 NEE
                     } else if (luminance(payload2.material.emissive) > 0.0f) {
                         radiance = payload2.material.emissive;        // (2) unlisted emitter
