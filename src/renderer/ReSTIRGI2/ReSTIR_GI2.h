@@ -103,6 +103,20 @@ private:
 	void createLightHistogramBuffer();
 	void writeLightHistogram(int dataFrame, const std::string& tag);
 
+	// ---- Phase C acceptance: per frame direct / reservoir term statistics -------------------------
+	// <termStats> / RESTIR_GI2_TERM_STATS, default 0 = off (no store, one bool test in shadeMain).
+	// shadeMain writes one float2 per pixel (direct = emissive + NEE(x1), reservoir = f(z) * W); this
+	// pair of helpers allocates / binds that buffer and turns it into exactly one log line per frame:
+	//   ReSTIR_GI2: term stats (frame N): direct = X (P%), reservoir = Y (Q%)
+	// The readback happens in preRender() of frame N + 1 (the frame N command buffer has completed
+	// by then), which then clears the buffer for frame N + 1.  Measurement only: no weight, sample or
+	// random number depends on it, so the image of a stats run is the image of a normal run.
+	//   createTermStatsBuffer(): called from resize() (the buffer is per pixel); when the switch is
+	//     off only one 8 byte element is allocated, because the shader still declares the binding.
+	//   logTermStats(): maps the buffer, sums it in double, logs the fixed format line, zeroes it.
+	void createTermStatsBuffer(VkExtent2D size);
+	void logTermStats(int dataFrame);
+
 	// True when <saveFrame> resolved to more than one frame, i.e. the snapshot names carry the frame.
 	bool usesSaveFrameList() const { return saveFrames.size() > 1; }
 	// UI path: the "Save Frame" widget is a single value editor, so it replaces whatever list the xml
@@ -236,6 +250,14 @@ private:
 	uint32_t     lightHistogramLightCount = 0;  // SceneInfo.numLights at creation
 	int          lightHistogram           = 0;  // switch, 0 = no atomic in the shader
 	uint32_t     lightHistogramCalls      = 0;  // sum of all counts, i.e. NEE calls since start-up
+
+	// Phase C acceptance: per pixel term statistics (<termStats> / RESTIR_GI2_TERM_STATS, default
+	// off).  Host visible + coherent like the light histogram, so the readback is map + memcpy.  With
+	// the switch off only the 8 byte dummy element exists (the shader declares the binding, so it
+	// must hold a valid buffer) and the shader never stores into it.
+	nvvk::Buffer termStatsBuffer;
+	int          termStats         = 0;  // switch, 0 = shadeMain never writes the buffer
+	uint32_t     termStatsPixels   = 0;  // elements allocated (= pixel count when the switch is on)
 
 	VkShaderEXT vertexShader_createGBuffer{};
 	VkShaderEXT fragmentShader_createGBuffer{};

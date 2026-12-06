@@ -326,6 +326,10 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	readEnvInt("RESTIR_GI2_GPU_TIMING", gpuTiming, 0, 1);
 	// M5b: light selection histogram switch (default 0 = off).
 	readEnvInt("RESTIR_GI2_LIGHT_HISTOGRAM", lightHistogram, 0, 1);
+	// Phase C acceptance: per frame direct / reservoir term statistics (default 0 = off).  It only
+	// makes shadeMain store one float2 per pixel and the CPU sum it into one log line per frame; the
+	// estimator, the samples and the random stream are untouched.
+	readEnvInt("RESTIR_GI2_TERM_STATS", termStats, 0, 1);
 
 	// M5a test hook: scripted resize (see applyScriptedResize()).  Both variables unset => the hook is
 	// completely inert; a frame without a valid size is reported instead of doing something arbitrary.
@@ -386,6 +390,10 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 		LOGI("ReSTIR_GI2: M5a-2 per pass timing armed (%d warmup + %d measured frames, one shot; switch off by "
 			 "default, <gpuTiming> / RESTIR_GI2_GPU_TIMING)\n",
 			kTimingWarmupFrames, kTimingSampleFrames);
+	if (termStats != 0)
+		LOGI("ReSTIR_GI2: Phase C term stats armed (RESTIR_GI2_TERM_STATS = 1): shadeMain stores one float2 "
+			 "per pixel (direct = emissive + NEE(x1), reservoir = f(z)*W) and one 'term stats' line is logged "
+			 "per frame; the estimator and the random stream are unchanged\n");
 	if (pushConstant.spatialVisibility == 0) {
 		// SPEC V19 / appendix A4 (revised ruling): this mode is BIASED, not "unbiased with higher
 		// variance".  Dropping the x_v -> x_2 ray drops the "blocked => f = 0 and p_hat = 0" pair, so an
@@ -437,6 +445,8 @@ void ReSTIR_GI2::clean() {
 	Application::allocator.destroyBuffer(debugBuffer);
 	// M5b: the light selection histogram (created in createSourceData()).
 	Application::allocator.destroyBuffer(lightHistogramBuffer);
+	// Phase C: the per pixel term statistics buffer (created in resize()).
+	Application::allocator.destroyBuffer(termStatsBuffer);
 	// M5a-2: the timing query pool (VK_NULL_HANDLE when the hook is off).
 	if (timingPool != VK_NULL_HANDLE) {
 		vkDestroyQueryPool(Application::app->getDevice(), timingPool, nullptr);
@@ -654,6 +664,8 @@ void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 	debugShadeInputBuffer = VK_NULL_HANDLE;
 
 	createDebugBuffer(extent);
+	// Phase C: the per pixel term statistics buffer (one 8 byte dummy element when the switch is off).
+	createTermStatsBuffer(extent);
 
 	nvvk::WriteSetContainer write{};
 	write.append(staticDescPack.makeWrite(shaderio::StaticSetBindingPoints_PT::eOutImage_PT, 0, 0, 1),
@@ -669,6 +681,12 @@ void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 	if (debugBuffer.buffer != VK_NULL_HANDLE) {
 		write.append(staticDescPack.makeWrite((uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eDebugBuffer, 0, 0, 1),
 			debugBuffer);
+	}
+	// Phase C: term statistics buffer.  Resolution dependent, so it is bound here; it always holds a
+	// valid buffer (the dummy when the switch is off) because the shader declares the binding.
+	if (termStatsBuffer.buffer != VK_NULL_HANDLE) {
+		write.append(staticDescPack.makeWrite((uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eTermStats, 0, 0, 1),
+			termStatsBuffer);
 	}
 
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
@@ -738,6 +756,9 @@ void ReSTIR_GI2::preRender() {
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 	// M5b: the shader only bumps the histogram when this is 1 (default 0 -> no atomic in evalNEE).
 	pushConstant.lightHistogram = lightHistogram;
+	// Phase C: shadeMain only stores the per pixel term statistics when this is 1 (default 0 -> no
+	// store at all; the estimator and the random stream do not depend on it).
+	pushConstant.termStats = termStats;
 	// M5b: M_cap (SPEC 3.2), read by FinalizeGIResampling() and by the temporal Talbot c_prev.
 	// Clamped again here because the UI / a stale xml can leave it out of range.
 	mCap = std::clamp(mCap, kGIReservoirMCapMin, kGIReservoirMCapMax);
@@ -820,6 +841,15 @@ void ReSTIR_GI2::preRender() {
 		timingDumpPending = false;
 		vkDeviceWaitIdle(Application::app->getDevice());
 		collectTimingResults();
+	}
+
+	// Phase C acceptance: the previous frame's direct / reservoir term statistics, one line per frame.
+	// Same timing convention as the <saveFrame> hook below: this preRender runs after the GPU finished
+	// frame (frameIndex - 1), which is the frame the buffer content belongs to.  The wait is only paid
+	// when the switch is on, and the buffer is cleared for the frame recorded right after this.
+	if (termStats != 0 && pushConstant.frameIndex > 0) {
+		vkDeviceWaitIdle(Application::app->getDevice());
+		logTermStats(pushConstant.frameIndex - 1);
 	}
 
 	// Debug / automation hook: <saveFrame> (a single frame or a comma separated list) plus the
@@ -990,7 +1020,8 @@ void ReSTIR_GI2::render(VkCommandBuffer* cmdPtr) {
 	}
 
 	// Only when the debug dump is on: make the debug buffer writes visible to the host readback.
-	if (pushConstant.debugDump != 0) {
+	// Phase C: the term statistics buffer needs the very same COMPUTE -> HOST dependency.
+	if (pushConstant.debugDump != 0 || pushConstant.termStats != 0) {
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
 			VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_HOST_READ_BIT);
 	}
@@ -1332,6 +1363,11 @@ void ReSTIR_GI2::createDescriptorSetLayout() {
 						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 						 .descriptorCount = 1,
 						 .stageFlags = VK_SHADER_STAGE_ALL });
+	// Phase C: per pixel term statistics (one float2 per pixel, only written with RESTIR_GI2_TERM_STATS).
+	bindings.addBinding({ .binding = (uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eTermStats,
+						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+						 .descriptorCount = 1,
+						 .stageFlags = VK_SHADER_STAGE_ALL });
 
 	staticDescPack.init(bindings, Application::app->getDevice(), 1, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
 		VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
@@ -1574,6 +1610,110 @@ void ReSTIR_GI2::createDebugBuffer(VkExtent2D size) {
 	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 	NVVK_CHECK(Application::allocator.createBuffer(debugBuffer, bufferInfo, vmaInfo));
 	NVVK_DBG_NAME(debugBuffer.buffer);
+}
+//--------------------------------------------------------------------------------------------------
+// Phase C acceptance: per pixel term statistics (<termStats> / RESTIR_GI2_TERM_STATS, default off).
+//
+// shadeMain stores one float2 per pixel, (direct, reservoir), where direct = emissive + NEE(x1) and
+// reservoir = f(z)*W (or f(z)/p_source in mode 0), i.e. the two halves of the shaded result.  A float2
+// per pixel rather than two atomic counters because atomicAdd on float needs VK_EXT_shader_atomic_float
+// and a uint fixed point sum would overflow (1280x720 HDR luminances are far past 2^32).  The buffer
+// is host visible + coherent, so logTermStats() is one map + one double sum + one memset.
+//
+// With the switch off only the 8 byte dummy element is allocated: the shader still declares the
+// binding, so it has to be a valid buffer, but nothing is ever stored into it (pushConst.termStats is
+// 0).  This keeps a shipping configuration at zero extra memory and zero extra traffic.
+//--------------------------------------------------------------------------------------------------
+void ReSTIR_GI2::createTermStatsBuffer(VkExtent2D size) {
+	Application::allocator.destroyBuffer(termStatsBuffer);
+	termStatsPixels = 0;
+
+	const bool fullSize = (termStats != 0) && size.width != 0 && size.height != 0;
+	const uint32_t elementCount = fullSize ? (size.width * size.height) : 1u;
+	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(float)) * 2 * VkDeviceSize(elementCount);
+
+	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+								   .size = bufferSize,
+								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+	VmaAllocationCreateInfo vmaInfo{};
+	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	NVVK_CHECK(Application::allocator.createBuffer(termStatsBuffer, bufferInfo, vmaInfo));
+	NVVK_DBG_NAME(termStatsBuffer.buffer);
+
+	// Zero it once: the first readback must not report uninitialised counters.
+	void* mapped = nullptr;
+	if (vmaMapMemory(Application::allocator, termStatsBuffer.allocation, &mapped) == VK_SUCCESS && mapped != nullptr) {
+		std::memset(mapped, 0, size_t(bufferSize));
+		vmaUnmapMemory(Application::allocator, termStatsBuffer.allocation);
+	}
+	termStatsPixels = fullSize ? elementCount : 0;
+
+	if (termStats != 0) {
+		LOGI("ReSTIR_GI2: term stats buffer: %u pixels x 8 B (%llu B, host visible), one line per frame\n",
+			termStatsPixels, (unsigned long long)bufferSize);
+	} else {
+		LOGI("ReSTIR_GI2: term stats OFF (RESTIR_GI2_TERM_STATS unset): an 8 B dummy is bound, shadeMain "
+			 "never stores into it\n");
+	}
+}
+//--------------------------------------------------------------------------------------------------
+// One "term stats" line per frame.  Called from preRender() of frame N + 1 after vkDeviceWaitIdle, so
+// the buffer content belongs to frame N (exactly the <saveFrame> convention: Application::frameIndex
+// == savedFrame + 1).  The buffer is cleared afterwards, so frame N + 1 starts from zero again.
+//
+// Both numbers are the *image mean* of the per pixel luminance (0..inf, linear HDR, no tonemap), and
+// the two percentages are their shares of (direct + reservoir) = the mean shaded result, so they add
+// up to 100%.  A NaN / inf pixel is reported instead of silently dropped.
+//--------------------------------------------------------------------------------------------------
+void ReSTIR_GI2::logTermStats(int dataFrame) {
+	if (termStats == 0 || termStatsPixels == 0)
+		return;
+	if (termStatsBuffer.buffer == VK_NULL_HANDLE || termStatsBuffer.allocation == VK_NULL_HANDLE) {
+		LOGW("ReSTIR_GI2: term stats requested but the buffer is not available\n");
+		return;
+	}
+
+	void* mapped = nullptr;
+	if (vmaMapMemory(Application::allocator, termStatsBuffer.allocation, &mapped) != VK_SUCCESS || mapped == nullptr) {
+		LOGE("ReSTIR_GI2: vkMapMemory on the term stats buffer failed, no line written\n");
+		return;
+	}
+	(void)Application::allocator.autoInvalidateBuffer(termStatsBuffer);
+
+	const float* values = reinterpret_cast<const float*>(mapped);
+	double directSum = 0.0;
+	double reservoirSum = 0.0;
+	uint32_t nonFinite = 0;
+	for (uint32_t i = 0; i < termStatsPixels; ++i) {
+		const float direct = values[2u * size_t(i) + 0u];
+		const float reservoir = values[2u * size_t(i) + 1u];
+		if (!std::isfinite(direct) || !std::isfinite(reservoir)) {
+			++nonFinite;
+			continue;
+		}
+		directSum += double(direct);
+		reservoirSum += double(reservoir);
+	}
+	// Clear in place while the mapping is still open: the next frame accumulates from 0 again.
+	std::memset(mapped, 0, size_t(sizeof(float)) * 2 * size_t(termStatsPixels));
+	vmaUnmapMemory(Application::allocator, termStatsBuffer.allocation);
+
+	const double pixels = double(termStatsPixels);
+	const double directMean = directSum / pixels;
+	const double reservoirMean = reservoirSum / pixels;
+	const double total = directMean + reservoirMean;
+	const double directPercent = (total > 0.0) ? (100.0 * directMean / total) : 0.0;
+	const double reservoirPercent = (total > 0.0) ? (100.0 * reservoirMean / total) : 0.0;
+
+	// The fixed acceptance format.  Do not change the field names / order: the Phase C acceptance
+	// reads 'direct = X (P%), reservoir = Y (Q%)' straight out of the log.
+	LOGI("ReSTIR_GI2: term stats (frame %d): direct = %.6f (%.2f%%), reservoir = %.6f (%.2f%%)\n", dataFrame,
+		directMean, directPercent, reservoirMean, reservoirPercent);
+	if (nonFinite != 0)
+		LOGW("ReSTIR_GI2: term stats (frame %d): %u of %u pixels had a non finite term and were skipped\n",
+			dataFrame, nonFinite, termStatsPixels);
 }
 // M5a: one line that makes the "the third 147 MB buffer is really gone" claim checkable from the log.
 // It reports what VMA actually handed out for the two live buffers (Buffer::allocMemSize /
@@ -2030,8 +2170,14 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 		}
 	}
 	else if (dataFrame > 0 && pushConstant.mode != 0 && pushConstant.maxFrameCount > 1 && pushConstant.directOnly == 0) {
-		LOGW("ReSTIR_GI2: frame %d: not a single grid point merged a temporal candidate, the reprojection "
-			"failed everywhere (check the velocity image / the previous frame buffer)\n",
+		// Phase C: an empty previous sample is now the *normal* result for every pixel whose x2 is a
+		// declared light or an ordinary surface (its baked radiance is 0 by the Phase C radiance rule),
+		// so "nothing merged" is only a reprojection bug when the scene still has a sample that can
+		// carry radiance at all (an emitter outside the <light> list, or a non black environment).
+		LOGW("ReSTIR_GI2: frame %d: not a single grid point merged a temporal candidate. Either the "
+			 "reprojection failed everywhere (check the velocity image / the previous frame buffer), or "
+			 "no x2 carried radiance at all -- which is expected after Phase C in a scene whose only "
+			 "emitters are the declared <light> entries and whose background is black\n",
 			dataFrame);
 	}
 
@@ -2145,9 +2291,13 @@ void ReSTIR_GI2::logJacobianStatistics(int dataFrame) {
 	if (pushConstant.temporalJacobian != 0 && offUnityCount == 0 && dataFrame > 0 && pushConstant.mode != 0 &&
 		pushConstant.maxFrameCount > 1) {
 		// Not an error: a static camera really is the identity shift.  Stated explicitly so this line
-		// cannot be read as "J_t was exercised" when it was not.
+		// cannot be read as "J_t was exercised" when it was not.  Phase C adds a second cause: a
+		// previous sample whose radiance is 0 never reaches the shift Jacobian any more (its weight is
+		// 0 whatever J_t is), so its J_t stays at the pass through 1.
 		LOGW("ReSTIR_GI2: frame %d: J_t == 1 on every grid point -- the temporal shift was the identity "
-			"(static camera / the camera pan is over). Run with a panning camera to exercise the real Jacobian\n",
+			"(static camera / the camera pan is over), or every previous sample had radiance 0 (Phase C "
+			"skips the shift Jacobian for those: their weight is 0). Run with a panning camera on a scene "
+			"with emitters outside the <light> list to exercise the real Jacobian\n",
 			dataFrame);
 	}
 }

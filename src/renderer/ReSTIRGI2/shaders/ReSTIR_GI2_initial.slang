@@ -104,8 +104,9 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
             int sampleIsEnvironment = 0;
 
             // M5b directOnly: with the switch on this condition is false, so the second bounce (one
-            // traceSurface + the x2 evalNEE shadow ray) is skipped entirely; radiance / pHat / f stay 0
-            // and the reservoir is still built below exactly as usual (shadeMain just does not use it).
+            // traceSurface + the Phase C radiance classification, which contains no NEE any more) is
+            // skipped entirely; radiance / pHat / f stay 0 and the reservoir is still built below
+            // exactly as usual (shadeMain just does not use it).
             // With directOnly == 0 the second operand is constant true, so the branch is the old one.
             if (cosAtReceiver > 0.0f && pushConst.directOnly == 0) {
                 RayDesc ray2;
@@ -120,11 +121,32 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                 if (traceSurface(ray2, payload2, materialIndex2, texCoords2)) {
                     samplePos = payload2.hitPos;
                     sampleNormal = payload2.hitNormal;
-                    // V7 / A8: an emissive hit is already owned by the NEE at x1 (M0 has no MIS),
-                    // so it must not be baked into radiance a second time.
-                    if (!(luminance(payload2.material.emissive) > 0.0f)) {
-                        radiance = evalNEE(randomSeed, payload2.hitPos, payload2.hitNormal,
-                                           payload2.outgoing, payload2.TBN, payload2.material, payload2.isExt);
+                    //--------------------------------------------------------------------------------
+                    // Phase C: the radiance x2 sends back toward x1, *without* any NEE at x2.
+                    //
+                    // The old code ran one more evalNEE() here for every non emissive x2.  That is
+                    // gone.  What replaces it are four mutually exclusive cases, and the whole point
+                    // is that their domains do not overlap with the x1 NEE:
+                    //   (1) x2 is on a *declared* area light (the NEE light list) -> 0.  The path
+                    //       "that emitter -> x1 -> eye" is the same transport the NEE at x1 already
+                    //       estimated, so baking it here would count that light twice.
+                    //   (2) x2 is on an emissive body that is NOT in the light list -> the material
+                    //       emissive.  Such a body is outside the NEE sampling domain, so the BSDF
+                    //       sample is the only way to see it; the two domains are complementary.
+                    //   (3) the ray missed everything -> RayMiss(wi), the environment (kept: the
+                    //       analytic NEE can never produce a sky / background sample).
+                    //   (4) anything else (an ordinary diffuse surface) -> 0.  Estimating the light
+                    //       there would be a second NEE with no MIS against the BSDF sample, so it is
+                    //       not estimated at all.
+                    // Note that traceSurface() already multiplied a back facing material emissive by
+                    // 0, so case (2) never returns the emission of a surface we are behind.
+                    //--------------------------------------------------------------------------------
+                    if (isPosOnNeeLightList(payload2.hitPos, sceneInfo)) {
+                        radiance = float3(0.0f);                      // (1) already in the x1 NEE
+                    } else if (luminance(payload2.material.emissive) > 0.0f) {
+                        radiance = payload2.material.emissive;        // (2) unlisted emitter
+                    } else {
+                        radiance = float3(0.0f);                      // (4) ordinary surface: no NEE at x2
                     }
                 } else {
                     // Background / sky is never part of the analytic NEE, so it is sampled here.

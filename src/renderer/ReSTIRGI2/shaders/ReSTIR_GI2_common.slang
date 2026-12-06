@@ -5,9 +5,11 @@
 // FinalizeGIResampling).
 //
 // initialMain: primary ray -> x1, one NEE sample at x1 (direct light), one uniform hemisphere
-//              BSDF sample -> x2, one NEE sample at x2 (baked as the reservoir radiance), and the
-//              canonical reservoir (M = 1, weightSum = w_c, W = 1 / p_omega).  Reads H (only for the
-//              M1 accumulate carry), writes W (this frame's canonical candidate).
+//              BSDF sample -> x2, and *no* NEE at x2 (Phase C): the radiance baked into the reservoir
+//              is 0 when x2 is on a declared light or on an ordinary surface, the material emissive
+//              when x2 is on an emissive body that is not in the light list, and RayMiss() for a
+//              miss.  Plus the canonical reservoir (M = 1, weightSum = w_c, W = 1 / p_omega).  Reads
+//              H (only for the M1 accumulate carry), writes W (this frame's canonical candidate).
 // temporalMain: the temporal merge of M2 with the reprojected reservoir of the previous frame, in
 //              place on W: reads W[this pixel] + H[reprojected / neighbour pixels], writes
 //              W[this pixel] (<ReSTIR_GI2_temporal.slang> owns that block).
@@ -52,6 +54,11 @@
 // M5b: light selection histogram, one uint per *scene* light (index == the SceneInfo.lights[] index).
 // Debug only: every increment is behind pushConst.lightHistogram, so a normal run never touches it.
 [[vk::binding(StaticBindingPoints_ReSTIR_GI2::eLightHistogram, 0)]] RWStructuredBuffer<uint, ScalarDataLayout> lightHistogramBuffer;
+// Phase C acceptance: one float2 per pixel, (direct, reservoir) = (luminance of the emissive + NEE
+// term at x1, luminance of f(z) * W).  Written by shadeMain only when pushConst.termStats != 0 and
+// summed on the CPU into one "term stats" line per frame; with the default 0 nothing is stored, so a
+// normal run pays one bool test and an 8 byte dummy allocation.
+[[vk::binding(StaticBindingPoints_ReSTIR_GI2::eTermStats, 0)]] RWStructuredBuffer<float2, ScalarDataLayout> termStatsBuffer;
 
 // The only two places that touch the ping pong pair.  The index is always the one the C++ side put into
 // this pass's push constant, so the "which buffer" decision exists exactly once per pass.
@@ -579,6 +586,70 @@ bool sampleSphericalRectangle(float3 hitPos, float3 corner, float3 edge1, float3
     if (!(distToLight > 1e-8f) || !isfinite(distToLight)) return false;
     wi = toLight / distToLight;
     return true;
+}
+
+//----------------------------------------------------------------------------------------------
+// Phase C: is the second bounce hit x2 on one of the *declared* area lights (the NEE light list)?
+//
+// Why the question exists: Phase C removed evalNEE() at x2, so what the BSDF sample finds at x2 has
+// to be classified into three mutually exclusive cases, and this predicate is the boundary between
+// the first two:
+//   * x2 on a declared area light (this function) -> radiance = 0.  The path "this emitter -> x1 ->
+//     eye" is exactly what the NEE at x1 already estimated (the BSDF sample and the light sample
+//     cover the same transport), so adding it again would count that light twice.
+//   * x2 on an emissive body that is NOT in the light list -> radiance = material emissive.  The NEE
+//     sampling domain does not contain such a body at all, so the BSDF sample is the only estimator
+//     that can see it: the two domains are complementary, nothing is counted twice.
+//   * x2 on an ordinary surface -> radiance = 0 as well, but for the opposite reason: evaluating the
+//     light at x2 would need a second NEE (and a MIS weight against the BSDF sample); without MIS we
+//     simply do not estimate it.
+//
+// Why not pathTracingCommon.slang's isPosInLight(): it loops `i < NEE_MAX_SAMPLE_NUM` (= 1), so it
+// would only ever test lights[0] and silently miss lights[1..].  This renderer's NEE list is
+// lights[0 .. min(numLights, LIGHT_COUNT)) (see evalNEE below), so the loop bound must be that one.
+// isPosInDirectionLight() is shared code (PathTracing / LightInject compile it), so it is left
+// untouched; the Area branch below is the same 2x2 solve, written out per light with the right bound.
+//
+// Two conditions, both necessary:
+//   1. x2 lies in the light's plane:  |dot(x2 - corner, direction)| < 1e-3   [metres]
+//      (Scene.cpp:325-334: pos = corner v0, direction = normalize(cross(edge1, edge2)))
+//   2. x2 lies inside the parallelogram: solve (x2 - corner) = u * edge1 + v * edge2 and require
+//      u, v in [0, 1], with a small *parametric* epsilon (a fraction of the edge lengths, so it
+//      scales with the light instead of being an absolute distance in metres).
+// Only LightType::Area can own geometry, so every other type is skipped.
+//----------------------------------------------------------------------------------------------
+bool isPosOnNeeLightList(float3 pos, SceneInfo s) {
+    const float kPlaneEpsilon = 1e-3f;   // plane distance [m]: same order as the old isPosInDirectionLight
+    const float kEdgeEpsilon  = 1e-4f;   // parametric slack of u / v (fraction of edge1 / edge2)
+
+    const uint lightCount = uint(clamp(s.numLights, 0, int(LIGHT_COUNT)));
+    for (uint i = 0u; i < lightCount; ++i) {
+        const Light light = s.lights[i];
+        if (light.type != int(LightType::Area)) continue;
+
+        const float3 w = pos - light.pos;
+        // Written as !(abs(...) < eps) so a NaN (a broken hit position) counts as "not on the light".
+        if (!(abs(dot(w, light.direction)) < kPlaneEpsilon)) continue;
+
+        const float3 e1 = light.edge1;
+        const float3 e2 = light.edge2;
+        const float d11 = dot(e1, e1);
+        const float d12 = dot(e1, e2);
+        const float d22 = dot(e2, e2);
+        const float det = d11 * d22 - d12 * d12;
+        if (!(det > 1e-12f)) continue;   // degenerate (zero area) light: never "inside"
+
+        const float invDet = 1.0f / det;
+        const float we1 = dot(w, e1);
+        const float we2 = dot(w, e2);
+        // Same solve as isPosInDirectionLight()'s Area branch (Cramer on the 2x2 Gram matrix).
+        const float u = (d22 * we1 - d12 * we2) * invDet;
+        const float v = (d11 * we2 - d12 * we1) * invDet;
+        if ((u >= -kEdgeEpsilon) && (u <= 1.0f + kEdgeEpsilon) &&
+            (v >= -kEdgeEpsilon) && (v <= 1.0f + kEdgeEpsilon))
+            return true;
+    }
+    return false;
 }
 
 // One next event estimation sample against the scene light list (see the block comment above).

@@ -184,8 +184,16 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
         // sample is an environment sample is sample *content*, and continuing the scan because
         // of it would select the neighbour by sample content (V18).
         const bool previousIsEnvironment = hasPreviousSample && previousSample.isEnvironment != 0;
+        // Phase C: a previous sample whose baked radiance is exactly 0 cannot contribute anything --
+        // w_prev = m_prev * p_hat_cur(Y_prev) * W_prev * J_t and p_hat is proportional to that
+        // radiance (f_prev does not even reach the image without it) -- so the shift Jacobian and the
+        // x1 -> x2 shadow ray can be skipped.  This is *not* "J_t happens to be 1": the weight is
+        // genuinely 0 whatever J_t is.  Phase C makes this the common case: x2 on a declared light or
+        // on an ordinary diffuse surface now bakes radiance = 0, so those pixels would only compute a
+        // J_t and a visibility ray for a weight that is then multiplied by 0 anyway.
+        const bool previousHasNoRadiance = all(previousSample.radiance == float3(0.0f));
 
-        if (hasPreviousSample && !previousIsEnvironment) {
+        if (hasPreviousSample && !previousIsEnvironment && !previousHasNoRadiance) {
             // <temporalJacobian value="1"/> (M4 default): the real shift Jacobian, computed
             // from the *previous* frame's receiver geometry (receiverSource) and this
             // pixel's (receiverTarget).  0 keeps J_t = 1, the ReSTIR GI 2021 temporal stage

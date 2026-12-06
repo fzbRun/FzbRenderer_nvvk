@@ -48,6 +48,13 @@ enum class StaticBindingPoints_ReSTIR_GI2 {
 	// index 0..numLights-1, atomicAdd in evalNEE).  A debug only channel: <lightHistogram> /
 	// RESTIR_GI2_LIGHT_HISTOGRAM, default off.
 	eLightHistogram,
+	// Phase C acceptance: per pixel float2 (direct, reservoir) term statistics, written by shadeMain
+	// only when pushConst.termStats != 0 (env RESTIR_GI2_TERM_STATS, default 0 -> no store at all).
+	// One float2 per pixel instead of two atomic counters on purpose: atomicAdd on float needs
+	// VK_EXT_shader_atomic_float, and a uint fixed point accumulator would silently overflow (the
+	// sum of 1280x720 HDR luminances is far past 2^32).  The CPU sums the buffer into one line per
+	// frame (see ReSTIR_GI2::logTermStats).
+	eTermStats,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -202,7 +209,12 @@ struct ReSTIR_GI2Constant {
 	// temporal memory length (~mCap frames), so 512 already spans the whole default <maxFrames> window
 	// and larger values only add lag (the Talbot weight c/(1+c) is within 0.2% of 1 there anyway).
 	int        mCap              = 20;  // 72
-	int        padding5          = 0;   // 76  keeps the block a multiple of 8 B
+	// Phase C acceptance: 1 = shadeMain writes the per pixel (direct, reservoir) term statistics into
+	// termStatsBuffer (env RESTIR_GI2_TERM_STATS, default 0 = one bool test, nothing written).  It
+	// occupies the slot that used to be padding5, so the push constant is still 96 B and every other
+	// offset is unchanged.  It is a measurement switch only: no weight, no sample and no random
+	// number depends on it.
+	int        termStats         = 0;   // 76  (was padding5)
 	// M5b: seed base for the paired-seed matrix experiment.  Every pass derives its random stream from
 	// xxhash32(pixel, frameIndex + seedBase * 0x9E3779B1u); with the default 0 that term is exactly 0,
 	// so the hash input -- and therefore every sample -- is unchanged.  Any other value shifts the
@@ -287,6 +299,7 @@ static_assert(offsetof(ReSTIR_GI2Constant, inputBufferIndex) == 60, "pc.inputBuf
 static_assert(offsetof(ReSTIR_GI2Constant, outputBufferIndex) == 64, "pc.outputBufferIndex");
 static_assert(offsetof(ReSTIR_GI2Constant, lightHistogram) == 68, "pc.lightHistogram");
 static_assert(offsetof(ReSTIR_GI2Constant, mCap) == 72, "pc.mCap");
+static_assert(offsetof(ReSTIR_GI2Constant, termStats) == 76, "pc.termStats");
 static_assert(offsetof(ReSTIR_GI2Constant, seedBase) == 80, "pc.seedBase");
 static_assert(offsetof(ReSTIR_GI2Constant, directOnly) == 88, "pc.directOnly");
 static_assert(offsetof(ReSTIR_GI2Constant, lightMask) == 92, "pc.lightMask");

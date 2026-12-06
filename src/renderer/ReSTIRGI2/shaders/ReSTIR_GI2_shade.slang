@@ -15,7 +15,8 @@ void shadeMain(uint2 threadIndex : SV_DispatchThreadID) {
     PixelData_ReSTIR_GI2 pixelData = loadPixelData(pixelIndex);
 
     // Direct light (including L_e seen directly) is always added outside the reservoir.
-    float3 result = pixelData.emissive + pixelData.directLight;
+    const float3 directTerm = pixelData.emissive + pixelData.directLight;
+    float3       reservoirTerm = float3(0.0f);
 
     // M5b directOnly: with the switch on the whole GI term is skipped (both the mode 0 f/p_source and
     // the mode 1 f*W form), so the image is emissive + direct(NEE at x1) only.  With directOnly == 0
@@ -23,11 +24,27 @@ void shadeMain(uint2 threadIndex : SV_DispatchThreadID) {
     if (pushConst.directOnly == 0 && pixelData.materialIndex >= 0 && pixelData.reservoir.M > 0.0f) {
         if (pushConst.mode == 0) {
             // No reservoir: the plain canonical estimator f(z) / p_omega.
-            result += pixelData.f / pixelData.sourcePdf;
+            reservoirTerm = pixelData.f / pixelData.sourcePdf;
         } else {
             // Through the reservoir: f(z) * W, with W = weightSum / p_hat(z) (SPEC 3.3).
-            result += pixelData.f * pixelData.reservoir.W;
+            reservoirTerm = pixelData.f * pixelData.reservoir.W;
         }
+    }
+
+    float3 result = directTerm + reservoirTerm;
+
+    // Phase C acceptance (env RESTIR_GI2_TERM_STATS, default 0 = completely inert): one float2 per
+    // pixel, (direct, reservoir), summed on the CPU into one "term stats" line per frame.  The two
+    // buckets are exactly the two halves of the line above, so
+    //     direct + reservoir == the untonemapped shaded result of this pixel
+    // and their shares of the image mean therefore add up to 100%.
+    //   * direct    = emissive (L_e seen directly at x1) + directLight (the NEE at x1)
+    //   * reservoir = f(z) * W (mode 1) or f(z) / p_source (mode 0), i.e. everything the second
+    //                 bounce contributes.  After Phase C this is nonzero only where x2 hit an
+    //                 emissive body that is not in the NEE light list, or missed the scene.
+    // Written *before* the accumulate block below, so the number is the single frame estimate.
+    if (pushConst.termStats != 0) {
+        termStatsBuffer[pixelIndex] = float2(luminance(directTerm), luminance(reservoirTerm));
     }
 
     // SPEC 3.6: linear HDR debug channel.  This is the *pre tonemap* radiance of this frame
