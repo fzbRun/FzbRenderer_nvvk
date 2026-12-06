@@ -53,12 +53,14 @@ bool parseUint32(const char* text, uint32_t& value) {
 	return true;
 }
 
-// Number of set bits of `mask` restricted to the lights that actually exist (bit i = light i).
-// areaLightCount is small (a handful), but the shift is guarded so it can never be >= 32.
-int countAllowedLights(uint32_t mask, int areaLightCount) {
-	if (areaLightCount <= 0)
+// Number of set bits of `mask` restricted to the lights that actually exist (bit i = scene light i).
+// Phase B: the light count is SceneInfo.numLights, which Scene.cpp clamps to LIGHT_COUNT (2), so the
+// shift below can never see a value >= 32; the guard is kept because the function is also called with
+// the raw numLights from the log path.
+int countAllowedLights(uint32_t mask, int lightCount) {
+	if (lightCount <= 0)
 		return 0;
-	const uint32_t validBits = (areaLightCount >= 32) ? 0xFFFFFFFFu : ((1u << uint32_t(areaLightCount)) - 1u);
+	const uint32_t validBits = (lightCount >= 32) ? 0xFFFFFFFFu : ((1u << uint32_t(lightCount)) - 1u);
 	uint32_t       bits = mask & validBits;
 	int            count = 0;
 	while (bits != 0u) {
@@ -140,10 +142,6 @@ void parseFrameList(const std::string& text, std::vector<int>& out) {
 	out.erase(std::unique(out.begin(), out.end()), out.end());
 }
 
-float luminance(const shaderio::float3& color) {
-	return 0.2126f * color.x + 0.7152f * color.y + 0.0722f * color.z;
-}
-
 // M5a test hook: "<W>x<H>" (an "X" and a comma are accepted as well).  Returns false for anything the
 // caller should report instead of silently using a wrong size.
 bool parseExtent(const char* text, VkExtent2D& extent) {
@@ -161,131 +159,6 @@ bool parseExtent(const char* text, VkExtent2D& extent) {
 		return false;
 	extent = { uint32_t(std::min(width, 16384)), uint32_t(std::min(height, 16384)) };
 	return true;
-}
-
-// Local space AABB of a mesh, taken straight from the packed vertex data.
-// MeshInfo::getAABB() caches its (already transformed) result, so it cannot be reused here.
-shaderio::AABB computeLocalMeshAABB(Scene& scene, uint32_t meshIndex) {
-	shaderio::AABB aabb = { { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX } };
-	if (meshIndex >= scene.meshes.size() || meshIndex >= scene.meshIndexToMeshSetIndex.size())
-		return aabb;
-
-	const uint32_t meshSetIndex = scene.meshIndexToMeshSetIndex[meshIndex];
-	if (meshSetIndex >= scene.meshSets.size())
-		return aabb;
-
-	const std::vector<uint8_t>& meshByteData = scene.meshSets[meshSetIndex].meshByteData;
-	const shaderio::BufferView& positions = scene.meshes[meshIndex].triMesh.positions;
-	if (positions.count == 0)
-		return aabb;
-
-	const uint32_t stride = positions.byteStride != 0 ? positions.byteStride : uint32_t(sizeof(glm::vec3));
-	const uint64_t lastByte = uint64_t(positions.offset) + uint64_t(positions.count - 1) * stride + sizeof(glm::vec3);
-	if (lastByte > meshByteData.size())
-		return aabb;
-
-	const uint8_t* base = meshByteData.data() + positions.offset;
-	for (uint32_t i = 0; i < positions.count; ++i) {
-		glm::vec3 position;
-		std::memcpy(&position, base + uint64_t(i) * stride, sizeof(glm::vec3));
-		aabb.minimum.x = std::min(aabb.minimum.x, position.x);
-		aabb.minimum.y = std::min(aabb.minimum.y, position.y);
-		aabb.minimum.z = std::min(aabb.minimum.z, position.z);
-		aabb.maximum.x = std::max(aabb.maximum.x, position.x);
-		aabb.maximum.y = std::max(aabb.maximum.y, position.y);
-		aabb.maximum.z = std::max(aabb.maximum.z, position.z);
-	}
-	return aabb;
-}
-
-// Local space normal of the mesh's first triangle, using the same winding convention as the
-// shaders (cross(v1 - v0, v2 - v0), see traceSurface()).  This is the side on which the emissive
-// material is kept visible, so it is the only correct source for the analytic light normal.
-// Returns false when no usable triangle is available (the caller then falls back to the AABB).
-bool computeLocalMeshTriangleNormal(Scene& scene, uint32_t meshIndex, glm::vec3& normal) {
-	if (meshIndex >= scene.meshes.size() || meshIndex >= scene.meshIndexToMeshSetIndex.size())
-		return false;
-
-	const uint32_t meshSetIndex = scene.meshIndexToMeshSetIndex[meshIndex];
-	if (meshSetIndex >= scene.meshSets.size())
-		return false;
-
-	const std::vector<uint8_t>& meshByteData = scene.meshSets[meshSetIndex].meshByteData;
-	const shaderio::Mesh& mesh = scene.meshes[meshIndex];
-	const shaderio::BufferView& indices = mesh.triMesh.indices;
-	const shaderio::BufferView& positions = mesh.triMesh.positions;
-	if (indices.count < 3 || positions.count < 3)
-		return false;
-
-	const bool indexIs16Bit = (mesh.indexType == VK_INDEX_TYPE_UINT16);
-	const uint32_t indexElementSize = indexIs16Bit ? uint32_t(sizeof(uint16_t)) : uint32_t(sizeof(uint32_t));
-	const uint32_t indexStride = indices.byteStride != 0 ? indices.byteStride : indexElementSize;
-	const uint32_t positionStride = positions.byteStride != 0 ? positions.byteStride : uint32_t(sizeof(glm::vec3));
-
-	// Bounds check before touching the packed mesh data.
-	const uint64_t lastIndexByte = uint64_t(indices.offset) + uint64_t(2) * indexStride + indexElementSize;
-	const uint64_t lastPositionByte = uint64_t(positions.offset) + uint64_t(positions.count - 1) * positionStride + sizeof(glm::vec3);
-	if (lastIndexByte > meshByteData.size() || lastPositionByte > meshByteData.size())
-		return false;
-
-	uint32_t triangle[3] = { 0, 0, 0 };
-	const uint8_t* indexBase = meshByteData.data() + indices.offset;
-	for (int i = 0; i < 3; ++i) {
-		const uint8_t* indexAddress = indexBase + uint64_t(i) * indexStride;
-		if (indexIs16Bit) {
-			uint16_t value = 0;
-			std::memcpy(&value, indexAddress, sizeof(value));
-			triangle[i] = value;
-		} else {
-			uint32_t value = 0;
-			std::memcpy(&value, indexAddress, sizeof(value));
-			triangle[i] = value;
-		}
-		if (triangle[i] >= positions.count)
-			return false;
-	}
-
-	glm::vec3 vertex[3];
-	for (int i = 0; i < 3; ++i) {
-		std::memcpy(&vertex[i], meshByteData.data() + positions.offset + uint64_t(triangle[i]) * positionStride,
-			sizeof(glm::vec3));
-	}
-
-	const glm::vec3 crossProduct = glm::cross(vertex[1] - vertex[0], vertex[2] - vertex[0]);
-	const float length = glm::length(crossProduct);
-	if (!(length > 1e-12f) || !std::isfinite(length))
-		return false;
-
-	normal = crossProduct / length;
-	return true;
-}
-
-// World space area light built from the local space quad and the *current* instance transform.
-// The normal goes through the inverse of the instance transform, which is exactly what the shaders
-// do for the geometric normal (traceSurface(): mul(geoNormal, transpose(worldToObject))), so that
-// cosAtLight > 0 selects the same side that keeps `emissive` visible on screen.
-shaderio::AreaLight_ReSTIR_GI2 makeAreaLight(const AreaLightSource_ReSTIR_GI2& source, const glm::mat4& transform) {
-	shaderio::AreaLight_ReSTIR_GI2 light{};
-	light.startPos = glm::vec3(transform * glm::vec4(source.localStart, 1.0f));
-	light.edge1 = glm::vec3(transform * glm::vec4(source.localEdge1, 0.0f));
-	light.edge2 = glm::vec3(transform * glm::vec4(source.localEdge2, 0.0f));
-
-	// M5b bug fix: the normal transforms with the *inverse transpose*, not with the plain inverse.
-	// traceSurface() applies exactly that to the geometric normal (pathTracingCommon.slang:120
-	// `mul(geoNormal, transpose(WorldToObject4x3()))`), and cosAtLight has to name the same side of the
-	// quad that keeps `emissive` visible, otherwise the light emits into the wall / sideways.
-	// For an un-rotated (or 180 degree rotated) instance -- every emitter of veach-ajar, veach-mis and
-	// veach-ajar-dynamic -- inverse() and inverse-transpose() are the same matrix up to rounding, so
-	// this changes nothing there; it only fixes instances with a real rotation.  Found while building
-	// resources/restir_gi2_multilight: with the plain inverse, 6 of its 8 rotated plates got a normal
-	// 90 or 180 degrees away from their own geometry.
-	glm::vec3 normal = glm::transpose(glm::mat3(glm::inverse(transform))) * source.localNormal;
-	if (!(glm::length(normal) > 1e-8f))
-		normal = glm::cross(light.edge1, light.edge2);  // degenerate transform: stay in the quad plane
-	light.normal = (glm::length(normal) > 1e-8f) ? glm::normalize(normal) : glm::vec3(0.0f, 0.0f, 1.0f);
-	light.color = source.color;
-	light.twoSided = source.twoSided;
-	return light;
 }
 
 // M4: CPU mirror of shiftJacobian() in shaders/ReSTIR_GI2.slang, used only by the start-up self check
@@ -393,6 +266,14 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	// M5b debug switch: directOnly (skip the GI term, keep emissive + direct).  Default 0.
 	directOnly = readXmlInt(block, "directOnly", 0, 0, 1);
 	readEnvInt("RESTIR_GI2_DIRECT_ONLY", directOnly, 0, 1);
+
+	// Phase B / B3: area light sampler self check.  Source priority: env RESTIR_GI2_AREA_SAMPLER >
+	// xml <areaSampler> > 0.  0 = follow each light's XML <SphericalRectangleSample> attribute,
+	// 1 = force the uniform area sampler, 2 = force the solid angle (spherical rectangle) sampler.
+	// The two forced modes are the same estimator, so their converged means must agree.
+	areaSampler = readXmlInt(block, "areaSampler", 0, 0, 2);
+	readEnvInt("RESTIR_GI2_AREA_SAMPLER", areaSampler, 0, 2);
+	areaSampler = std::clamp(areaSampler, 0, 2);
 
 	// M5b debug switch: lightMask, bit i = let area light i take part in the NEE light selection.
 	// Default 0xFFFFFFFF (every light), which makes the masked selection collapse to the identity.
@@ -548,7 +429,7 @@ void ReSTIR_GI2::init() {
 	Renderer::init();
 }
 void ReSTIR_GI2::clean() {
-	areaLightsBuffer.clean();
+	// Phase B: no areaLightsBuffer any more (the NEE light list lives in SceneInfo.lights[]).
 	neighborOffsetBuffer.clean();
 	// M5a: the ping pong pair (there is no third "spatial" buffer and no "_lastFrame" copy target).
 	pixelDataBuffers[kPixelDataHistory].clean();
@@ -611,7 +492,10 @@ void ReSTIR_GI2::uiRender() {
 							seedBase);
 
 		UIModified |= ImGui::Combo("Mode", &pushConstant.mode, "0: f / p_source (no reservoir)\0" "1: f * W (reservoir)\0");
-		ImGui::TextDisabled("areaLightCount: %d", pushConstant.areaLightCount);
+		// Phase B: the NEE light list is the scene XML <light> array (SceneInfo.lights[]).
+		const int sceneLightCount = int(std::min(Application::sceneResource.sceneInfo.numLights, LIGHT_COUNT));
+		ImGui::TextDisabled("numLights: %d (LIGHT_COUNT = %d) / areaSampler: %d (0 = XML, 1 = area, 2 = solid angle)",
+							sceneLightCount, LIGHT_COUNT, areaSampler);
 		ImGui::TextDisabled("M3: temporal reuse (window = maxFrames) + spatial reuse (defensive pairwise MIS)");
 		bool temporalJacobian = pushConstant.temporalJacobian != 0;
 		if (ImGui::Checkbox("Temporal Jacobian (J_t)", &temporalJacobian)) {
@@ -848,7 +732,9 @@ void ReSTIR_GI2::preRender() {
 
 	pushConstant.frameIndex    = Application::frameIndex;
 	pushConstant.maxFrameCount  = maxFrames;
-	pushConstant.areaLightCount = (int)areaLights.size();
+	// Phase B: the light count is no longer pushed -- the shader reads SceneInfo.numLights (clamped to
+	// LIGHT_COUNT), which is the same list the scene XML filled.  areaSampler is the B3 self check.
+	pushConstant.areaSampler    = std::clamp(areaSampler, 0, 2);
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 	// M5b: the shader only bumps the histogram when this is 1 (default 0 -> no atomic in evalNEE).
 	pushConstant.lightHistogram = lightHistogram;
@@ -922,9 +808,9 @@ void ReSTIR_GI2::preRender() {
 
 	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
 	asManager.updateToplevelAS(cmd);
-	// Scene::preRender() has just refreshed the periodMotion instance transforms, so the analytic
-	// light list has to follow them before the frame is recorded.
-	updateDynamicAreaLights(cmd);
+	// Phase B: no analytic light upload any more.  Scene::preRender() already refreshed
+	// SceneInfo.lights[] from the LightInstance list (Scene.cpp:453-456), including the periodMotion
+	// area lights, and evalNEE() reads that array directly -- so there is nothing to copy here.
 	Application::app->submitAndWaitTempCmdBuffer(cmd);
 
 	// M5a-2: per pass timing readback.  This preRender runs one frame after the last sampled frame, so
@@ -1206,11 +1092,13 @@ void ReSTIR_GI2::runJacobianSelfCheck() {
 //--------------------------------------------------------------------------------------------------
 // M5b: light selection observability (<lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM, default off).
 //
-// One uint per analytic area light; evalNEE() bumps entry `lightIndex` right after the uniform light
-// selection (ReSTIR_GI2.slang:414), so the counts say "how often was light i chosen" -- independent of
-// whether that sample was later occluded.  With `rand * areaLightCount` (uniform over lights, not
-// area weighted) a healthy scene has every count within sampling noise of total / areaLightCount, and
-// a light that is never picked shows up as a 0.
+// One uint per *scene* light; evalNEE() bumps entry `lightIndex` right after the uniform light
+// selection (ReSTIR_GI2_common.slang evalNEE), so the counts say "how often was light i chosen" --
+// independent of whether that sample was later occluded.  Phase B: the bin index is the SceneInfo
+// light index (0..numLights-1), i.e. the position in the scene XML <lights> list, and the selection is
+// uniform over those (not area weighted), so a healthy scene has every count within sampling noise of
+// total / numLights, and a light that is never picked shows up as a 0.  The log / file format is
+// unchanged.
 //
 // The buffer is host visible + coherent (a few bytes), so the readback at a <saveFrame> frame is a map
 // plus a memcpy, exactly like the debug buffer.  It is created regardless of the switch and *written*
@@ -1218,11 +1106,14 @@ void ReSTIR_GI2::runJacobianSelfCheck() {
 //--------------------------------------------------------------------------------------------------
 void ReSTIR_GI2::createLightHistogramBuffer() {
 	Application::allocator.destroyBuffer(lightHistogramBuffer);
-	lightHistogramLightCount = uint32_t(areaLights.size());
+	// Phase B: the histogram covers the SceneInfo light list (Scene.cpp drops everything past
+	// LIGHT_COUNT, so numLights is already the effective count).
+	const uint32_t lightCount = uint32_t(std::clamp<int>(Application::sceneResource.sceneInfo.numLights, 0, LIGHT_COUNT));
+	lightHistogramLightCount = lightCount;
 	lightHistogramCalls = 0;
 
 	// A zero sized storage buffer is invalid, so always reserve one element.
-	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(uint32_t)) * VkDeviceSize(std::max<size_t>(areaLights.size(), 1));
+	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(uint32_t)) * VkDeviceSize(std::max<uint32_t>(lightCount, 1u));
 
 	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 								   .size = bufferSize,
@@ -1332,145 +1223,66 @@ void ReSTIR_GI2::createSourceData() {
 
 	Scene& mainScene = Application::sceneResource;
 
-	// Collect every emissive instance as an analytic parallelogram.
-	// Nothing is hard coded: the list is derived from the scene graph only.
+	//------------------------------------------------------------------------------------------
+	// Phase B: the NEE light list is the scene XML <light> array.
 	//
-	// All three containers have to be walked.  Scene::addInstanceSet() routes an <instance> by its
-	// type attribute into staticInstanceSets / periodInstanceSets / randomInstanceSets
-	// (src/common/Scene/Scene.cpp:578-601), so looking at staticInstanceSets alone silently drops
-	// every animated emitter (veach-ajar-dynamic, ReSTIR_Test_Scene, ...) and the analytic light
-	// list ends up empty: areaLightCount = 0 switches NEE off and the image goes black while the
-	// reservoir self checks still pass.
-	areaLights.clear();
-	areaLightSources.clear();
-	hasDynamicAreaLights = false;
-
-	const std::vector<InstanceSet>* instanceContainers[3] = { &mainScene.staticInstanceSets,
-															 &mainScene.periodInstanceSets,
-															 &mainScene.randomInstanceSets };
-	for (uint32_t containerIndex = 0; containerIndex < 3; ++containerIndex) {
-		const std::vector<InstanceSet>& instanceSets = *instanceContainers[containerIndex];
-		for (uint32_t setIndex = 0; setIndex < instanceSets.size(); ++setIndex) {
-			const InstanceSet& instanceSet = instanceSets[setIndex];
-			for (uint32_t childIndex = 0; childIndex < instanceSet.childInstances.size(); ++childIndex) {
-				const shaderio::Instance& instance = instanceSet.childInstances[childIndex];
-				if (instance.materialIndex >= mainScene.materials.size()) continue;
-
-				const shaderio::BSDFMaterial& material = mainScene.materials[instance.materialIndex];
-				if (!(luminance(material.emissive) > 0.0f)) continue;
-
-				const shaderio::AABB localAABB = computeLocalMeshAABB(mainScene, instance.meshIndex);
-				const glm::vec3 localSize = glm::vec3(localAABB.maximum) - glm::vec3(localAABB.minimum);
-				if (!(localSize.x > 0.0f) && !(localSize.y > 0.0f) && !(localSize.z > 0.0f)) continue;
-
-				// The thin axis of the AABB is the normal of the emitting plate.
-				int thinAxis = 0;
-				if (localSize.y < localSize[thinAxis]) thinAxis = 1;
-				if (localSize.z < localSize[thinAxis]) thinAxis = 2;
-				const int axis1 = (thinAxis + 1) % 3;
-				const int axis2 = (thinAxis + 2) % 3;
-
-				glm::vec3 localEdge1(0.0f);
-				localEdge1[axis1] = localSize[axis1];
-				glm::vec3 localEdge2(0.0f);
-				localEdge2[axis2] = localSize[axis2];
-				if (!(localSize[axis1] > 0.0f) || !(localSize[axis2] > 0.0f)) {
-					LOGW("ReSTIR_GI2: degenerate emissive instance skipped (instance set %s)\n", instanceSet.instanceID.c_str());
-					continue;
-				}
-
-				// The light normal comes from the mesh winding, not from the AABB axes: an AABB
-				// built from min/max cannot tell which side of the plate is the emitting one, and a
-				// flipped normal makes cosAtLight > 0 fail on every sample (the light silently stops
-				// contributing while every reservoir identity still holds).  The AABB cross product
-				// is only the fallback for a mesh without a usable triangle; such a light is marked
-				// twoSided so the shader evaluates |cos| instead.
-				AreaLightSource_ReSTIR_GI2 source;
-				source.containerIndex = containerIndex;
-				source.setIndex = setIndex;
-				source.childIndex = childIndex;
-				source.localStart = glm::vec3(localAABB.minimum);
-				source.localEdge1 = localEdge1;
-				source.localEdge2 = localEdge2;
-				source.localNormal = glm::normalize(glm::cross(localEdge1, localEdge2));
-				source.color = material.emissive;
-				source.twoSided = 1;
-				// A periodMotion / randomMotion set is re-evaluated every frame (updateDynamicAreaLights).
-				source.dynamic = instanceSet.type != InstanceType::Static;
-
-				glm::vec3 triangleNormal(0.0f);
-				if (computeLocalMeshTriangleNormal(mainScene, instance.meshIndex, triangleNormal)) {
-					if (glm::dot(triangleNormal, source.localNormal) < 0.0f) {
-						LOGW("ReSTIR_GI2: light '%s' triangle winding opposes the AABB normal, using the mesh "
-							 "winding (the side that keeps the emissive material visible)\n",
-							instanceSet.instanceID.c_str());
-					}
-					source.localNormal = triangleNormal;
-					source.twoSided = 0;
-				} else {
-					LOGW("ReSTIR_GI2: no usable triangle for emissive instance set '%s', falling back to the AABB "
-						 "axis and treating the light as two sided\n",
-						instanceSet.instanceID.c_str());
-				}
-
-				if (source.dynamic) hasDynamicAreaLights = true;
-
-				// PeriodMotion sets are moved by Scene::preRender() *after* this point, so start from
-				// the transform that is current right now (their base pose at load time).
-				areaLightSources.push_back(source);
-				areaLights.push_back(makeAreaLight(source, instanceSet.type == InstanceType::PeriodMotion
-															  ? instanceSet.transform
-															  : instance.transform));
-			}
-		}
+	// This used to be built from the emissive *instances* (walk all three instance containers, take the
+	// AABB of the mesh, guess the thin axis, take the mesh triangle winding as the normal) and uploaded
+	// into an areaLightsBuffer.  All of that is gone:
+	//   * Scene.cpp:325-334 already turns every <light type="area"> into pos / edge1 / edge2 /
+	//     direction with exactly the convention evalNEE() wants (pos = corner v0, edge1 = v1 - v0,
+	//     edge2 = v3 - v0, direction = normalize(cross(edge1, edge2))),
+	//   * Scene::preRender() (Scene.cpp:453-456) refreshes SceneInfo.lights[] every frame and
+	//     Scene::updateDataPerFrame() re-uploads the whole SceneInfo, so even a periodMotion area light
+	//     is current without any CPU side re-upload in this renderer,
+	//   * the *radiance* is light.color * light.intensity, not the material emissive (see evalNEE).
+	// The material emissive is a different quantity: it is what the emitter geometry itself shows, and
+	// only Phase C's x2 self-emission test uses it.
+	//
+	// Required start-up observability: one line per light the shader can see, so a wrong normal or a
+	// light that Scene.cpp silently dropped can be checked by hand.
+	//------------------------------------------------------------------------------------------
+	const int lightCount = std::clamp<int>(mainScene.sceneInfo.numLights, 0, LIGHT_COUNT);
+	LOGI("ReSTIR_GI2: scene = '%s', numLights = %d (LIGHT_COUNT = %d, Scene.cpp drops every <light> past "
+		 "it), lightMask = 0x%08X allows %d\n",
+		mainScene.scenePath.string().c_str(), mainScene.sceneInfo.numLights, LIGHT_COUNT, lightMask,
+		countAllowedLights(lightMask, lightCount));
+	for (int i = 0; i < lightCount; ++i) {
+		const shaderio::Light& light = mainScene.sceneInfo.lights[i];
+		LOGI("ReSTIR_GI2: light[%d] type = %d pos = (%.6f, %.6f, %.6f) edge1 = (%.6f, %.6f, %.6f) "
+			 "edge2 = (%.6f, %.6f, %.6f) direction = (%.6f, %.6f, %.6f) color = (%.6f, %.6f, %.6f) "
+			 "intensity = %.6f SphericalRectangleSample = %d\n",
+			i, int(light.type), light.pos.x, light.pos.y, light.pos.z, light.edge1.x, light.edge1.y,
+			light.edge1.z, light.edge2.x, light.edge2.y, light.edge2.z, light.direction.x,
+			light.direction.y, light.direction.z, light.color.x, light.color.y, light.color.z,
+			light.intensity, int(light.SphericalRectangleSample));
 	}
+	if (lightCount == 0)
+		LOGW("ReSTIR_GI2: the scene has no <light> entry in the first LIGHT_COUNT slots: NEE contributes 0 "
+			 "everywhere (emissive *instances* are no longer used as area lights)\n");
 
-	// Required acceptance log line: the number of analytically collected area lights.
-	LOGI("ReSTIR_GI2: areaLightCount = %d (dynamic = %d)\n", (int)areaLights.size(), hasDynamicAreaLights ? 1 : 0);
-	if (areaLights.empty()) {
-		LOGW("ReSTIR_GI2: no emissive instance found in any instance container, the analytic area light list is empty\n");
-	}
-	for (int i = 0; i < (int)areaLights.size() && i < 8; ++i) {
-		const shaderio::AreaLight_ReSTIR_GI2& light = areaLights[i];
-		const glm::vec3 center = glm::vec3(light.startPos) + 0.5f * (glm::vec3(light.edge1) + glm::vec3(light.edge2));
-		LOGI("ReSTIR_GI2: areaLight[%d] start = (%.3f, %.3f, %.3f) size = (%.3f, %.3f) center = (%.3f, %.3f, %.3f) color = (%.3f, %.3f, %.3f)\n",
-			i, light.startPos.x, light.startPos.y, light.startPos.z,
-			glm::length(glm::vec3(light.edge1)), glm::length(glm::vec3(light.edge2)),
-			center.x, center.y, center.z, light.color.x, light.color.y, light.color.z);
-	}
-
-	// A zero sized storage buffer is invalid, so always reserve one element.
-	const size_t lightBufferElementCount = std::max<size_t>(areaLights.size(), 1);
-	areaLightsBuffer = FzbRenderer::Buffer("areaLightsBuffer_ReSTIR_GI2", false);
-	areaLightsBuffer.init({
-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = sizeof(shaderio::AreaLight_ReSTIR_GI2) * lightBufferElementCount,
-		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-	});
-	if (!areaLights.empty()) {
-		NVVK_CHECK(Application::stagingUploader.appendBuffer(areaLightsBuffer.buffer, 0,
-			std::span<const shaderio::AreaLight_ReSTIR_GI2>(areaLights)));
-	}
-
-	// M5b: the light selection histogram has one entry per analytic area light, so it is created here,
-	// right after the light list is final (the count never changes for a given scene).
+	// M5b: the light selection histogram has one entry per scene light, so it is created here, right
+	// after the light list is final (numLights never changes for a given scene).
 	createLightHistogramBuffer();
 
 	// M5b debug switches: the required start-up line, with the allowed light count filled in now that
-	// areaLights is final (createSourceData runs from init(), before the first frame).
+	// the light list is final (createSourceData runs from init(), before the first frame).
 	{
-		const int allowed = countAllowedLights(lightMask, int(areaLights.size()));
+		const int allowed = countAllowedLights(lightMask, lightCount);
 		LOGI("ReSTIR_GI2: directOnly = %d, lightMask = 0x%08X (allowed lights = %d / %d)\n", directOnly, lightMask,
-			allowed, int(areaLights.size()));
+			allowed, lightCount);
 		if (directOnly != 0)
 			LOGI("ReSTIR_GI2: directOnly = 1: shadeMain drops the GI term and initialMain skips the second bounce; "
 				 "the image is emissive + direct(NEE at x1) only (debug view, not an estimator)\n");
-		if (allowed == 0 && !areaLights.empty())
+		if (allowed == 0 && lightCount > 0)
 			LOGW("ReSTIR_GI2: lightMask 0x%08X allows none of the %d lights: NEE contributes 0 everywhere (the "
 				 "shader returns 0 instead of dividing by zero)\n",
-				lightMask, int(areaLights.size()));
+				lightMask, lightCount);
 	}
-
+	// Phase B / B3: state which area light sampler this run uses (0 = follow the XML attribute).
+	LOGI("ReSTIR_GI2: area light sampler = %d (0 = per XML <SphericalRectangleSample>, 1 = forced uniform "
+		 "area, 2 = forced solid angle; env RESTIR_GI2_AREA_SAMPLER / <areaSampler>)\n",
+		areaSampler);
 	// M5a: the zero copy ping pong pair.  Index 0 = H (history), index 1 = W (workspace); the actual
 	// allocation happens in resize(), this only names them before the first resize() call.
 	pixelDataBuffers[kPixelDataHistory]   = FzbRenderer::Buffer("pixelDataBuffer_history_ReSTIR_GI2", false);
@@ -1497,10 +1309,7 @@ void ReSTIR_GI2::createDescriptorSetLayout() {
 						 .descriptorCount = 1,
 						 .stageFlags = VK_SHADER_STAGE_ALL });
 
-	bindings.addBinding({ .binding = (uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eAreaLights,
-						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-						 .descriptorCount = 1,
-						 .stageFlags = VK_SHADER_STAGE_ALL });
+	// Phase B: binding 2 (the analytic area light buffer) is gone; see StaticBindingPoints_ReSTIR_GI2.
 	bindings.addBinding({ .binding = (uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::ePixelData,
 						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		// M5a: H and W in one descriptor array, indexed by the push constant.
@@ -1550,8 +1359,7 @@ void ReSTIR_GI2::createDescriptorSet() {
 		write.append(allTextures, allImages);
 	}
 
-	write.append(staticDescPack.makeWrite((uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eAreaLights, 0, 0, 1),
-		areaLightsBuffer.buffer);
+	// Phase B: nothing to bind for the lights (SceneInfo.lights[] travels inside the scene buffer).
 	// M3: the offset table is resolution independent and lives as long as the renderer, so it is
 	// bound here (the M5a ping pong pair is size dependent and therefore bound in resize()).
 	write.append(staticDescPack.makeWrite((uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eNeighborOffsets, 0, 0, 1),
@@ -2004,71 +1812,13 @@ void ReSTIR_GI2::collectTimingResults() {
 	}
 }
 
-// Emitters that live in a periodMotion / randomMotion instance set are moved by
-// Scene::preRender() every frame, so their world space quad has to be rebuilt before the frame is
-// recorded (otherwise NEE keeps lighting the room from the load time pose while the emissive plate
-// that the camera sees has already moved away).  Static scenes never enter the loop below, so
-// hasDynamicAreaLights == false costs a single branch.
-void ReSTIR_GI2::updateDynamicAreaLights(VkCommandBuffer cmd) {
-	if (!hasDynamicAreaLights || areaLights.empty())
-		return;
-
-	Scene& scene = Application::sceneResource;
-	bool changed = false;
-
-	for (size_t i = 0; i < areaLights.size() && i < areaLightSources.size(); ++i) {
-		const AreaLightSource_ReSTIR_GI2& source = areaLightSources[i];
-		if (!source.dynamic)
-			continue;
-
-		const std::vector<InstanceSet>& instanceSets = (source.containerIndex == 1) ? scene.periodInstanceSets
-			: (source.containerIndex == 2) ? scene.randomInstanceSets
-			: scene.staticInstanceSets;
-		if (source.setIndex >= instanceSets.size())
-			continue;
-
-		const InstanceSet& instanceSet = instanceSets[source.setIndex];
-		// InstanceSet::transform is the one refreshed for periodMotion (Instance.cpp:151-181); the
-		// child instances keep the load time pose for the other types.
-		const glm::mat4 transform = (instanceSet.type == InstanceType::PeriodMotion
-			|| source.childIndex >= instanceSet.childInstances.size())
-			? instanceSet.transform
-			: instanceSet.childInstances[source.childIndex].transform;
-
-		const shaderio::AreaLight_ReSTIR_GI2 light = makeAreaLight(source, transform);
-		if (std::memcmp(&light, &areaLights[i], sizeof(light)) != 0) {
-			areaLights[i] = light;
-			changed = true;
-		}
-	}
-
-	if (!changed)
-		return;
-
-	// Same pattern as Scene::updateDataPerFrame(): a small transfer stage update of a device buffer.
-	const VkDeviceSize lightBytes = VkDeviceSize(sizeof(shaderio::AreaLight_ReSTIR_GI2)) * VkDeviceSize(areaLights.size());
-	nvvk::cmdBufferMemoryBarrier(cmd, { areaLightsBuffer.buffer.buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-										VK_PIPELINE_STAGE_2_TRANSFER_BIT });
-
-	// vkCmdUpdateBuffer caps one call at 64 KiB; the chunking keeps the code valid for any count.
-	constexpr VkDeviceSize kMaxUpdateSize = 65536;
-	const uint8_t* lightBytesData = reinterpret_cast<const uint8_t*>(areaLights.data());
-	for (VkDeviceSize offset = 0; offset < lightBytes; offset += kMaxUpdateSize) {
-		const VkDeviceSize chunkSize = std::min(kMaxUpdateSize, lightBytes - offset);
-		vkCmdUpdateBuffer(cmd, areaLightsBuffer.buffer.buffer, offset, chunkSize, lightBytesData + offset);
-	}
-
-	nvvk::cmdBufferMemoryBarrier(cmd, { areaLightsBuffer.buffer.buffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-										VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT });
-}
-
 void ReSTIR_GI2::writeLightHistogram(int dataFrame, const std::string& tag) {
 	if (lightHistogram == 0)
 		return;
 	if (lightHistogramBuffer.buffer == VK_NULL_HANDLE || lightHistogramBuffer.allocation == VK_NULL_HANDLE ||
 		lightHistogramLightCount == 0) {
 		LOGW("ReSTIR_GI2: light histogram requested but there is nothing to report (lights %u); the scene has no "
-			"emissive instance, so NEE never runs\n",
+			"<light> entry in the first LIGHT_COUNT slots, so NEE never runs\n",
 			lightHistogramLightCount);
 		return;
 	}

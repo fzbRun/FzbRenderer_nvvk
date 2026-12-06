@@ -29,7 +29,10 @@ NAMESPACE_SHADERIO_BEGIN()
 // (DynamicSetBindingPoints_PT::eTlas_PT).  Never write raw numbers in the .slang files.
 // ---------------------------------------------------------------------------------------------
 enum class StaticBindingPoints_ReSTIR_GI2 {
-	eAreaLights = 2,
+	// Phase B: the analytic area light buffer (binding 2) is gone.  evalNEE() reads the scene XML
+	// lights out of SceneInfo.lights[] instead (see ReSTIR_GI2_common.slang), so no descriptor, no
+	// upload and no dynamic light refresh exist any more.  Slot 2 stays unused on purpose: the
+	// remaining bindings keep their numbers, so an old .spv / an old log stays readable.
 	// M5a zero copy ping pong: *one* descriptor array of two PixelData buffers, selected by the push
 	// constant indices inputBufferIndex / outputBufferIndex.  It replaces the old M3 triplet
 	//   ePixelData            (this frame's temporal result)
@@ -41,8 +44,9 @@ enum class StaticBindingPoints_ReSTIR_GI2 {
 	eDebugBuffer,
 	// M3: the int8 neighbour offset table (RWStructuredBuffer<uint>, two int8 pairs per word).
 	eNeighborOffsets,
-	// M5b: light selection histogram (one uint per analytic area light, atomicAdd in evalNEE).  A
-	// debug only channel: <lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM, default off.
+	// M5b: light selection histogram (one uint per *scene* light, index == the SceneInfo.lights[]
+	// index 0..numLights-1, atomicAdd in evalNEE).  A debug only channel: <lightHistogram> /
+	// RESTIR_GI2_LIGHT_HISTOGRAM, default off.
 	eLightHistogram,
 };
 
@@ -100,16 +104,12 @@ struct PixelData_ReSTIR_GI2 {
 };
 CHECK_STRUCT_ALIGNMENT(PixelData_ReSTIR_GI2)
 
-// Analytic area light: a parallelogram (startPos, startPos + edge1 + edge2).
-struct AreaLight_ReSTIR_GI2 {
-	float3 startPos;  //  0
-	float3 edge1;     // 12
-	float3 edge2;     // 24
-	float3 normal;    // 36  taken from the mesh triangle winding, not from the AABB
-	float3 color;     // 48  emissive radiance
-	int    twoSided;  // 60  1 = the mesh had no usable triangle, so |cos| is used instead of cos
-};
-CHECK_STRUCT_ALIGNMENT(AreaLight_ReSTIR_GI2)
+// Phase B (removed): the per-renderer `AreaLight_ReSTIR_GI2` parallelogram is gone.  The NEE light
+// list is the scene XML `<light>` array in SceneInfo (Light{pos, type, direction, intensity, color,
+// coneAngle, edge1, SphericalRectangleSample, edge2}) -- one shared definition for every renderer,
+// exactly the one PathTracing samples.  The geometry convention (Scene.cpp:325-334) is:
+//   pos = corner v0, edge1 = v1 - v0, edge2 = v3 - v0, direction = normalize(cross(edge1, edge2)),
+//   any point = pos + u * edge1 + v * edge2, u/v in [0,1], area = |cross(edge1, edge2)|.
 
 // SPEC appendix A2: 64 B per pixel debug readback (text dump, never a PNG).
 // The first four floats are the M1 layout (unchanged, so existing dump parsers keep working); the
@@ -162,7 +162,15 @@ struct ReSTIR_GI2Constant {
 	int maxFrameCount   = 512;   //  8  length of the temporal accumulation window (<maxFrames>):
 	                             //     <= 1 disables temporal reuse and the render() frame cap
 	int spp            = 1;      // 12  M1 always feeds 1 canonical sample per pixel
-	int areaLightCount  = 0;     // 16
+	// Phase B: the area light *count* moved out of the push constant -- the shader reads
+	// SceneInfo.numLights (clamped to LIGHT_COUNT), which is where the light list lives now.  This
+	// slot is the B3 self check instead:
+	//   RESTIR_GI2_AREA_SAMPLER / <areaSampler>  0 = follow the XML (SphericalRectangleSample)
+	//                                            1 = force the uniform area sampler
+	//                                            2 = force the solid angle (spherical rectangle) sampler
+	// Both samplers estimate the same integral, so the two forced runs must agree within noise; a
+	// disagreement is a pdf bookkeeping bug, not noise.
+	int areaSampler    = 0;      // 16
 	int debugDump      = 0;      // 20  0/1 boolean switch (int: C++ bool is 1 B, Slang bool is 4 B)
 	int accumulate     = 0;      // 24  0/1 image space frame accumulation (M1 only, see PixelData)
 	int temporalJacobian = 1;    // 28  1 = real shift Jacobian from the previous frame's G-buffer
@@ -206,9 +214,10 @@ struct ReSTIR_GI2Constant {
 	//   directOnly : 1 = shadeMain drops the GI term (f(z)*W / f/p_source) and initialMain skips the
 	//                second bounce, so the image is emissive + direct(NEE at x1) only.  It exists to
 	//                isolate "the multi area light scene is too dark in direct light" from the GI side.
-	//   lightMask  : bit i = let area light i participate in the NEE light selection.  Implemented
+	//   lightMask  : bit i = let scene light i participate in the NEE light selection.  Implemented
 	//                *unbiasedly*: choose uniformly among the allowed lights and normalise by
-	//                1 / (allowedCount * area), never by masking after a full-range pick.
+	//                1 / (allowedCount * pdf_light), never by masking after a full-range pick.
+	//                The bit range is numLights (SceneInfo.numLights, at most LIGHT_COUNT).
 	int        directOnly        = 0;   // 88
 	uint       lightMask         = 0xFFFFFFFFu;  // 92  all lights allowed
 };
@@ -242,13 +251,6 @@ static_assert(offsetof(PixelData_ReSTIR_GI2, accum) == 144, "PixelData.accum");
 static_assert(offsetof(PixelData_ReSTIR_GI2, sampleCount) == 156, "PixelData.sampleCount");
 static_assert(offsetof(PixelData_ReSTIR_GI2, texCoords) == 160, "PixelData.texCoords");
 
-static_assert(sizeof(AreaLight_ReSTIR_GI2) == 64, "AreaLight_ReSTIR_GI2 sizeof changed");
-static_assert(offsetof(AreaLight_ReSTIR_GI2, edge1) == 12, "AreaLight.edge1");
-static_assert(offsetof(AreaLight_ReSTIR_GI2, edge2) == 24, "AreaLight.edge2");
-static_assert(offsetof(AreaLight_ReSTIR_GI2, normal) == 36, "AreaLight.normal");
-static_assert(offsetof(AreaLight_ReSTIR_GI2, color) == 48, "AreaLight.color");
-static_assert(offsetof(AreaLight_ReSTIR_GI2, twoSided) == 60, "AreaLight.twoSided");
-
 static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 64, "DebugPixel_ReSTIR_GI2 sizeof changed");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, p_source) == 4, "DebugPixel.p_source");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, M) == 8, "DebugPixel.M");
@@ -272,7 +274,7 @@ static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, sceneInfoAddress) =
 static_assert(sizeof(ReSTIR_GI2Constant) == 96, "ReSTIR_GI2Constant sizeof changed");
 static_assert(sizeof(ReSTIR_GI2Constant) <= 256, "push constant must stay <= 256 B");
 static_assert(offsetof(ReSTIR_GI2Constant, maxFrameCount) == 8, "pc.maxFrameCount");
-static_assert(offsetof(ReSTIR_GI2Constant, areaLightCount) == 16, "pc.areaLightCount");
+static_assert(offsetof(ReSTIR_GI2Constant, areaSampler) == 16, "pc.areaSampler");
 static_assert(offsetof(ReSTIR_GI2Constant, debugDump) == 20, "pc.debugDump");
 static_assert(offsetof(ReSTIR_GI2Constant, accumulate) == 24, "pc.accumulate");
 static_assert(offsetof(ReSTIR_GI2Constant, temporalJacobian) == 28, "pc.temporalJacobian");

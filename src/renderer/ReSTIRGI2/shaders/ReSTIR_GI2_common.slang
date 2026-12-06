@@ -39,7 +39,8 @@
 
 // Bindings 0 (textures) and 1 (out image) plus the TLAS of set 1 are declared by pathTracingCommon.
 [[vk::push_constant]] ConstantBuffer<ReSTIR_GI2Constant, ScalarDataLayout> pushConst;
-[[vk::binding(StaticBindingPoints_ReSTIR_GI2::eAreaLights, 0)]] RWStructuredBuffer<AreaLight_ReSTIR_GI2, ScalarDataLayout> areaLightsBuffer;
+// Phase B: the analytic area light buffer (binding 2) is gone.  evalNEE() samples the scene XML
+// <light> array out of SceneInfo.lights[] -- the same list PathTracing samples (see evalNEE below).
 // M5a zero copy ping pong: the two PixelData buffers live in *one* descriptor array and are selected by
 // the push constant indices (0 = H history, 1 = W workspace).  The C++ side decides which pass reads /
 // writes which element (ReSTIR_GI2::render()) and hands the indices in; no entry point derives them.
@@ -48,7 +49,7 @@
 [[vk::binding(StaticBindingPoints_ReSTIR_GI2::eDebugBuffer, 0)]] RWStructuredBuffer<DebugPixel_ReSTIR_GI2, ScalarDataLayout> debugBuffer;
 // M3: two int8 neighbour offsets packed per word (see getNeighborOffset).
 [[vk::binding(StaticBindingPoints_ReSTIR_GI2::eNeighborOffsets, 0)]] RWStructuredBuffer<uint, ScalarDataLayout> neighborOffsetBuffer;
-// M5b: light selection histogram, one uint per analytic area light (index == the areaLightsBuffer index).
+// M5b: light selection histogram, one uint per *scene* light (index == the SceneInfo.lights[] index).
 // Debug only: every increment is behind pushConst.lightHistogram, so a normal run never touches it.
 [[vk::binding(StaticBindingPoints_ReSTIR_GI2::eLightHistogram, 0)]] RWStructuredBuffer<uint, ScalarDataLayout> lightHistogramBuffer;
 
@@ -416,27 +417,193 @@ bool traceSurface(RayDesc ray, inout CallablePayload payload, out int materialIn
     return true;
 }
 
-// One next event estimation sample against the analytic area light list.
-// Uniform light selection * uniform area sampling, so
-//   p_nee(x) = 1 / (allowedCount * area)    [1/m^2]
-// (allowedCount is areaLightCount unless <lightMask> disables lights; see below) and the estimator is
-//   L_e * f_s * cos_x1 * cos_light / (d^2 * p_area)  (no MIS in M0).
+//----------------------------------------------------------------------------------------------
+// Phase B / B1+B2: next event estimation against the *scene* lights.
+//
+// The light list is SceneInfo.lights[0 .. min(numLights, LIGHT_COUNT)) -- the scene XML <light>
+// entries, i.e. exactly the list PathTracing samples (pathTracingCommon.slang initNEE).  The emitted
+// radiance is
+//     radiance = light.color * light.intensity            (PathTracing's Light{color,intensity})
+// and *not* the material emissive of the emitter geometry.  The two happen to agree in veach-ajar
+// (<intensity>100</intensity> vs <bsdf><emissive>100</emissive>), which is exactly why mixing them up
+// is so easy to miss: the material emissive is the radiance the emitter *surface* shows to a camera,
+// and Phase C is the only place that may look at it (the x2 self-emission test).  The pre-Phase-B
+// version of this function used material.emissive as the light radiance and produced the 8x / 10x
+// brightness accidents.
+//
+// One light is selected uniformly among the lights <lightMask> allows, so the density of a sampled
+// direction is
+//     p = (1 / allowedCount) * p_light(wi)
+// where p_light is a solid angle density for an area light (1/S for the spherical rectangle sampler,
+// d^2/(area*cos_l) for uniform area sampling) and 1 (a delta) for direction / point / spot.  Every
+// branch below is the same estimator
+//     radiance * bsdf * cos_r / p
+// which is what makes the four types comparable and the two area samplers provably equivalent.
+//----------------------------------------------------------------------------------------------
+
+// Shadow ray toward a sample point at distance `dist`, stopped just before it so the emitter itself
+// never blocks its own sample.  Returns true when the connection is occluded.
+bool neeOccludedAtDistance(float3 pos, float3 wi, float dist)
+{
+    const float tMax = dist * 0.9999f;
+    if (!(tMax > 1e-5f)) return true;
+
+    RayDesc shadowRay;
+    shadowRay.Origin = pos + 1e-4f * wi;
+    shadowRay.Direction = wi;
+    shadowRay.TMin = 0.0f;
+    shadowRay.TMax = tMax;
+
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(topLevelAS, RAY_FLAG_NONE, 0xFF, shadowRay);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            q.CommitNonOpaqueTriangleHit();
+    }
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+// Shadow ray to infinity, for the delta lights that have no sample point on a surface (direction,
+// point, spot).  The origin offset / TMin follow PathTracing's direction light (hitTest()).
+bool neeOccludedToInfinity(float3 pos, float3 wi)
+{
+    RayDesc shadowRay;
+    shadowRay.Origin = pos + 1e-3f * wi;
+    shadowRay.Direction = wi;
+    shadowRay.TMin = 1e-3f;
+    shadowRay.TMax = INFINITE;
+
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(topLevelAS, RAY_FLAG_NONE, 0xFF, shadowRay);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            q.CommitNonOpaqueTriangleHit();
+    }
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+// B3: uniform *solid angle* sampling of one one-sided rectangular area light.
+//
+// Geometry (Scene.cpp:325-334): corner = pos, the rectangle is pos + u*edge1 + v*edge2 with u,v in
+// [0,1], and the emission normal is n = normalize(cross(edge1, edge2)) -- the same normal and the same
+// single sidedness PathTracing uses (`dot(-sampleDir, light.direction) > 0`).  The receiver has to be
+// on the +n side, i.e. z0 = dot(n, pos - hitPos) < 0; then cos_l > 0 holds for *every* point of the
+// rectangle (the sign of dot(n, p - x) cannot change across a plane), so no abs() is needed anywhere.
+//
+// The returned sample is uniform over the solid angle S the rectangle subtends (Urena et al. 2013; the
+// Girard sum is the same math as commonFunction.slang sphereRectangleSample / initQuadrilateral), so
+// the density is a *solid angle* density:
+//     p_light(wi) = 1 / S      [1/sr]
+// Equivalence with the uniform area sampler: domega = cos_l / d^2 dA, hence
+//     p_light = p_area * d^2 / cos_l,   p_area = 1/area
+// and the two estimators
+//     solid angle : radiance * bsdf * cos_r / (1/S)
+//     area        : radiance * bsdf * cos_r * cos_l / (d^2 * p_area)
+// are the same integral.  The RESTIR_GI2_AREA_SAMPLER self check renders both and compares the means.
+//
+// Assumes edge1 perpendicular to edge2 (true for every analytic light of these scenes -- all of them
+// are built from the unit plane.  PathTracing makes the same assumption: it uses |e1| * |e2| as area).
+bool sampleSphericalRectangle(float3 hitPos, float3 corner, float3 edge1, float3 edge2, float u, float v,
+                              out float3 wi, out float distToLight, out float pdfLight)
+{
+    wi = float3(0.0f);
+    distToLight = 0.0f;
+    pdfLight = 0.0f;
+
+    const float exl = length(edge1);
+    const float eyl = length(edge2);
+    if (!(exl > 1e-8f) || !(eyl > 1e-8f)) return false;
+
+    const float3 axisX = edge1 / exl;
+    const float3 axisY = edge2 / eyl;
+    const float3 axisZ = normalize(cross(axisX, axisY));   // == normalize(cross(edge1, edge2))
+
+    // Single sided: the receiver must see the emitting side.  z0 < 0 is exactly cos_l > 0 over the
+    // whole rectangle, so the (u, v) sample can never land on the dark side.
+    const float3 d = corner - hitPos;
+    const float  z0 = dot(d, axisZ);
+    if (!(z0 < 0.0f)) return false;
+
+    const float z0sq = z0 * z0;
+    const float x0 = dot(d, axisX);
+    const float y0 = dot(d, axisY);
+    const float x1 = x0 + exl;
+    const float y1 = y0 + eyl;
+    const float y0sq = y0 * y0;
+    const float y1sq = y1 * y1;
+
+    // Normals of the four planes through the eye and one rectangle edge; only z is normalised (the
+    // Girard sum only needs its cosine).
+    float3 n0 = float3(0.0f, z0, -y0);
+    n0.z /= sqrt(z0sq + y0sq);
+    float3 n1 = float3(-z0, 0.0f, x1);
+    n1.z /= sqrt(z0sq + x1 * x1);
+    float3 n2 = float3(0.0f, -z0, y1);
+    n2.z /= sqrt(z0sq + y1sq);
+    float3 n3 = float3(z0, 0.0f, -x0);
+    n3.z /= sqrt(z0sq + x0 * x0);
+
+    const float g0 = acos(clamp(-n0.z * n1.z, -1.0f, 1.0f));
+    const float g1 = acos(clamp(-n1.z * n2.z, -1.0f, 1.0f));
+    const float g2 = acos(clamp(-n2.z * n3.z, -1.0f, 1.0f));
+    const float g3 = acos(clamp(-n3.z * n0.z, -1.0f, 1.0f));
+
+    const float b0 = n0.z;
+    const float b1 = n2.z;
+    const float b0sq = b0 * b0;
+    const float k = 2.0f * M_PI - g2 - g3;
+    const float S = max(g0 + g1 - k, 0.0f);   // solid angle of the rectangle [sr]
+    if (!(S > 0.0f)) return false;
+    pdfLight = 1.0f / S;
+
+    const float au = u * S + k;
+    const float fu = (cos(au) * b0 - b1) / sin(au);
+    float cu = 1.0f / sqrt(fu * fu + b0sq) * (fu > 0.0f ? 1.0f : -1.0f);
+    cu = clamp(cu, -1.0f + 1e-6f, 1.0f - 1e-6f);
+    float xu = -(cu * z0) / sqrt(1.0f - cu * cu);
+    xu = clamp(xu, x0, x1);
+
+    const float dl = sqrt(xu * xu + z0sq);
+    const float h0 = y0 / sqrt(dl * dl + y0sq);
+    const float h1 = y1 / sqrt(dl * dl + y1sq);
+    const float hv = h0 + v * (h1 - h0);
+    const float hv2 = hv * hv;
+    const float yv = hv2 < 1.0f - 1e-6f ? (hv * dl) / sqrt(1.0f - hv2) : y1;
+
+    // Vector from the receiver to the sampled point of the rectangle (same frame reconstruction as the
+    // reference implementation: xu / yv are the in-plane coordinates, z0 * axisZ the plane offset).
+    const float3 toLight = xu * axisX + yv * axisY + z0 * axisZ;
+    distToLight = length(toLight);
+    if (!(distToLight > 1e-8f) || !isfinite(distToLight)) return false;
+    wi = toLight / distToLight;
+    return true;
+}
+
+// One next event estimation sample against the scene light list (see the block comment above).
+// Uniform light selection * per light sampling, so
+//   p = (1 / allowedCount) * p_light(wi)
+// and every branch returns radiance * bsdf * cos_r / p.
 float3 evalNEE(inout uint randomSeed, float3 pos, float3 normal, float3 outgoing, float3x3 TBN, BSDFMaterial material, bool isExt) {
-    if (pushConst.areaLightCount <= 0) return float3(0.0f);
+    // Scene.cpp never stores more than LIGHT_COUNT lights, so the clamp is defensive only (a corrupt
+    // numLights must never index past lights[]).
+    const int numLights = pushConst.sceneInfoAddress[0].numLights;
+    if (numLights <= 0) return float3(0.0f);
+    const uint lightCount = min(uint(numLights), uint(LIGHT_COUNT));
+    if (lightCount == 0u) return float3(0.0f);
 
     // M5b lightMask (debug switch, default 0xFFFFFFFF = every light allowed).  The selection has to be
     // unbiased, so the masked lights are removed from the *sampling domain*, not rejected afterwards:
     //   allowedCount = popcount(mask & ((1 << lightCount) - 1))
     //   k            = floor(U * allowedCount)              (U = rand, uniform in [0,1))
     //   lightIndex   = index of the k-th allowed bit
-    // and p_area is normalised by 1 / (allowedCount * area), i.e. exactly the full-mask expression with
-    // areaLightCount replaced by allowedCount.  "Draw from all lights, then drop the masked ones" would
-    // bias the estimator (it renormalises over a random subset); this mapping does not.
-    const uint lightCount = uint(pushConst.areaLightCount);
+    // and p is normalised by 1 / allowedCount, i.e. exactly the full-mask expression with lightCount
+    // replaced by allowedCount.  "Draw from all lights, then drop the masked ones" would bias the
+    // estimator (it renormalises over a random subset); this mapping does not.
     const uint mask       = pushConst.lightMask;
-    // The mask is 32 bits wide, so a scene with more than 32 analytic lights could not address them
-    // all; clamping the loop bound avoids a shift >= 32 (undefined in SPIR-V).  Every scene here has
-    // fewer than 32 lights, so maskBits == lightCount and nothing changes.
+    // The mask is 32 bits wide, so a scene with more than 32 lights could not address them all;
+    // clamping the loop bound avoids a shift >= 32 (undefined in SPIR-V).  LIGHT_COUNT is 2 today.
     const uint maskBits   = min(lightCount, 32u);
 
     uint allowedCount = 0u;
@@ -464,60 +631,127 @@ float3 evalNEE(inout uint randomSeed, float3 pos, float3 normal, float3 outgoing
 
     // M5b: light selection histogram.  Counted at the *selection* point (before any of the geometric
     // early outs below), so the counts are "how often was light i chosen", not "how often did it
-    // survive" -- with the uniform selection above they must all be within noise of each other, and a
-    // light that is never picked (or is masked out) shows up as a 0.  Guarded, so a normal run has no
-    // atomic at all.
+    // survive".  The bin index is the SceneInfo light index.  Guarded, so a normal run has no atomic.
     if (pushConst.lightHistogram != 0)
         InterlockedAdd(lightHistogramBuffer[lightIndex], 1u);
-    AreaLight_ReSTIR_GI2 light = areaLightsBuffer[lightIndex];
 
-    float area = length(cross(light.edge1, light.edge2));
-    if (!(area > 1e-8f)) return float3(0.0f);
+    const Light light = pushConst.sceneInfoAddress[0].lights[lightIndex];
+    // PathTracing convention (pathTracingCommon.slang initNEE): color * intensity is the radiance.
+    const float3 radiance = light.color * light.intensity;
 
-    float u = rand(randomSeed);
-    float v = rand(randomSeed);
-    float3 lightPos = light.startPos + u * light.edge1 + v * light.edge2;
+    //--------------------------------------------------------------------------------------------
+    // Direction light: a delta, so there is no sampling and pdf = 1.  Only visibility is tested; no
+    // distance falloff and no cos at the light (an infinitely distant emitter).
+    //--------------------------------------------------------------------------------------------
+    if (light.type == int(LightType::Direction)) {
+        // delta light: its pdf is 1 (the selection probability 1/N is applied by the light mask /
+        // allowedCount normalisation).  Do NOT also divide by 1/(4*pi*d^2): the delta already collapses
+        // the solid-angle measure, dividing again would be 4*pi too bright.
+        const float3 wi = -light.direction;   // light.direction points from the light into the scene
+        const float cosAtReceiver = dot(wi, normal);
+        if (!(cosAtReceiver > 0.0f)) return float3(0.0f);
+        if (neeOccludedToInfinity(pos, wi)) return float3(0.0f);
 
-    float3 toLight = lightPos - pos;
-    float distSq = dot(toLight, toLight);
-    if (!(distSq > 1e-8f)) return float3(0.0f);
-    float dist = sqrt(distSq);
-    float3 wi = toLight / dist;
-
-    float cosAtReceiver = dot(wi, normal);
-    // The light cosine must never be able to switch a light off: light.normal comes from the mesh
-    // triangle winding (see createSourceData()), which is the same side that traceSurface() keeps
-    // emissive on.  For the rare light that has no usable triangle, the C++ side falls back to the
-    // AABB axis and sets twoSided = 1, in which case |cos| is used (a two sided emitter) instead.
-    float cosAtLight = dot(light.normal, -wi);
-    if (light.twoSided != 0)
-        cosAtLight = abs(cosAtLight);
-    if (!(cosAtReceiver > 0.0f) || !(cosAtLight > 0.0f)) return float3(0.0f);
-
-    // Shadow ray, stopped just before the sampled point so the light quad itself never blocks.
-    float tMax = dist * 0.9999f;
-    if (!(tMax > 1e-5f)) return float3(0.0f);
-
-    RayDesc shadowRay;
-    shadowRay.Origin = pos + 1e-4f * wi;
-    shadowRay.Direction = wi;
-    shadowRay.TMin = 0.0f;
-    shadowRay.TMax = tMax;
-
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(topLevelAS, RAY_FLAG_NONE, 0xFF, shadowRay);
-    while (q.Proceed())
-    {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            q.CommitNonOpaqueTriangleHit();
+        const float3 bsdf = getBSDF(material, wi, normal, outgoing, TBN, isExt);
+        const float3 result = radiance * bsdf * cosAtReceiver;   // / pdf, pdf = 1
+        if (any(isnan(result)) || any(isinf(result))) return float3(0.0f);
+        return result;
     }
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return float3(0.0f);
 
-    float3 bsdf = getBSDF(material, wi, normal, outgoing, TBN, isExt);
-    // M5b: same expression as before with areaLightCount -> allowedCount, which is bit identical when
-    // the mask allows every light (allowedCount == lightCount).
-    float pArea = 1.0f / (float(allowedCount) * area);
-    float3 result = light.color * bsdf * (cosAtReceiver * cosAtLight / distSq) / pArea;
-    if (any(isnan(result)) || any(isinf(result))) return float3(0.0f);
-    return result;
+    //--------------------------------------------------------------------------------------------
+    // Point / Spot: a delta emitter at light.pos.  L_i = intensity / d^2, so the contribution is
+    // color*intensity * bsdf * cos_r / d^2 with pdf = 1 (the delta carries no density to divide out;
+    // the "one sample on a 4*pi sphere at distance d" density 1/(4*pi*d^2) is *not* divided out here:
+    // this renderer has no BSDF/light-sample MIS, so dividing by it would only scale the image by 4*pi).
+    // A spot additionally requires the receiver to be inside its cone (coneAngle in degrees,
+    // Scene.cpp:301-303); the cone axis is light.direction, which points from the light into the scene.
+    //--------------------------------------------------------------------------------------------
+    if (light.type == int(LightType::Point) || light.type == int(LightType::Spot)) {
+        // delta light: its pdf is 1 (the selection probability 1/N is applied by the light mask /
+        // allowedCount normalisation).  Do NOT also divide by 1/(4*pi*d^2): the delta already collapses
+        // the solid-angle measure, dividing again would be 4*pi too bright.
+        const float3 toLight = light.pos - pos;
+        const float  distSq  = dot(toLight, toLight);
+        if (!(distSq > 1e-8f)) return float3(0.0f);
+        const float dist = sqrt(distSq);
+        const float3 wi  = toLight / dist;
+
+        const float cosAtReceiver = dot(wi, normal);
+        if (!(cosAtReceiver > 0.0f)) return float3(0.0f);
+
+        if (light.type == int(LightType::Spot)) {
+            // Spot is a delta as well: the same pdf = 1 rule applies to its contribution (the cone is
+            // only a support test, not a density).
+            // coneAngle is in degrees (Scene.cpp:301-303); avoid radians() so no extra stdlib symbol
+            // is needed in the else-unused branch.
+            const float cosCone = cos(clamp(light.coneAngle, 0.0f, 180.0f) * (M_PI / 180.0f));
+            if (!(dot(-wi, light.direction) > cosCone)) return float3(0.0f);
+        }
+        if (neeOccludedAtDistance(pos, wi, dist)) return float3(0.0f);
+
+        const float3 bsdf = getBSDF(material, wi, normal, outgoing, TBN, isExt);
+        const float3 result = radiance * bsdf * cosAtReceiver / distSq;
+        if (any(isnan(result)) || any(isinf(result))) return float3(0.0f);
+        return result;
+    }
+
+    //--------------------------------------------------------------------------------------------
+    // Area light: two samplers, one estimator (B3).
+    //   geometric = cos_l / d^2 for the uniform area sampler (whose density is an *area* density),
+    //               1 for the solid angle sampler (its density is already a solid angle density).
+    //   p_light   = 1/area  or  1/S
+    //   return      radiance * bsdf * cos_r * geometric / (p_light / allowedCount)
+    //--------------------------------------------------------------------------------------------
+    if (light.type == int(LightType::Area)) {
+        // B3 self check: 0 = follow the XML attribute, 1 = force uniform area, 2 = force solid angle.
+        bool spherical = (light.SphericalRectangleSample != 0);
+        if (pushConst.areaSampler == 1) spherical = false;
+        else if (pushConst.areaSampler == 2) spherical = true;
+
+        float3 wi        = float3(0.0f);
+        float  dist      = 0.0f;   // receiver -> sampled light point
+        float  pdfLight  = 0.0f;   // per light density: area [1/m^2] or solid angle [1/sr]
+        float  geometric = 1.0f;   // cos_l / d^2 for the area sampler, 1 for the solid angle sampler
+        bool   sampled   = false;
+
+        if (spherical) {
+            sampled = sampleSphericalRectangle(pos, light.pos, light.edge1, light.edge2, rand(randomSeed),
+                                               rand(randomSeed), wi, dist, pdfLight);
+            // cos_l > 0 is guaranteed by the single sided sampler, so only the receiver cosine is left.
+        } else {
+            const float area = length(cross(light.edge1, light.edge2));
+            if (area > 1e-8f) {
+                const float3 lightPos = light.pos + rand(randomSeed) * light.edge1 + rand(randomSeed) * light.edge2;
+                const float3 toLight  = lightPos - pos;
+                const float  distSq   = dot(toLight, toLight);
+                if (distSq > 1e-8f) {
+                    dist = sqrt(distSq);
+                    wi   = toLight / dist;
+                    // Single sided: the light cosine uses the scene normal (cross(edge1, edge2)), never
+                    // abs().  A receiver on the back side of the emitter gets no contribution, exactly
+                    // like the solid angle sampler's z0 < 0 rejection.
+                    const float cosAtLight = dot(light.direction, -wi);
+                    if (cosAtLight > 0.0f) {
+                        geometric = cosAtLight / distSq;
+                        pdfLight  = 1.0f / area;
+                        sampled   = true;
+                    }
+                }
+            }
+        }
+        if (!sampled) return float3(0.0f);
+
+        const float cosAtReceiver = dot(wi, normal);
+        if (!(cosAtReceiver > 0.0f)) return float3(0.0f);
+        if (neeOccludedAtDistance(pos, wi, dist)) return float3(0.0f);
+
+        const float3 bsdf   = getBSDF(material, wi, normal, outgoing, TBN, isExt);
+        const float  p      = pdfLight / float(allowedCount);   // light selection * per light density
+        const float3 result = radiance * bsdf * (cosAtReceiver * geometric) / p;
+        if (any(isnan(result)) || any(isinf(result))) return float3(0.0f);
+        return result;
+    }
+
+    // LightType::Non (or anything unknown): no contribution.
+    return float3(0.0f);
 }

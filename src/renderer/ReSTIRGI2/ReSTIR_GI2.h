@@ -17,21 +17,10 @@ enum class GBuffers_ReSTIR_GI2 {
 	eImgTonemapped,
 };
 
-// CPU side description of one analytic area light.  The world space quad is rebuilt from the local
-// space quad plus the *current* instance transform, which is what lets a periodMotion emitter move
-// without re-running createSourceData() (see updateDynamicAreaLights()).
-struct AreaLightSource_ReSTIR_GI2 {
-	uint32_t  containerIndex = 0;  // 0 = staticInstanceSets, 1 = periodInstanceSets, 2 = randomInstanceSets
-	uint32_t  setIndex = 0;        // index inside that container
-	uint32_t  childIndex = 0;      // index inside InstanceSet::childInstances
-	glm::vec3 localStart{ 0.0f };
-	glm::vec3 localEdge1{ 0.0f };
-	glm::vec3 localEdge2{ 0.0f };
-	glm::vec3 localNormal{ 0.0f, 0.0f, 1.0f };  // mesh triangle winding, AABB thin axis as fallback
-	glm::vec3 color{ 0.0f };                    // emissive radiance
-	int       twoSided = 0;                     // 1 = no usable triangle, evaluate |cos| at the light
-	bool      dynamic = false;                  // Scene::preRender() moves it every frame
-};
+// CPU side description of one analytic area light.  Phase B removed it: the NEE light list is the
+// scene XML `<light>` array (SceneInfo.lights[0..numLights)), so there is no per renderer light
+// buffer, no world space reload of the quads and no dynamic light refresh any more -- Scene::preRender()
+// already refreshes SceneInfo.lights[] (Scene.cpp:453-456) every frame.
 
 // M2: one canonical GI sample per pixel and frame plus *temporal* reuse of the previous frame's
 // reservoir (velocity reprojection + G-buffer neighbour validity + generalized Talbot MIS with a
@@ -57,7 +46,6 @@ public:
 
 private:
 	void createSourceData();
-	void updateDynamicAreaLights(VkCommandBuffer cmd);
 	// M3: builds the int8 neighbour offset table (R2 sequence, disk clipped, scaled by spatialRadius)
 	// once at init and uploads it.  Needs a restart when <spatialRadius> changes.
 	void createNeighborOffsets();
@@ -103,13 +91,15 @@ private:
 	void logJacobianStatistics(int dataFrame);
 
 	// M5b: light selection observability (<lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM, default off).
-	//   createLightHistogramBuffer(): one uint per analytic area light, host visible and zeroed, called
-	//     once from createSourceData() (the count is fixed for the lifetime of the scene);
+	//   createLightHistogramBuffer(): one uint per *scene* light (SceneInfo.lights[0..numLights)),
+	//     host visible and zeroed, called once from createSourceData() (numLights is fixed for the
+	//     lifetime of the scene);
 	//   writeLightHistogram(): on a <saveFrame> frame, logs the "light histogram (N lights): [...]"
 	//     line and writes restir_gi2_lighthist<tag>.txt next to the exe (a separate file, so the
 	//     17 column debug dump format is untouched).
-	// The increments happen in evalNEE() (ReSTIR_GI2.slang:414) behind pushConstant.lightHistogram, so
-	// a run with the switch off performs no atomic at all.
+	// The increments happen in evalNEE() (ReSTIR_GI2_common.slang) behind pushConstant.lightHistogram,
+	// so a run with the switch off performs no atomic at all.  The bin index is the SceneInfo light
+	// index (0..numLights-1); the log format is unchanged.
 	void createLightHistogramBuffer();
 	void writeLightHistogram(int dataFrame, const std::string& tag);
 
@@ -191,11 +181,17 @@ private:
 	//     emissive + direct(NEE at x1) only.  Used to separate "the multi light scene is too dark in
 	//     direct light" from the GI side.
 	//   lightMask (env RESTIR_GI2_LIGHT_MASK, decimal or 0x hex > xml <lightMask> > 0xFFFFFFFF):
-	//     bit i = light i participates in the NEE selection.  The shader selects uniformly among the
-	//     allowed lights and normalises by 1 / (allowedCount * area), so the masked estimator stays
-	//     unbiased; 0xFFFFFFFF makes the mapping the identity.
+	//     bit i = scene light i participates in the NEE selection.  The shader selects uniformly among
+	//     the allowed lights and normalises by 1 / (allowedCount * pdf_light), so the masked estimator
+	//     stays unbiased; 0xFFFFFFFF makes the mapping the identity.
 	int      directOnly = 0;
 	uint32_t lightMask  = 0xFFFFFFFFu;
+
+	// Phase B / B3: area light sampler self check (env RESTIR_GI2_AREA_SAMPLER > xml <areaSampler> >
+	// default 0).  0 = follow the XML <SphericalRectangleSample>, 1 = force the uniform area sampler,
+	// 2 = force the solid angle (spherical rectangle) sampler.  The two forced modes estimate the same
+	// integral, so their converged means have to agree -- that is the pdf bookkeeping gate.
+	int areaSampler = 0;
 
 	// ---- scripted camera pan, a *test* hook for the temporal reprojection (not a product feature) ----
 	//   <cameraPanPixels value="0"/>  pixels per frame along the camera right vector (0 = disabled)
@@ -210,10 +206,8 @@ private:
 	glm::mat4 cameraPanBaseProj{ 1.0f };
 	glm::vec3 cameraPanBaseEye{ 0.0f };
 
-	std::vector<shaderio::AreaLight_ReSTIR_GI2> areaLights;
-	std::vector<AreaLightSource_ReSTIR_GI2>     areaLightSources;  // parallel to areaLights
-	bool                                        hasDynamicAreaLights = false;
-	FzbRenderer::Buffer                         areaLightsBuffer;
+	// Phase B: there is no per renderer analytic light list / buffer any more -- evalNEE() reads
+	// SceneInfo.lights[0..min(numLights, LIGHT_COUNT)) (the scene XML <light> entries) directly.
 
 	FzbRenderer::Buffer pixelDataBuffers[2];  // M5a: [kPixelDataHistory] = H, [kPixelDataWorkspace] = W
 	// M5a: which role each buffer plays.  This is persistent per-frame state, recomputed once in
@@ -235,11 +229,11 @@ private:
 	FzbRenderer::Buffer neighborOffsetBuffer;
 	nvvk::Buffer        debugBuffer;  // host visible + coherent, only touched when debugDump != 0
 
-	// M5b: light selection histogram, one uint per analytic area light, host visible + coherent so the
+	// M5b: light selection histogram, one uint per scene light, host visible + coherent so the
 	// readback needs no staging copy.  Allocated regardless of the switch (a few bytes); *written* only
 	// when <lightHistogram> != 0.
 	nvvk::Buffer lightHistogramBuffer;
-	uint32_t     lightHistogramLightCount = 0;  // areaLights.size() at creation
+	uint32_t     lightHistogramLightCount = 0;  // SceneInfo.numLights at creation
 	int          lightHistogram           = 0;  // switch, 0 = no atomic in the shader
 	uint32_t     lightHistogramCalls      = 0;  // sum of all counts, i.e. NEE calls since start-up
 
