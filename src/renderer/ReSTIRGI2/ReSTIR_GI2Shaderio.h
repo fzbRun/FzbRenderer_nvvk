@@ -55,6 +55,12 @@ enum class StaticBindingPoints_ReSTIR_GI2 {
 	// sum of 1280x720 HDR luminances is far past 2^32).  The CPU sums the buffer into one line per
 	// frame (see ReSTIR_GI2::logTermStats).
 	eTermStats,
+	// Phase D follow-up (diagnostic only): per pixel spatial-pass MIS statistics, two float4 records
+	// per pixel, written by spatialMain only when pushConst.misStats != 0 (env RESTIR_GI2_MIS_STATS,
+	// default 0 -> nothing is written).  See ReSTIR_GI2_spatial.slang for the record layout and
+	// ReSTIR_GI2::logMisStats() for the readback.  It measures the MIS bookkeeping; it does not change
+	// any weight, sample or random number.
+	eMisStats,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -252,6 +258,13 @@ struct ReSTIR_GI2Constant {
 	// Rules 2/3/4 (unlisted emitter, environment miss, ordinary surface) are NOT affected by either
 	// switch and stay exactly as Phase C defined them.
 	int        zeroDeclaredEmitterHit = 1;  // 100
+	// Phase D follow-up (measurement only): 1 = spatialMain writes the per pixel MIS statistics into
+	// misStatsBuffer (env RESTIR_GI2_MIS_STATS, default 0 = one bool test, nothing written).  Two
+	// float4 per pixel: (sumMSurviving, misSum, rejectedAfterMIS, C) and the rejection reason counts
+	// (jacobian, cos/distance, visibility, environment).  No weight, sample or random number depends
+	// on it.  It occupies the slot that used to be the tail padding of the 104 B block, so the block
+	// grows to 112 B and no existing offset moves.
+	int        misStats          = 0;   // 104 (was tail padding)
 };
 CHECK_STRUCT_ALIGNMENT(ReSTIR_GI2Constant)
 
@@ -303,7 +316,7 @@ static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_last
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, instanceIndex) == 128, "GBuffer pc.instanceIndex");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, sceneInfoAddress) == 136, "GBuffer pc.sceneInfoAddress");
 
-static_assert(sizeof(ReSTIR_GI2Constant) == 104, "ReSTIR_GI2Constant sizeof changed");
+static_assert(sizeof(ReSTIR_GI2Constant) == 112, "ReSTIR_GI2Constant sizeof changed");
 static_assert(sizeof(ReSTIR_GI2Constant) <= 256, "push constant must stay <= 256 B");
 static_assert(offsetof(ReSTIR_GI2Constant, maxFrameCount) == 8, "pc.maxFrameCount");
 static_assert(offsetof(ReSTIR_GI2Constant, areaSampler) == 16, "pc.areaSampler");
@@ -325,6 +338,7 @@ static_assert(offsetof(ReSTIR_GI2Constant, directOnly) == 88, "pc.directOnly");
 static_assert(offsetof(ReSTIR_GI2Constant, lightMask) == 92, "pc.lightMask");
 static_assert(offsetof(ReSTIR_GI2Constant, neeAtX1) == 96, "pc.neeAtX1");
 static_assert(offsetof(ReSTIR_GI2Constant, zeroDeclaredEmitterHit) == 100, "pc.zeroDeclaredEmitterHit");
+static_assert(offsetof(ReSTIR_GI2Constant, misStats) == 104, "pc.misStats");
 #endif
 
 NAMESPACE_SHADERIO_END()

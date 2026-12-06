@@ -117,6 +117,17 @@ private:
 	void createTermStatsBuffer(VkExtent2D size);
 	void logTermStats(int dataFrame);
 
+	// ---- Phase D follow-up: spatial-pass MIS bookkeeping (diagnostic, default off) -----------------
+	// <misStats> / RESTIR_GI2_MIS_STATS, 0 = off.  spatialMain writes three float4 per pixel (see the
+	// record layout at the misStatsBuffer declaration); one "mis stats" line pair per frame turns that
+	// into: sumMSurviving (mean / min / p1 / p5), the same mean bucketed by the pixel's rejected
+	// candidate count (0 / 1 / 2 / >=3), and the total rejectedAfterMIS split by rejection reason.
+	// Measurement only: the shader's weights, samples and random stream do not depend on it.
+	//   createMisStatsBuffer(): called from resize(); a 48 B dummy element when the switch is off.
+	//   logMisStats(): maps + aggregates + clears, called from preRender() of the next frame.
+	void createMisStatsBuffer(VkExtent2D size);
+	void logMisStats(int dataFrame);
+
 	// True when <saveFrame> resolved to more than one frame, i.e. the snapshot names carry the frame.
 	bool usesSaveFrameList() const { return saveFrames.size() > 1; }
 	// UI path: the "Save Frame" widget is a single value editor, so it replaces whatever list the xml
@@ -258,6 +269,13 @@ private:
 	nvvk::Buffer termStatsBuffer;
 	int          termStats         = 0;  // switch, 0 = shadeMain never writes the buffer
 	uint32_t     termStatsPixels   = 0;  // elements allocated (= pixel count when the switch is on)
+
+	// Phase D follow-up: spatial-pass MIS statistics (env RESTIR_GI2_MIS_STATS, default 0 = off).
+	// Host visible + coherent, three float4 per pixel (48 B); with the switch off only one dummy
+	// element exists.  Measurement only.
+	nvvk::Buffer misStatsBuffer;
+	int          misStats       = 0;  // switch, 0 = spatialMain never writes the buffer
+	uint32_t     misStatsPixels = 0;  // pixel count allocated (0 when the switch is off)
 
 	VkShaderEXT vertexShader_createGBuffer{};
 	VkShaderEXT fragmentShader_createGBuffer{};

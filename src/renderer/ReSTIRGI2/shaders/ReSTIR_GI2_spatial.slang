@@ -175,6 +175,14 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     //------------------------------------------------------------------------------------------
     SpatialCandidate candidates[ReSTIR_GI2_MaxSpatialNeighbors];
     int mergedCount = 0;   // k
+    // Phase D follow-up (statistics only: these counters never feed a weight, a sample or the RNG).
+    // `rejectReason` is written by the *else* branches of the validity chain below; 1 = shift Jacobian,
+    // 2 = receiver cosine / degenerate distance, 3 = visibility ray, 4 = environment sample.  0 means
+    // the candidate was evaluated successfully (it may still have pHat == 0 if its radiance is 0).
+    int rejJacobian      = 0;
+    int rejCosOrDistance = 0;
+    int rejVisibility    = 0;
+    int rejEnvironment   = 0;
 
     for (int i = 0; i < neighborCount; ++i) {
         const uint offsetIndex = (offsetStart + uint(i)) % uint(ReSTIR_GI2_NeighborOffsetCount);
@@ -201,6 +209,9 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         candidate.pHatLeft   = 0.0f;
         candidate.jacobian   = 0.0f;
         candidate.misWeight  = 0.0f;
+
+        // Phase D follow-up: reason bookkeeping for the statistics below (see the counters' comment).
+        int rejectReason = 0;
 
         // An environment sample (no surface at x2) is a legal candidate that simply never produces a
         // non zero weight: both p_hat terms stay 0, so m_j = 0 and w_j = 0, and it is still merged
@@ -245,10 +256,32 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                             if (!isfinite(candidate.pHatLeft) || candidate.pHatLeft < 0.0f)
                                 candidate.pHatLeft = 0.0f;
                         }
+                        else {
+                            rejectReason = 3;   // statistics only
+                        }
+                    }
+                    else {
+                        rejectReason = 2;       // statistics only: receiver cosine <= 0
                     }
                 }
+                else {
+                    rejectReason = 2;           // statistics only: degenerate receiver distance
+                }
+            }
+            else {
+                rejectReason = 1;               // statistics only: shift Jacobian rejected
             }
         }
+        else {
+            rejectReason = 4;                   // statistics only: environment sample
+        }
+
+        // Statistics only: a candidate that failed the validity chain keeps m_j = 0 and is still
+        // counted in C (SPEC 3.5 / V1: the neighbour set must not depend on the sample content).
+        if (rejectReason == 1)      ++rejJacobian;
+        else if (rejectReason == 2) ++rejCosOrDistance;
+        else if (rejectReason == 3) ++rejVisibility;
+        else if (rejectReason == 4) ++rejEnvironment;
 
         // Even an occluded / degenerate / environment candidate enters the stream with w_j = 0 and is
         // counted in M (SPEC 3.5 / V1).  This is why it is appended unconditionally: whether the
@@ -265,6 +298,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     const float C = float(1 + mergedCount);
 
     float misSum = 0.0f;
+    int zeroWeightCandidates = 0;   // statistics only: candidates with m_j == 0 (see the record layout)
     for (int i = 0; i < mergedCount; ++i) {
         // m_j = (C-1)/C * P_j^<- / (P_j^cur + (C-1) * P_j^<-)
         // A candidate that cannot produce y has P_j^cur = P_j^<- = 0, so m_j = 0 and its share falls
@@ -274,6 +308,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                                       ? ((C - 1.0f) / C) * candidates[i].pHatLeft / denominator
                                       : 0.0f;
         misSum += candidates[i].misWeight;
+        if (candidates[i].misWeight == 0.0f)
+            ++zeroWeightCandidates;   // statistics only
     }
     // m_c = 1 - sum m_j: mathematically equal to the sum form of SPEC 4.2 but it satisfies the
     // partition of unity to floating point accuracy for free (SPEC 4.2 "code shape").
@@ -295,6 +331,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // neighbour} (SPEC 3.2 / V2).
     reservoir.weightSum = misWeightCur * pixelData.reservoir.weightSum;
     float3 integrandSelected = pixelData.f;   // f(Y_c) until a neighbour replaces it
+    bool selectedNeighbour = false;           // statistics only (the record layout below)
 
     for (int i = 0; i < mergedCount; ++i) {
         // w_j = m_j * P_j^cur * W_j * J_j.  J_j is multiplied here and divided in pHatLeft above:
@@ -305,8 +342,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         // The candidate's p_hat must be the one at *this* receiver, because it becomes the denominator
         // of FinalizeGIResampling() if the candidate is selected (SPEC 3.3).
         candidate.pHat = candidates[i].pHatCur;
-        if (CombineGIReservoirs(reservoir, candidate, weight, randomSeed))
+        if (CombineGIReservoirs(reservoir, candidate, weight, randomSeed)) {
             integrandSelected = candidates[i].f;   // V12: f(z) has to belong to the selected sample
+            selectedNeighbour = true;              // statistics only
+        }
     }
 
     FinalizeGIResampling(reservoir);   // W = weightSum / p_hat(z), M clamped at the exit
@@ -326,6 +365,19 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         debugPixel.spatialCandidates = C;
         debugPixel.spatialMisSum = misSum;
         debugBuffer[pixelIndex] = debugPixel;
+    }
+
+    // Phase D follow-up (measurement only, env RESTIR_GI2_MIS_STATS): the per pixel MIS bookkeeping,
+    // see the record layout at the misStatsBuffer declaration in ReSTIR_GI2_common.slang.  Nothing in
+    // this block feeds back into a weight, a sample or the random stream.
+    if (pushConst.misStats != 0) {
+        const uint base = 3u * pixelIndex;
+        const int  rejectedAfterMIS = rejJacobian + rejCosOrDistance + rejVisibility + rejEnvironment;
+        misStatsBuffer[base + 0u] = float4(misWeightCur + misSum, misSum, float(rejectedAfterMIS), C);
+        misStatsBuffer[base + 1u] = float4(float(rejJacobian), float(rejCosOrDistance),
+                                           float(rejVisibility), float(rejEnvironment));
+        misStatsBuffer[base + 2u] = float4(misWeightCur, float(zeroWeightCandidates),
+                                           selectedNeighbour ? 1.0f : 0.0f, float(mergedCount));
     }
 
     storePixelData(pixelIndex, pixelData);

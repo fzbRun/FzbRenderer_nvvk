@@ -13,6 +13,8 @@
 #include <cstring>
 #include <fstream>
 #include <glm/glm.hpp>
+#include <limits>
+#include <vector>
 
 using namespace FzbRenderer;
 
@@ -281,6 +283,12 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	pushConstant.zeroDeclaredEmitterHit = readXmlInt(block, "zeroDeclaredEmitterHit", 1, 0, 1);
 	readEnvInt("RESTIR_GI2_ZERO_DECLARED_EMITTER_HIT", pushConstant.zeroDeclaredEmitterHit, 0, 1);
 
+	// Phase D follow-up (measurement only): per pixel spatial-pass MIS statistics.  Source priority:
+	// env RESTIR_GI2_MIS_STATS > xml <misStats> > default 0.  It never changes a weight, a sample or
+	// the random stream; it only makes spatialMain store its m_j / rejection bookkeeping.
+	misStats = readXmlInt(block, "misStats", 0, 0, 1);
+	readEnvInt("RESTIR_GI2_MIS_STATS", misStats, 0, 1);
+
 	// Phase B / B3: area light sampler self check.  Source priority: env RESTIR_GI2_AREA_SAMPLER >
 	// xml <areaSampler> > 0.  0 = follow each light's XML <SphericalRectangleSample> attribute,
 	// 1 = force the uniform area sampler, 2 = force the solid angle (spherical rectangle) sampler.
@@ -390,6 +398,10 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 		 "<zeroDeclaredEmitterHit> > default 1; 0 = x2 takes the material emissive of a declared emitter, and "
 		 "neeAtX1 = 0 + this 0 is the BSDF-only estimator)\n",
 		pushConstant.zeroDeclaredEmitterHit);
+	if (misStats != 0)
+		LOGI("ReSTIR_GI2: MIS stats armed (RESTIR_GI2_MIS_STATS = 1): spatialMain stores m_j / rejection "
+			 "bookkeeping per pixel and four 'mis stats' lines are logged per frame; the estimator and "
+			 "the random stream are unchanged\n");
 	if (mCap != int(kGIReservoirMCapDefault))
 		LOGW("ReSTIR_GI2: M cap = %d differs from the certified default %g; the M2-M4 baselines were produced "
 			 "with %g, so only compare runs that use the same cap\n",
@@ -470,6 +482,8 @@ void ReSTIR_GI2::clean() {
 	Application::allocator.destroyBuffer(lightHistogramBuffer);
 	// Phase C: the per pixel term statistics buffer (created in resize()).
 	Application::allocator.destroyBuffer(termStatsBuffer);
+	// Phase D follow-up: the per pixel spatial MIS statistics buffer (created in resize()).
+	Application::allocator.destroyBuffer(misStatsBuffer);
 	// M5a-2: the timing query pool (VK_NULL_HANDLE when the hook is off).
 	if (timingPool != VK_NULL_HANDLE) {
 		vkDestroyQueryPool(Application::app->getDevice(), timingPool, nullptr);
@@ -712,6 +726,8 @@ void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 	createDebugBuffer(extent);
 	// Phase C: the per pixel term statistics buffer (one 8 byte dummy element when the switch is off).
 	createTermStatsBuffer(extent);
+	// Phase D follow-up: the per pixel spatial MIS statistics buffer (one 48 byte dummy when off).
+	createMisStatsBuffer(extent);
 
 	nvvk::WriteSetContainer write{};
 	write.append(staticDescPack.makeWrite(shaderio::StaticSetBindingPoints_PT::eOutImage_PT, 0, 0, 1),
@@ -733,6 +749,11 @@ void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 	if (termStatsBuffer.buffer != VK_NULL_HANDLE) {
 		write.append(staticDescPack.makeWrite((uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eTermStats, 0, 0, 1),
 			termStatsBuffer);
+	}
+	// Phase D follow-up: the per pixel spatial MIS statistics buffer (same rule: always bound).
+	if (misStatsBuffer.buffer != VK_NULL_HANDLE) {
+		write.append(staticDescPack.makeWrite(
+			(uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eMisStats, 0, 0, 1), misStatsBuffer);
 	}
 
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
@@ -805,6 +826,8 @@ void ReSTIR_GI2::preRender() {
 	// Phase C: shadeMain only stores the per pixel term statistics when this is 1 (default 0 -> no
 	// store at all; the estimator and the random stream do not depend on it).
 	pushConstant.termStats = termStats;
+	// Phase D follow-up: spatialMain only stores the per pixel MIS statistics when this is 1.
+	pushConstant.misStats = (misStats != 0) ? 1 : 0;
 	// M5b: M_cap (SPEC 3.2), read by FinalizeGIResampling() and by the temporal Talbot c_prev.
 	// Clamped again here because the UI / a stale xml can leave it out of range.
 	mCap = std::clamp(mCap, kGIReservoirMCapMin, kGIReservoirMCapMax);
@@ -900,6 +923,12 @@ void ReSTIR_GI2::preRender() {
 	if (termStats != 0 && pushConstant.frameIndex > 0) {
 		vkDeviceWaitIdle(Application::app->getDevice());
 		logTermStats(pushConstant.frameIndex - 1);
+	}
+	// Phase D follow-up: same convention for the spatial MIS statistics (frame N's buffer is read
+	// back in preRender() of frame N + 1, then cleared).
+	if (misStats != 0 && pushConstant.frameIndex > 0) {
+		vkDeviceWaitIdle(Application::app->getDevice());
+		logMisStats(pushConstant.frameIndex - 1);
 	}
 
 	// Debug / automation hook: <saveFrame> (a single frame or a comma separated list) plus the
@@ -1418,6 +1447,11 @@ void ReSTIR_GI2::createDescriptorSetLayout() {
 						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 						 .descriptorCount = 1,
 						 .stageFlags = VK_SHADER_STAGE_ALL });
+	// Phase D follow-up: per pixel spatial MIS statistics (three float4 per pixel, RESTIR_GI2_MIS_STATS).
+	bindings.addBinding({ .binding = (uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eMisStats,
+						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+						 .descriptorCount = 1,
+						 .stageFlags = VK_SHADER_STAGE_ALL });
 
 	staticDescPack.init(bindings, Application::app->getDevice(), 1, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
 		VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
@@ -1764,6 +1798,157 @@ void ReSTIR_GI2::logTermStats(int dataFrame) {
 	if (nonFinite != 0)
 		LOGW("ReSTIR_GI2: term stats (frame %d): %u of %u pixels had a non finite term and were skipped\n",
 			dataFrame, nonFinite, termStatsPixels);
+}
+//--------------------------------------------------------------------------------------------------
+// Phase D follow-up: per pixel spatial-pass MIS statistics (<misStats> / RESTIR_GI2_MIS_STATS, off by
+// default).  spatialMain stores three float4 per pixel; see the record layout at the misStatsBuffer
+// declaration in ReSTIR_GI2_common.slang.  Host visible + coherent, exactly like the term statistics
+// buffer; with the switch off only one 48 B dummy element exists, because the shader always declares
+// the binding.  Measurement only: no weight, sample or random number depends on it.
+//--------------------------------------------------------------------------------------------------
+void ReSTIR_GI2::createMisStatsBuffer(VkExtent2D size) {
+	Application::allocator.destroyBuffer(misStatsBuffer);
+	misStatsPixels = 0;
+
+	const bool fullSize = (misStats != 0) && size.width != 0 && size.height != 0;
+	const uint32_t elementCount = fullSize ? (size.width * size.height) : 1u;
+	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(float)) * 12 * VkDeviceSize(elementCount);
+
+	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+								   .size = bufferSize,
+								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+	VmaAllocationCreateInfo vmaInfo{};
+	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	NVVK_CHECK(Application::allocator.createBuffer(misStatsBuffer, bufferInfo, vmaInfo));
+	NVVK_DBG_NAME(misStatsBuffer.buffer);
+
+	// Zero it once: the first readback must not report uninitialised counters.
+	void* mapped = nullptr;
+	if (vmaMapMemory(Application::allocator, misStatsBuffer.allocation, &mapped) == VK_SUCCESS && mapped != nullptr) {
+		std::memset(mapped, 0, size_t(bufferSize));
+		vmaUnmapMemory(Application::allocator, misStatsBuffer.allocation);
+	}
+	misStatsPixels = fullSize ? elementCount : 0;
+
+	if (misStats != 0) {
+		LOGI("ReSTIR_GI2: MIS stats buffer: %u pixels x 48 B (%llu B, host visible), four lines per frame\n",
+			misStatsPixels, (unsigned long long)bufferSize);
+	} else {
+		LOGI("ReSTIR_GI2: MIS stats OFF (RESTIR_GI2_MIS_STATS unset): a 48 B dummy is bound, spatialMain "
+			 "never stores into it\n");
+	}
+}
+//--------------------------------------------------------------------------------------------------
+// Four "mis stats" lines per frame, called from preRender() of frame N + 1 (the buffer belongs to frame
+// N, same convention as logTermStats()).  Only pixels that actually ran the spatial merge are counted
+// (C >= 1; the pass leaves C = 0 everywhere it takes the pass-through early out).  The four lines are:
+//   1. sumMSurviving (mean / min / p1 / p5) + the merged pixel count
+//   2. rejectedAfterMIS total + the per reason split + the mean per merged pixel
+//   3. sumMSurviving bucketed by the pixel's rejected candidate count (0 / 1 / 2 / >=3)
+//   4. the weight bookkeeping: mean misSum, mean m_c, mean zero-weight candidate count, the share of
+//      pixels where a neighbour replaced the canonical sample, and the mean C
+//--------------------------------------------------------------------------------------------------
+void ReSTIR_GI2::logMisStats(int dataFrame) {
+	if (misStats == 0 || misStatsPixels == 0)
+		return;
+	if (misStatsBuffer.buffer == VK_NULL_HANDLE || misStatsBuffer.allocation == VK_NULL_HANDLE) {
+		LOGW("ReSTIR_GI2: MIS stats requested but the buffer is not available\n");
+		return;
+	}
+
+	void* mapped = nullptr;
+	if (vmaMapMemory(Application::allocator, misStatsBuffer.allocation, &mapped) != VK_SUCCESS || mapped == nullptr) {
+		LOGE("ReSTIR_GI2: vkMapMemory on the MIS stats buffer failed, no line written\n");
+		return;
+	}
+	(void)Application::allocator.autoInvalidateBuffer(misStatsBuffer);
+	const float* values = reinterpret_cast<const float*>(mapped);
+
+	std::vector<float> sumSurviving;
+	sumSurviving.reserve(misStatsPixels);
+	double   sumSum = 0.0;
+	float    minSum = std::numeric_limits<float>::infinity();
+	double   bucketSum[4] = { 0.0, 0.0, 0.0, 0.0 };
+	uint32_t bucketCount[4] = { 0, 0, 0, 0 };
+	double   rejectedTotal = 0.0;
+	double   reasonTotal[4] = { 0.0, 0.0, 0.0, 0.0 };
+	double   misSumTotal = 0.0;
+	double   misWeightCurTotal = 0.0;
+	double   zeroWeightTotal = 0.0;
+	double   selectedTotal = 0.0;
+	double   cTotal = 0.0;
+	uint32_t merged = 0;
+
+	for (uint32_t i = 0; i < misStatsPixels; ++i) {
+		const float* r0 = values + 12u * size_t(i);
+		const float  C = r0[3];
+		if (!(C >= 1.0f))
+			continue;   // pass-through pixel: the pass wrote no record (C stays 0)
+		const float sumSurv = r0[0];
+		const float rejected = r0[2];
+		if (!std::isfinite(sumSurv) || !std::isfinite(rejected))
+			continue;
+
+		++merged;
+		sumSurviving.push_back(sumSurv);
+		sumSum += double(sumSurv);
+		minSum = std::min(minSum, sumSurv);
+		const int bucket = int(std::clamp(rejected, 0.0f, 3.0f));
+		bucketSum[bucket] += double(sumSurv);
+		++bucketCount[bucket];
+		rejectedTotal += double(rejected);
+		for (int r = 0; r < 4; ++r)
+			reasonTotal[r] += double(r0[4 + r]);
+		misSumTotal += double(r0[1]);
+		misWeightCurTotal += double(r0[8]);
+		zeroWeightTotal += double(r0[9]);
+		selectedTotal += double(r0[10]);
+		cTotal += double(C);
+	}
+
+	// Clear in place while the mapping is still open: the next frame starts from 0 again.
+	std::memset(mapped, 0, size_t(sizeof(float)) * 12 * size_t(misStatsPixels));
+	vmaUnmapMemory(Application::allocator, misStatsBuffer.allocation);
+
+	if (merged == 0) {
+		LOGW("ReSTIR_GI2: mis stats (frame %d): no pixel wrote a record (mode 0, or no canonical sample)\n",
+			dataFrame);
+		return;
+	}
+
+	// Quantiles without a full sort (one float per merged pixel).
+	std::vector<float> scratch = sumSurviving;
+	auto quantile = [&scratch](double q) {
+		if (scratch.empty())
+			return 0.0f;
+		const size_t k = size_t(q * double(scratch.size() - 1));
+		std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(k), scratch.end());
+		return scratch[k];
+	};
+	const double mean = sumSum / double(merged);
+	const double share = 100.0 * double(merged) / double(misStatsPixels);
+
+	// The fixed acceptance format (do not reorder the fields; the Phase D follow-up parses them).
+	LOGI("ReSTIR_GI2: mis stats (frame %d): sumMSurviving mean = %.9f  min = %.9f  p1 = %.9f  p5 = %.9f  "
+		 "(over %u merged px of %u = %.2f%% of the image)\n",
+		dataFrame, mean, double(minSum), double(quantile(0.01)), double(quantile(0.05)), merged, misStatsPixels,
+		share);
+	LOGI("ReSTIR_GI2: mis stats (frame %d): rejectedAfterMIS total = %.0f (jacobian %.0f, cos/dist %.0f, "
+		 "visibility %.0f, environment %.0f); mean per merged px = %.4f\n",
+		dataFrame, rejectedTotal, reasonTotal[0], reasonTotal[1], reasonTotal[2], reasonTotal[3],
+		rejectedTotal / double(merged));
+	LOGI("ReSTIR_GI2: mis stats (frame %d): sumMSurviving by rejected count: k=0 %.9f (n %u)  k=1 %.9f (n %u)  "
+		 "k=2 %.9f (n %u)  k>=3 %.9f (n %u)\n",
+		dataFrame, bucketCount[0] ? bucketSum[0] / double(bucketCount[0]) : 0.0, bucketCount[0],
+		bucketCount[1] ? bucketSum[1] / double(bucketCount[1]) : 0.0, bucketCount[1],
+		bucketCount[2] ? bucketSum[2] / double(bucketCount[2]) : 0.0, bucketCount[2],
+		bucketCount[3] ? bucketSum[3] / double(bucketCount[3]) : 0.0, bucketCount[3]);
+	LOGI("ReSTIR_GI2: mis stats (frame %d): misSum mean = %.9f  m_c mean = %.9f  zero-weight candidates "
+		 "mean = %.3f  neighbour selected on %.2f%% of the merged px  C mean = %.3f\n",
+		dataFrame, misSumTotal / double(merged), misWeightCurTotal / double(merged),
+		zeroWeightTotal / double(merged), 100.0 * selectedTotal / double(merged), cTotal / double(merged));
 }
 // M5a: one line that makes the "the third 147 MB buffer is really gone" claim checkable from the log.
 // It reports what VMA actually handed out for the two live buffers (Buffer::allocMemSize /
