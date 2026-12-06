@@ -816,14 +816,14 @@ void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 	pixelDataBuffers[kPixelDataHistory].init({
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = sizeof(shaderio::PixelData_ReSTIR_GI2) * pixelCount,
-		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
+		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 		});
 
 	pixelDataBuffers[kPixelDataWorkspace].clean();
 	pixelDataBuffers[kPixelDataWorkspace].init({
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = sizeof(shaderio::PixelData_ReSTIR_GI2) * pixelCount,
-		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
+		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 		});
 
 	// The M1 frame accumulation lives in PixelData.accum / sampleCount, so a freshly allocated
@@ -1470,7 +1470,7 @@ void ReSTIR_GI2::createSourceData() {
 	areaLightsBuffer.init({
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = sizeof(shaderio::AreaLight_ReSTIR_GI2) * lightBufferElementCount,
-		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
+		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 	});
 	if (!areaLights.empty()) {
 		NVVK_CHECK(Application::stagingUploader.appendBuffer(areaLightsBuffer.buffer, 0,
@@ -1576,7 +1576,7 @@ void ReSTIR_GI2::createNeighborOffsets() {
 	neighborOffsetBuffer.init({
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = VkDeviceSize(sizeof(uint32_t)) * words.size(),
-		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
+		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 	});
 	NVVK_CHECK(Application::stagingUploader.appendBuffer(neighborOffsetBuffer.buffer, 0,
 		std::span<const uint32_t>(words)));
@@ -1617,7 +1617,7 @@ void ReSTIR_GI2::createLightHistogramBuffer() {
 
 	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 								   .size = bufferSize,
-								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
 	VmaAllocationCreateInfo vmaInfo{};
 	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
 	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -2302,7 +2302,7 @@ void ReSTIR_GI2::createDebugBuffer(VkExtent2D size) {
 
 	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 								   .size = bufferSize,
-								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
 	VmaAllocationCreateInfo vmaInfo{};
 	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
 	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
