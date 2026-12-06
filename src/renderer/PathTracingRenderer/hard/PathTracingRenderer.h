@@ -43,6 +43,10 @@ public:
 
 	int maxFrames = (MAX_FRAME) / 2;
 
+	// <saveFrame>: when >= 0, the tonemapped result of that frame is written to pt_reference.png.
+	// -1 (the default) means the hook is entirely inactive.
+	int saveFrame = -1;
+
 	PathTracingContext ptContext;
 
 	VkPipeline rtPipeline{};

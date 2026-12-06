@@ -6,6 +6,8 @@
 #include <nvvk/default_structs.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <common/Shader/Shader.h>
+#include <cstdlib>
+#include <nvutils/file_operations.hpp>
 
 FzbRenderer::PathTracingRenderer::PathTracingRenderer(pugi::xml_node& rendererNode) {
 	ptContext.setContextInfo();
@@ -18,6 +20,21 @@ FzbRenderer::PathTracingRenderer::PathTracingRenderer(pugi::xml_node& rendererNo
 		useNEE = std::string(useNEENode.attribute("value").value()) == "true";
 	if (pugi::xml_node useRCVNode = rendererNode.child("useRCV"))
 		useRCV = std::string(useRCVNode.attribute("value").value()) == "true";
+
+	// Debug / automation hook: <saveFrame> plus the PT_SAVE_FRAME override.  Inactive as long as
+	// saveFrame stays -1, so every renderer sharing this class pays nothing for it.
+	// as_int(-1) keeps a missing / non numeric value from throwing out of the constructor (a
+	// std::stoi here would terminate the process on <saveFrame/> without a value).
+	if (pugi::xml_node saveFrameNode = rendererNode.child("saveFrame"))
+		saveFrame = std::clamp(saveFrameNode.attribute("value").as_int(-1), -1, MAX_FRAME);
+	// Empty values are ignored so that exporting a variable as "" cannot change a setting.
+	auto readEnvInt = [](const char* name, int& value, int minimum, int maximum) {
+		const char* text = std::getenv(name);
+		if (text == nullptr || text[0] == '\0')
+			return;
+		value = std::clamp(std::atoi(text), minimum, maximum);
+	};
+	readEnvInt("PT_SAVE_FRAME", saveFrame, -1, MAX_FRAME);
 }
 //-----------------------------------------创造光追管线----------------------------------------------------------
 /*
@@ -448,6 +465,19 @@ void FzbRenderer::PathTracingRenderer::preRender() {
 	pushValues.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 
 	asManager.updateToplevelAS();
+
+	// Debug / automation hook: save the tonemapped result of frame 'saveFrame'.
+	// Done here rather than in render() because render() returns early once
+	// frameIndex >= maxFrames, while preRender() still runs, so the last accumulated frame can
+	// still be saved.  Inactive when saveFrame < 0.
+	if (saveFrame >= 0 && Application::frameIndex == saveFrame + 1)
+	{
+		vkDeviceWaitIdle(Application::app->getDevice());
+		std::filesystem::path path = std::filesystem::path(nvutils::getExecutablePath()).replace_filename("pt_reference.png");
+		Application::app->saveImageToFile(gBuffers.getColorImage(eImgTonemapped), gBuffers.getSize(), path.string());
+		LOGI("PathTracing: wrote %s\n", path.string().c_str());
+		saveFrame = -1;
+	}
 }
 void FzbRenderer::PathTracingRenderer::render(VkCommandBuffer* cmdPtr) {
 	VkCommandBuffer cmd = cmdPtr[0];

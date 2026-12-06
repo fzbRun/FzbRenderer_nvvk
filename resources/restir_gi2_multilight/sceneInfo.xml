@@ -1,0 +1,445 @@
+<scene>
+	<!-- M5b: multi area light test scene.
+
+	     Based on resources/veach-ajar/sceneInfo.xml: same room, same camera, same material library
+	     (the mesh / texture paths point back into resources/veach-ajar/, because the loader resolves
+	     them relative to this scene directory: Scene.cpp:98 scenePath = resources/<name>,
+	     Scene.cpp:168 meshPath = scenePath / filename, Material.cpp:37 texturePath = scenePath / ...).
+
+	     The only difference is the light rig: the original "Light" (LightBSDF, emissive 1000, the tall
+	     panel on the back wall) plus 8 additional emissive plates spread over the room (ceiling, both
+	     side walls, floor), each with a different position / orientation / size, so that
+	       * the analytic area light list has 9 entries (ReSTIR_GI2 auto-collects every instance whose
+	         material has emissive > 0, by material emissive and not by instance name: see
+	         ReSTIR_GI2::createSourceData), and
+	       * a uniform light selection (`rand * areaLightCount`, ReSTIR_GI2.slang evalNEE) can be
+	         checked for coverage with the <lightHistogram> debug hook.
+
+	     Emissive values stay in the requested 100..400 range: 100 for the three largest plates, 160
+	     for the medium ones and 220 for the two smallest, so the added emitted power is about 0.6x the
+	     original single light and the room does not go completely white.
+
+	     Placement (world space; room = x [-2.8, 7.4], y [0, 3.8], z [-7.6, 0.6]):
+	       each plate is 3-10 cm off its wall so it neither z-fights nor intersects the wall mesh.
+	-->
+	<sensor type="perspective">
+		<fov value="60"/>
+		<transform type = "lookAt">
+			<matrix value="-0.137283 -0.0319925 -0.990015 6.05402 2.71355e-008 0.999478 -0.0322983 1.61647 0.990532 -0.00443408 -0.137213 -2.60652 0 0 0 1"/>
+			<eye value = "2.841, 1.305, -3.348" />
+			<center value = "1.945, 1.238, -3.425" />
+			<up value = "0.00000, 1.00000, 0.00000" />
+		</transform>
+	</sensor>
+	<bsdfs>
+		<!-- identical to resources/veach-ajar/sceneInfo.xml -->
+		<bsdf type="diffuse" id="LandscapeBSDF">
+			<albedoMap type = "texture">
+				<filename value="../veach-ajar/textures/landscape-with-a-lake.jpg" />
+				<filter_type value="bilinear" />
+			</albedoMap>
+		</bsdf>
+		<bsdf type="diffuse" id="TableBSDF">
+			<albedoMap type = "texture">
+				<filename value = "../veach-ajar/textures/Good Textures_005844.jpg" />
+				<filter_type value = "bilinear" />
+			</albedoMap>
+		</bsdf>
+		<bsdf type="roughConductor" id="DoorHandleBSDF">
+			<roughness value="0.25" />
+			<eta value="1.65746, 0.880369, 0.521229" />
+			<k value="9.22387, 6.26952, 4.837" />
+		</bsdf>
+		<bsdf type="diffuse" id="DoorBSDF">
+			<albedoMap type="texture">
+				<filename value="../veach-ajar/textures/cherry-wood-texture.jpg" />
+				<filter_type value="bilinear" />
+			</albedoMap>
+		</bsdf>
+		<bsdf type="diffuse" id="DiffuseBSDF">
+			<albedo value="0.8, 0.8, 0.8, 1.0" />
+		</bsdf>
+		<bsdf type="roughConductor" id="FloorBSDF">
+			<roughness value="0.1" />
+			<albedoMap type="checkerboard">
+				<color1 value="0.2, 0.2, 0.2" />
+				<color0 value="0.8, 0.8, 0.8" />
+				<transform name="to_uv">
+					<scale x="20.000000" y="80.000000" />
+				</transform>
+			</albedoMap>
+			<eta value="1.65746, 0.880369, 0.521229" />
+			<k value="9.22387, 6.26952, 4.837" />
+		</bsdf>
+		<bsdf type="diffuse" id="DoorFrameBSDF">
+			<albedo value="0.247059, 0.168627, 0.0901961" />
+		</bsdf>
+		<bsdf type="diffuse" id="PictureFrameBSDF">
+			<albedo value="0.258824, 0.207843, 0.145098" />
+		</bsdf>
+		<bsdf type="roughConductor" id="HingeBSDF">
+			<roughness value="0.1" />
+			<eta value="1.65746, 0.880369, 0.521229" />
+			<k value="9.22387, 6.26952, 4.837" />
+		</bsdf>
+		<bsdf type="diffuse" id="Pot1BSDF">
+			<albedo value="0.8, 0.8, 0.8" />
+		</bsdf>
+		<bsdf type="roughConductor" id="Pot2BSDF">
+			<roughness value="0.05" />
+			<albedo value="1, 0.481361449, 0.481361449" />
+		</bsdf>
+		<bsdf type="roughDielectric" id="Pot2BSDF_RoughDieletric">
+			<roughness value="0.2" />
+			<int_ior value="1.5" />
+			<ext_Ior value="1.0" />
+		</bsdf>
+		<bsdf type="roughPlastic" id="Pot2BSDF_RoughPlastic">
+			<roughness value="0.05" />
+			<albedo value="1, 1, 1" />
+			<albedo_diffuse value="1.0, 0.48235294118, 0.48235294118" />
+		</bsdf>
+		<bsdf type="roughConductor" id="Pot3BSDF">
+			<roughness value="0.015" />
+			<eta value="1.91, 1.31, 0.82" />
+			<k value="8.05, 6.93, 5.99" />
+		</bsdf>
+		<!-- the original light material (the tall panel of the base scene), emissive 1000 -->
+		<bsdf type="diffuse" id="LightBSDF">
+			<albedo value="0.8, 0.8, 0.8, 1.0" />
+			<emissive value="1000, 1000, 1000" />
+		</bsdf>
+		<!-- M5b: the three emissive materials of the 8 added plates.  The renderer keys the analytic
+		     light list on the material emissive only (never on the instance name), so reusing one
+		     material for several plates is fine and keeps the material table small. -->
+		<bsdf type="diffuse" id="PanelBSDF_A">
+			<albedo value="0.8, 0.8, 0.8, 1.0" />
+			<emissive value="100, 100, 100" />
+		</bsdf>
+		<bsdf type="diffuse" id="PanelBSDF_B">
+			<albedo value="0.8, 0.8, 0.8, 1.0" />
+			<emissive value="160, 160, 160" />
+		</bsdf>
+		<bsdf type="diffuse" id="PanelBSDF_C">
+			<albedo value="0.8, 0.8, 0.8, 1.0" />
+			<emissive value="220, 220, 220" />
+		</bsdf>
+	</bsdfs>
+	<meshes>
+		<mesh type="obj" id="PotLid">
+			<filename value = "../veach-ajar/models/Mesh000.obj" />
+		</mesh>
+		<mesh type="obj" id="Pot">
+			<filename value = "../veach-ajar/models/Mesh009.obj" />
+		</mesh>
+		<mesh type="obj" id="Landscape">
+			<filename value="../veach-ajar/models/Mesh008.obj" />
+		</mesh>
+		<mesh type="obj" id="PictureFrame">
+			<filename value="../veach-ajar/models/Mesh013.obj" />
+		</mesh>
+		<mesh type="obj" id="Floor">
+			<filename value="../veach-ajar/models/Mesh011.obj" />
+		</mesh>
+		<mesh type="obj" id="DoorHandle">
+			<filename value="../veach-ajar/models/Mesh015.obj" />
+		</mesh>
+		<mesh type="obj" id="Hinge_0001">
+			<filename value="../veach-ajar/models/Mesh016.obj" />
+		</mesh>
+		<mesh type="obj" id="Hinge_0002">
+			<filename value="../veach-ajar/models/Mesh012.obj" />
+		</mesh>
+		<mesh type="obj" id="Hinge_0003">
+			<filename value="../veach-ajar/models/Mesh010.obj" />
+		</mesh>
+		<mesh type="obj" id="Door">
+			<filename value="../veach-ajar/models/Mesh006.obj" />
+		</mesh>
+		<mesh type="obj" id="DoorFrame">
+			<filename value="../veach-ajar/models/Mesh005.obj" />
+		</mesh>
+		<mesh type="obj" id="Diffuse_0001">
+			<filename value="../veach-ajar/models/Mesh007.obj" />
+		</mesh>
+		<mesh type="obj" id="Diffuse_0002">
+			<filename value="../veach-ajar/models/Mesh003.obj" />
+		</mesh>
+		<mesh type="obj" id="Diffuse_0003">
+			<filename value="../veach-ajar/models/Mesh002.obj" />
+		</mesh>
+		<mesh type="obj" id="Diffuse_0004">
+			<filename value="../veach-ajar/models/Mesh001.obj" />
+		</mesh>
+		<mesh type="obj" id="Table">
+			<filename value="../veach-ajar/models/Mesh004.obj" />
+		</mesh>
+		<mesh type="obj" id="Diffuse_0005">
+			<filename value="../veach-ajar/models/Mesh014.obj" />
+		</mesh>
+	</meshes>
+	<instances>
+		<!-- geometry: identical to resources/veach-ajar/sceneInfo.xml -->
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Landscape" />
+			<materialRef id = "LandscapeBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "PictureFrame" />
+			<materialRef id = "PictureFrameBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1.8 0 0 2.3 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Floor" />
+			<materialRef id = "FloorBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "DoorHandle" />
+			<materialRef id = "DoorHandleBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Hinge_0001" />
+			<materialRef id = "HingeBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Hinge_0002" />
+			<materialRef id = "HingeBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Hinge_0003" />
+			<materialRef id = "HingeBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Door" />
+			<materialRef id = "DoorBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "DoorFrame" />
+			<materialRef id = "DoorFrameBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Diffuse_0001" />
+			<materialRef id = "DiffuseBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Diffuse_0002" />
+			<materialRef id = "DiffuseBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Diffuse_0003" />
+			<materialRef id = "DiffuseBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Diffuse_0004" />
+			<materialRef id = "DiffuseBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1.8 0 0 2.3 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Diffuse_0005" />
+			<materialRef id = "DiffuseBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
+			</transform>
+			<meshRef id = "Table" />
+			<materialRef id = "TableBSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="-0.0757886 0 -0.0468591 -1.95645 0 0.0891049 0 0.648205 0.0468591 0 -0.0757886 -1.77687 0 0 0 1"/>
+			</transform>
+			<meshRef id = "Pot" />
+			<materialRef id = "Pot1BSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="-0.0757886 0 -0.0468591 -1.95645 0 0.0891049 0 0.648205 0.0468591 0 -0.0757886 -1.77687 0 0 0 1"/>
+			</transform>
+			<meshRef id = "PotLid" />
+			<materialRef id = "Pot1BSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="-0.0891049 0 7.7898e-009 -1.95645 0 0.0891049 0 0.648205 -7.7898e-009 0 -0.0891049 -2.67687 0 0 0 1"/>
+			</transform>
+			<meshRef id = "Pot" />
+			<materialRef id = "Pot2BSDF_RoughPlastic" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="-0.0891049 0 7.7898e-009 -1.95645 0 0.0891049 0 0.648205 -7.7898e-009 0 -0.0891049 -2.67687 0 0 0 1"/>
+			</transform>
+			<meshRef id = "PotLid" />
+			<materialRef id = "Pot2BSDF_RoughPlastic" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="-0.0837611 0 0.0303939 -1.95645 0 0.0891049 0 0.651268 -0.0303939 0 -0.0837611 -3.57687 0 0 0 1"/>
+			</transform>
+			<meshRef id = "Pot" />
+			<materialRef id = "Pot3BSDF" />
+		</instance>
+		<instance>
+			<transform name="to_world">
+				<matrix value="-0.083761 0 0.0303938 -1.95645 0 0.0891049 0 0.651268 -0.0303938 0 -0.083761 -3.57687 0 0 0 1"/>
+			</transform>
+			<meshRef id = "PotLid" />
+			<materialRef id = "Pot3BSDF" />
+		</instance>
+
+		<!-- the original light: 0.6 x 2.75 panel on the back wall (z = -7.59), normal +Z -->
+		<instance id="Light">
+			<transform name="to_world">
+				<matrix value="-0.600445 0 0 -1.2 0 -2.75 -1.42138e-007 2.75 0 0 1.93037 -7.59 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="LightBSDF"/>
+		</instance>
+
+		<!-- ===================== M5b: the 8 added emissive plates =====================
+		     A plane is the unit square (0,0)-(1,1) in XY with normal +Z (Mesh.cpp:95 createPlane(1,1,1)).
+		     The transform convention is the one getMat4FromString() uses (utils.cpp:71): the 16 written
+		     numbers are (m00 m10 m20 m30 | m01 m11 m21 m31 | m02 m12 m22 m32 | m03 m13 m23 m33), i.e.
+		     the first written number is column0.x, the 4th is the world translation x, and the 3rd
+		     triple (a2 a6 a10) is the world direction of the local +Z normal.  All matrices below are
+		     right handed (det > 0), so the geometry winding normal and light.normal agree.
+		-->
+
+		<!-- 1. ceiling, facing down (-Y), 1.4 x 1.4, emissive 100: large, off screen, main ceiling fill
+		     quad x [-0.80, 0.60], y 3.55, z [-4.10, -2.70] -->
+		<instance id="LightCeilingA">
+			<transform name="to_world">
+				<matrix value="0 1.4 0 -0.8 0 0 -1 3.55 -1.4 0 0 -2.7 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_A"/>
+		</instance>
+
+		<!-- 2. ceiling, facing down (-Y), 1.0 x 1.0, emissive 160: far corner fill
+		     quad x [-0.20, 0.80], y 3.55, z [-7.10, -6.10] -->
+		<instance id="LightCeilingB">
+			<transform name="to_world">
+				<matrix value="0 1 0 -0.2 0 0 -1 3.55 -1 0 0 -6.1 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_B"/>
+		</instance>
+
+		<!-- 3. left wall, facing +X, 1.1 x 0.5, emissive 160: above the door, grazing incidence
+		     quad x -2.72, y [2.85, 3.35], z [-5.95, -4.85] -->
+		<instance id="LightWallUpper">
+			<transform name="to_world">
+				<matrix value="0 0 1 -2.72 0 0.5 0 2.85 -1.1 0 0 -4.85 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_B"/>
+		</instance>
+
+		<!-- 4. left wall, facing +X, 0.8 x 0.8, emissive 220: upper right of the frame (picture is at
+		     z [-3.66, -1.66], so this one is clear of it)
+		     quad x -2.72, y [2.20, 3.00], z [-1.20, -0.40] -->
+		<instance id="LightWallNear">
+			<transform name="to_world">
+				<matrix value="0 0 1 -2.72 0 0.8 0 2.2 -0.8 0 0 -0.4 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_C"/>
+		</instance>
+
+		<!-- 5. left wall, facing +X, 1.2 x 0.45, emissive 220: low, just above the floor
+		     quad x -2.72, y [0.075, 0.525], z [-1.60, -0.40] -->
+		<instance id="LightWallLow">
+			<transform name="to_world">
+				<matrix value="0 0 1 -2.72 0 0.45 0 0.075 -1.2 0 0 -0.4 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_C"/>
+		</instance>
+
+		<!-- 6. back wall, facing +Z, 1.6 x 0.8, emissive 100: off screen, far side fill
+		     quad x [0.00, 1.60], y [1.90, 2.70], z -7.5 -->
+		<instance id="LightBack">
+			<transform name="to_world">
+				<matrix value="1.6 0 0 0 0 0.8 0 1.9 0 0 1 -7.5 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_A"/>
+		</instance>
+
+		<!-- 7. floor, facing up (+Y), 0.9 x 0.9, emissive 160: visible bright patch, short distance
+		     quad x [1.15, 2.05], y 0.06, z [-2.05, -1.15] -->
+		<instance id="LightFloor">
+			<transform name="to_world">
+				<matrix value="0 0.9 0 1.15 0 0 1 0.06 0.9 0 0 -2.05 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_B"/>
+		</instance>
+
+		<!-- 8. near wall, facing -Z, 1.0 x 0.6, emissive 100: behind the camera, back fill
+		     quad x [0.70, 1.70], y [2.30, 2.90], z 0.52 -->
+		<instance id="LightNearWall">
+			<transform name="to_world">
+				<matrix value="-1 0 0 1.7 0 0.6 0 2.3 0 0 -1 0.52 0 0 0 1" />
+			</transform>
+			<meshRef id="custom" type="plane" />
+			<materialRef id="PanelBSDF_A"/>
+		</instance>
+	</instances>
+
+	<lights>
+		<useSky value = "false" />
+		<backgroundColor value = "0.0, 0.0, 0.0" />
+
+		<!-- kept exactly as in the base scene; ReSTIR_GI2 does not read <lights> for its analytic area
+		     light list (it auto-collects the emissive instances above), so no per-plate <light> entry is
+		     needed here. -->
+		<light type="area" id="Light">
+			<emissive value = "1.0, 1.0, 1.0" />
+			<intensity value = "1000.0" />
+			<SphericalRectangleSample value="true" />
+			<instanceRef id="Light"/>
+		</light>
+	</lights>
+</scene>

@@ -1,0 +1,296 @@
+#pragma once
+
+#include <common/Shader/shaderStructType.h>
+
+#ifdef __cplusplus
+#include <cstddef>  // offsetof, only needed by the C++ half of this shared header
+#endif
+
+#ifndef FZBRENDERER_RESTIR_GI2_SHADER_IO_H
+#define FZBRENDERER_RESTIR_GI2_SHADER_IO_H
+NAMESPACE_SHADERIO_BEGIN()
+
+// Compute tile size shared by all three compute passes (initial sample + spatial reuse + shading).
+// It is also the side of the groupshared PixelData tile of the spatial pass.
+#define ReSTIR_GI2_GroupSize 16
+
+// M3: length of the precomputed neighbour offset table (R2 low discrepancy sequence, disk clipped,
+// int8 pairs, see ReSTIR_GI2::createNeighborOffsets).  8192 is the size the SIByL reference uses.
+#define ReSTIR_GI2_NeighborOffsetCount 8192
+// Hard cap on <spatialNeighbors>: the spatial pass keeps its gathered candidates in a fixed size
+// array, so the xml value is clamped to this on the C++ side and again in the shader.
+#define ReSTIR_GI2_MaxSpatialNeighbors 8
+
+// ---------------------------------------------------------------------------------------------
+// set 0 bindings.
+// Bindings 0 (textures) and 1 (out image) are declared in feature/PathTracing/shaderio.h
+// (StaticSetBindingPoints_PT::eTextures_PT / eOutImage_PT) and already bound by the path tracing
+// common shader, so the renderer specific slots start at 2.  set 1 only holds the TLAS
+// (DynamicSetBindingPoints_PT::eTlas_PT).  Never write raw numbers in the .slang files.
+// ---------------------------------------------------------------------------------------------
+enum class StaticBindingPoints_ReSTIR_GI2 {
+	eAreaLights = 2,
+	// M5a zero copy ping pong: *one* descriptor array of two PixelData buffers, selected by the push
+	// constant indices inputBufferIndex / outputBufferIndex.  It replaces the old M3 triplet
+	//   ePixelData            (this frame's temporal result)
+	//   ePixelData_lastFrame  (the previous frame's final reservoir, filled by an end of frame copy)
+	//   ePixelData_spatial    (this frame's spatial result, ~147 MB at 1280x720)
+	// The end of frame vkCmdCopyBuffer2 and the third buffer are gone.
+	ePixelData = 3,
+	eVelocityImage,
+	eDebugBuffer,
+	// M3: the int8 neighbour offset table (RWStructuredBuffer<uint>, two int8 pairs per word).
+	eNeighborOffsets,
+	// M5b: light selection histogram (one uint per analytic area light, atomicAdd in evalNEE).  A
+	// debug only channel: <lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM, default off.
+	eLightHistogram,
+};
+
+// ---------------------------------------------------------------------------------------------
+// GI reservoir, field list and order from SPEC section 3.
+//
+// weightSum and W are two different lanes (SPEC 3.1) and must never be the same field:
+//   weightSum = sum_i w_i          (streaming accumulator of this pass, invalidated at pass end)
+//   W         = weightSum / p_hat  (unbiased contribution weight, read by the next pass / frame)
+// M carries the candidate count inside the pass and the confidence across frames (SPEC 3.2).
+// ---------------------------------------------------------------------------------------------
+struct GIReservoir {
+	float3 position;   //  0  x2: second bounce hit position
+	float3 normal;     // 12  n2: shading normal at x2 (used by the Jacobian from M1 on)
+	float3 radiance;   // 24  L_o(x2, -w_i), baked: already contains the second bounce f/p
+	float  weightSum;  // 36  sum_i w_i (streaming lane, NOT W)
+	float  W;          // 40  unbiased contribution weight = weightSum / p_hat(z)
+	float  M;          // 44  candidate count (in pass) / confidence (across frames)
+	uint   age;        // 48
+	uint   RNGState;   // 52  seed that reproduces the canonical sample
+	float  pHat;       // 56  p_hat(z) of the *stored* sample, evaluated at the current receiver
+	                   //     (the FinalizeGIResampling() denominator, SPEC 3.3; never part of w_i)
+	// 60 (the slot that was `padding` in M1).  1 = the second bounce missed all geometry, so the
+	// sample carries the background / sky radiance and its `position` / `normal` are NOT a real
+	// surface point.  Such a sample is a perfectly valid sample for its *own* pixel (the estimator
+	// stays f * W with W = 1 / p_omega, which is what keeps mode 0 and mode 1 comparable), but it
+	// must never be reused: the temporal pass refuses it before computing p_hat_{<-prev} or the
+	// shift Jacobian, because both would be evaluated at a bogus (0, 0, 0) position.  It is still
+	// counted in M by CombineGIReservoirs() (SPEC 3.5), it just never produces a non zero weight.
+	int    isEnvironment;
+};
+CHECK_STRUCT_ALIGNMENT(GIReservoir)
+
+// Per pixel payload written by initialMain and consumed by shadeMain.
+struct PixelData_ReSTIR_GI2 {
+	GIReservoir reservoir;   //   0
+	float3      hitPos;      //  64  x1
+	float3      hitNormal;   //  76  n1
+	float3      outgoing;    //  88  w_o = -primary ray direction
+	float3      emissive;    // 100  material emissive at x1 (camera sees the light)
+	float3      directLight; // 112  one sample NEE to the analytic area lights at x1
+	float3      f;           // 124  integrand f(z) = bsdf(w_o,w_i) * <cos> * z.radiance (SPEC 2.2)
+	float       sourcePdf;   // 136  p_omega of the canonical direction (1 / (2 pi) for M0/M1)
+	int         materialIndex; // 140 -1 = primary ray miss
+	// M1 only: image space frame accumulation (see the <accumulate> switch).  M2 must disable it,
+	// because temporal reservoir reuse plus a sliding average would count history twice (V8).
+	float3      accum;       // 144  sum of the shaded per frame colors
+	uint        sampleCount; // 156  number of frames summed into accum
+	// M3: the (already y flipped) texture coordinates of x1.  initialMain bakes the texture into
+	// payload.material, but the separate spatial pass has no payload, and its p_hat_cur(Y_j) /
+	// f(Y_j) have to use the *textured* material of this pixel as well (otherwise a textured
+	// surface would be re-evaluated with the untextured base albedo).  Appended at the end so the
+	// M2 dump/offset contract in front of it stays untouched.
+	float2      texCoords;   // 160
+};
+CHECK_STRUCT_ALIGNMENT(PixelData_ReSTIR_GI2)
+
+// Analytic area light: a parallelogram (startPos, startPos + edge1 + edge2).
+struct AreaLight_ReSTIR_GI2 {
+	float3 startPos;  //  0
+	float3 edge1;     // 12
+	float3 edge2;     // 24
+	float3 normal;    // 36  taken from the mesh triangle winding, not from the AABB
+	float3 color;     // 48  emissive radiance
+	int    twoSided;  // 60  1 = the mesh had no usable triangle, so |cos| is used instead of cos
+};
+CHECK_STRUCT_ALIGNMENT(AreaLight_ReSTIR_GI2)
+
+// SPEC appendix A2: 64 B per pixel debug readback (text dump, never a PNG).
+// The first four floats are the M1 layout (unchanged, so existing dump parsers keep working); the
+// next four M2 floats are the temporal MIS self check, the next three are the SPEC 3.6 linear HDR
+// color (the shaded estimate *before* the tonemapper, which is what the energy bias test needs:
+// comparing 8-bit tonemapped images introduces a concave mapping error of -18% at 1 spp), and the
+// last four M3 floats are the spatial defensive pairwise MIS self check.
+struct DebugPixel_ReSTIR_GI2 {
+	float W;                //  0
+	float p_source;         //  4  source sampling pdf p_omega, NOT p_hat
+	float M;                //  8
+	float pHat;             // 12  p_hat of the stored (possibly temporally merged) sample
+	float misWeightPrev;    // 16  m_prev of the temporal Talbot merge (0 = no temporal candidate)
+	float misWeightCur;     // 20  m_c = 1 - m_prev (the weight handed to MakeGIReservoir)
+	float pHatCurPrev;      // 24  p_hat(Y_prev) evaluated at the current receiver
+	float jacobianTemporal; // 28  J_t used this frame (1 while <temporalJacobian> is off)
+	float3 linearColor;     // 32  emissive + direct(x1) + f(z) * W (or f(z)/p_source in mode 0), linear
+	                        //     HDR radiance of *this* frame, written by shadeMain before accumulate
+	// M3 spatial merge self check (all written by spatialMain; a pixel without a canonical
+	// candidate keeps the pass through values, i.e. m_c = 1, C = 1, sum m_j = 0).
+	float misWeightSpatial;    // 44  m_c = 1 - sum_j m_j of the defensive pairwise merge
+	float spatialCandidates;   // 48  C = 1 + k, the *candidate count* (never a confidence, SPEC 4.3(2))
+	float spatialMisSum;       // 52  sum_j m_j  (so misWeightSpatial + spatialMisSum must be 1)
+	float weightSum;           // 56  final sum_i w_i; W * pHat == weightSum exactly (SPEC 1 / 3.1)
+	// M4 follow-up: why shiftJacobian() rejected the temporal shift, i.e. the per cause breakdown of
+	// "J_t <= 0".  0 = no rejection (J_t is a valid ratio, or the identity early out fired),
+	// 1 = the previous reservoir was empty (Finalize zeroed position / normal, so n2 = 0),
+	// 2 = signed cosine <= 0 / < 1e-4 (the connection lands on the back side, SPEC 5.4),
+	// 3 = a receiver -> sample distance below 1e-4 (degenerate, SPEC 5.4),
+	// 4 = the ratio was non finite or <= 0 (SPEC 5.4).  It occupies the slot M1 called `padding`, so
+	// the readback size (64 B) and the 17 text columns of the dump are unchanged.
+	float jacobianRejectReason;  // 60
+};
+CHECK_STRUCT_ALIGNMENT(DebugPixel_ReSTIR_GI2)
+
+// Push constant of the raster velocity pass (same shape as the ReSTIR_GI one).
+struct CreateGBufferPushConstant_ReSTIR_GI2 {
+	float4x4  vpMatrix_lastFrame;       //   0
+	float4x4  tansfromMatrix_lastFrame; //  64
+	int       instanceIndex;            // 128
+	int       padding0;                 // 132
+	SceneInfo* sceneInfoAddress;        // 136
+};
+CHECK_STRUCT_ALIGNMENT(CreateGBufferPushConstant_ReSTIR_GI2)
+
+// Push constant of all three compute passes.  Must stay <= 256 B (VkPushConstantRange limit).
+struct ReSTIR_GI2Constant {
+	int mode           = 1;      //  0  0 = f / p_source (no reservoir), 1 = f * W (through reservoir)
+	int frameIndex     = 0;      //  4
+	int maxFrameCount   = 512;   //  8  length of the temporal accumulation window (<maxFrames>):
+	                             //     <= 1 disables temporal reuse and the render() frame cap
+	int spp            = 1;      // 12  M1 always feeds 1 canonical sample per pixel
+	int areaLightCount  = 0;     // 16
+	int debugDump      = 0;      // 20  0/1 boolean switch (int: C++ bool is 1 B, Slang bool is 4 B)
+	int accumulate     = 0;      // 24  0/1 image space frame accumulation (M1 only, see PixelData)
+	int temporalJacobian = 1;    // 28  1 = real shift Jacobian from the previous frame's G-buffer
+	                             //     (M4 default); 0 = J_t = 1 (ReSTIR GI 2021 temporal stage, SPEC A3)
+	SceneInfo* sceneInfoAddress = nullptr; // 32
+	uint2      screenSize       = { 0, 0 }; // 40
+	// M3 spatial reuse.  spatialNeighbors = k of the defensive pairwise MIS (SPEC 4.2), i.e. how many
+	// neighbours one pixel merges per frame; spatialRadius is the pixel radius the offset table was
+	// generated with (informational here, the table itself is pre-scaled on the CPU side);
+	// spatialVisibility != 0 traces the x_v -> x_2 shadow ray required by SPEC V19 / A4.
+	int        spatialNeighbors  = 3;   // 48
+	int        spatialRadius     = 20;  // 52
+	int        spatialVisibility = 1;   // 56
+	// M5a zero copy ping pong: which element of the two element PixelData descriptor array this pass
+	// reads / writes.  0 = H (history), 1 = W (workspace).  The C++ side computes the indices once per
+	// frame in preRender() and assigns the per pass values right before each dispatch (see
+	// ReSTIR_GI2::render()): a shader entry point never derives them itself.
+	int        inputBufferIndex  = 0;   // 60
+	int        outputBufferIndex = 1;   // 64
+	// M5b: 1 = bump lightHistogramBuffer in evalNEE (debug only, default 0 = no atomic at all).
+	// Occupies the slot that used to be padding.
+	int        lightHistogram    = 0;   // 68
+	// M5b: M_cap, the only clamp of the reservoir confidence (SPEC 3.2).  It was the compile time
+	// constant kGIReservoirMCap = 20 until the M_cap matrix experiment needed it at runtime.
+	// Used in exactly two places, both in ReSTIR_GI2.slang:
+	//   * FinalizeGIResampling(): res.M = min(res.M, mCap)          (the exit clamp, SPEC 3.2)
+	//   * the temporal Talbot merge: c_prev = min(M_prev, mCap)     (SPEC 4.2)
+	// Range [1, 512]: M is a float sample count / confidence, exact well past 512; the cap is also the
+	// temporal memory length (~mCap frames), so 512 already spans the whole default <maxFrames> window
+	// and larger values only add lag (the Talbot weight c/(1+c) is within 0.2% of 1 there anyway).
+	int        mCap              = 20;  // 72
+	int        padding5          = 0;   // 76  keeps the block a multiple of 8 B
+	// M5b: seed base for the paired-seed matrix experiment.  Every pass derives its random stream from
+	// xxhash32(pixel, frameIndex + seedBase * 0x9E3779B1u); with the default 0 that term is exactly 0,
+	// so the hash input -- and therefore every sample -- is unchanged.  Any other value shifts the
+	// whole stochastic chain (initial + spatial are both fed from it), which is what makes
+	// "same seedBase across the {20,40,80} x {J_t 0,1} cells" a paired comparison.
+	int        seedBase          = 0;   // 80
+	int        padding6          = 0;   // 84  keeps the block a multiple of 8 B
+	// M5b debug switches (not estimator parameters; both default to the historical behaviour).
+	//   directOnly : 1 = shadeMain drops the GI term (f(z)*W / f/p_source) and initialMain skips the
+	//                second bounce, so the image is emissive + direct(NEE at x1) only.  It exists to
+	//                isolate "the multi area light scene is too dark in direct light" from the GI side.
+	//   lightMask  : bit i = let area light i participate in the NEE light selection.  Implemented
+	//                *unbiasedly*: choose uniformly among the allowed lights and normalise by
+	//                1 / (allowedCount * area), never by masking after a full-range pick.
+	int        directOnly        = 0;   // 88
+	uint       lightMask         = 0xFFFFFFFFu;  // 92  all lights allowed
+};
+CHECK_STRUCT_ALIGNMENT(ReSTIR_GI2Constant)
+
+// The byte offsets above are the contract with Slang (scalar / std430 layout, GLSLForceScalarLayout).
+// These compile time checks are the C++ half of the "write both sides in the same round" rule.
+#ifdef __cplusplus
+static_assert(sizeof(GIReservoir) == 64, "GIReservoir sizeof changed");
+static_assert(offsetof(GIReservoir, position) == 0, "GIReservoir.position");
+static_assert(offsetof(GIReservoir, normal) == 12, "GIReservoir.normal");
+static_assert(offsetof(GIReservoir, radiance) == 24, "GIReservoir.radiance");
+static_assert(offsetof(GIReservoir, weightSum) == 36, "GIReservoir.weightSum");
+static_assert(offsetof(GIReservoir, W) == 40, "GIReservoir.W");
+static_assert(offsetof(GIReservoir, M) == 44, "GIReservoir.M");
+static_assert(offsetof(GIReservoir, age) == 48, "GIReservoir.age");
+static_assert(offsetof(GIReservoir, RNGState) == 52, "GIReservoir.RNGState");
+static_assert(offsetof(GIReservoir, pHat) == 56, "GIReservoir.pHat");
+static_assert(offsetof(GIReservoir, isEnvironment) == 60, "GIReservoir.isEnvironment");
+
+static_assert(sizeof(PixelData_ReSTIR_GI2) == 168, "PixelData_ReSTIR_GI2 sizeof changed");
+static_assert(offsetof(PixelData_ReSTIR_GI2, hitPos) == 64, "PixelData.hitPos");
+static_assert(offsetof(PixelData_ReSTIR_GI2, hitNormal) == 76, "PixelData.hitNormal");
+static_assert(offsetof(PixelData_ReSTIR_GI2, outgoing) == 88, "PixelData.outgoing");
+static_assert(offsetof(PixelData_ReSTIR_GI2, emissive) == 100, "PixelData.emissive");
+static_assert(offsetof(PixelData_ReSTIR_GI2, directLight) == 112, "PixelData.directLight");
+static_assert(offsetof(PixelData_ReSTIR_GI2, f) == 124, "PixelData.f");
+static_assert(offsetof(PixelData_ReSTIR_GI2, sourcePdf) == 136, "PixelData.sourcePdf");
+static_assert(offsetof(PixelData_ReSTIR_GI2, materialIndex) == 140, "PixelData.materialIndex");
+static_assert(offsetof(PixelData_ReSTIR_GI2, accum) == 144, "PixelData.accum");
+static_assert(offsetof(PixelData_ReSTIR_GI2, sampleCount) == 156, "PixelData.sampleCount");
+static_assert(offsetof(PixelData_ReSTIR_GI2, texCoords) == 160, "PixelData.texCoords");
+
+static_assert(sizeof(AreaLight_ReSTIR_GI2) == 64, "AreaLight_ReSTIR_GI2 sizeof changed");
+static_assert(offsetof(AreaLight_ReSTIR_GI2, edge1) == 12, "AreaLight.edge1");
+static_assert(offsetof(AreaLight_ReSTIR_GI2, edge2) == 24, "AreaLight.edge2");
+static_assert(offsetof(AreaLight_ReSTIR_GI2, normal) == 36, "AreaLight.normal");
+static_assert(offsetof(AreaLight_ReSTIR_GI2, color) == 48, "AreaLight.color");
+static_assert(offsetof(AreaLight_ReSTIR_GI2, twoSided) == 60, "AreaLight.twoSided");
+
+static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 64, "DebugPixel_ReSTIR_GI2 sizeof changed");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, p_source) == 4, "DebugPixel.p_source");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, M) == 8, "DebugPixel.M");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, pHat) == 12, "DebugPixel.pHat");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, misWeightPrev) == 16, "DebugPixel.misWeightPrev");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, misWeightCur) == 20, "DebugPixel.misWeightCur");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, pHatCurPrev) == 24, "DebugPixel.pHatCurPrev");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, jacobianTemporal) == 28, "DebugPixel.jacobianTemporal");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, linearColor) == 32, "DebugPixel.linearColor");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, misWeightSpatial) == 44, "DebugPixel.misWeightSpatial");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, spatialCandidates) == 48, "DebugPixel.spatialCandidates");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, spatialMisSum) == 52, "DebugPixel.spatialMisSum");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, weightSum) == 56, "DebugPixel.weightSum");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, jacobianRejectReason) == 60, "DebugPixel.jacobianRejectReason");
+
+static_assert(sizeof(CreateGBufferPushConstant_ReSTIR_GI2) == 144, "GBuffer push constant sizeof changed");
+static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_lastFrame) == 64, "GBuffer pc.tansfromMatrix_lastFrame");
+static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, instanceIndex) == 128, "GBuffer pc.instanceIndex");
+static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, sceneInfoAddress) == 136, "GBuffer pc.sceneInfoAddress");
+
+static_assert(sizeof(ReSTIR_GI2Constant) == 96, "ReSTIR_GI2Constant sizeof changed");
+static_assert(sizeof(ReSTIR_GI2Constant) <= 256, "push constant must stay <= 256 B");
+static_assert(offsetof(ReSTIR_GI2Constant, maxFrameCount) == 8, "pc.maxFrameCount");
+static_assert(offsetof(ReSTIR_GI2Constant, areaLightCount) == 16, "pc.areaLightCount");
+static_assert(offsetof(ReSTIR_GI2Constant, debugDump) == 20, "pc.debugDump");
+static_assert(offsetof(ReSTIR_GI2Constant, accumulate) == 24, "pc.accumulate");
+static_assert(offsetof(ReSTIR_GI2Constant, temporalJacobian) == 28, "pc.temporalJacobian");
+static_assert(offsetof(ReSTIR_GI2Constant, sceneInfoAddress) == 32, "pc.sceneInfoAddress");
+static_assert(offsetof(ReSTIR_GI2Constant, screenSize) == 40, "pc.screenSize");
+static_assert(offsetof(ReSTIR_GI2Constant, spatialNeighbors) == 48, "pc.spatialNeighbors");
+static_assert(offsetof(ReSTIR_GI2Constant, spatialRadius) == 52, "pc.spatialRadius");
+static_assert(offsetof(ReSTIR_GI2Constant, spatialVisibility) == 56, "pc.spatialVisibility");
+static_assert(offsetof(ReSTIR_GI2Constant, inputBufferIndex) == 60, "pc.inputBufferIndex");
+static_assert(offsetof(ReSTIR_GI2Constant, outputBufferIndex) == 64, "pc.outputBufferIndex");
+static_assert(offsetof(ReSTIR_GI2Constant, lightHistogram) == 68, "pc.lightHistogram");
+static_assert(offsetof(ReSTIR_GI2Constant, mCap) == 72, "pc.mCap");
+static_assert(offsetof(ReSTIR_GI2Constant, seedBase) == 80, "pc.seedBase");
+static_assert(offsetof(ReSTIR_GI2Constant, directOnly) == 88, "pc.directOnly");
+static_assert(offsetof(ReSTIR_GI2Constant, lightMask) == 92, "pc.lightMask");
+#endif
+
+NAMESPACE_SHADERIO_END()
+#endif
+
+
