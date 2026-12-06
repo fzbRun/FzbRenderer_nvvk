@@ -299,8 +299,7 @@ shaderio::AreaLight_ReSTIR_GI2 makeAreaLight(const AreaLightSource_ReSTIR_GI2& s
 float calculateJacobian(const glm::vec3& receiverTarget, const glm::vec3& receiverSource,
 						const glm::vec3& samplePos, const glm::vec3& sampleNormal) {
 	// 1) identity shift (SPEC 5.4 / F1): same world point -> exactly 1, before every degenerate guard.
-	if (glm::distance(receiverTarget, receiverSource) <= 1e-5f)
-		return 1.0f;
+	if (glm::distance(receiverTarget, receiverSource) <= 1e-5f) return 1.0f;
 
 	const glm::vec3 vecTarget = receiverTarget - samplePos;
 	const glm::vec3 vecSource = receiverSource - samplePos;
@@ -309,21 +308,19 @@ float calculateJacobian(const glm::vec3& receiverTarget, const glm::vec3& receiv
 
 	// 2) degenerate distances.
 	constexpr float kMinDistance = 1e-4f;
-	if (!(distTarget > kMinDistance) || !(distSource > kMinDistance))
-		return 0.0f;
+	if (!(distTarget > kMinDistance) || !(distSource > kMinDistance)) return 0.0f;
 
 	// 3) the *signed* cosine rejects (SPEC 5.4: a back side connection gives p_hat = 0 => w = 0).
 	const float cosTargetSigned = glm::dot(sampleNormal, vecTarget / distTarget);
 	const float cosSourceSigned = glm::dot(sampleNormal, vecSource / distSource);
-	if (!(cosTargetSigned > 1e-4f) || !(cosSourceSigned > 1e-4f))
-		return 0.0f;
+	if (!(cosTargetSigned > 1e-4f) || !(cosSourceSigned > 1e-4f)) return 0.0f;
 
 	// 4) the ratio, with |cos| (SPEC 5.1/5.2; a no-op after step 3).
 	const float cosTarget = std::fabs(cosTargetSigned);
 	const float cosSource = std::fabs(cosSourceSigned);
 	const float jacobian = (cosTarget * distSource * distSource) / (cosSource * distTarget * distTarget);
-	if (!std::isfinite(jacobian) || !(jacobian > 0.0f))
-		return 0.0f;
+	if (!std::isfinite(jacobian) || !(jacobian > 0.0f)) return 0.0f;
+
 	return jacobian;
 }
 }  // namespace
@@ -333,8 +330,7 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 
 	// The parameter block may come either wrapped in <ReSTIR_GI2> or flat inside <renderer>.
 	pugi::xml_node block = rendererNode.child("ReSTIR_GI2");
-	if (!block)
-		block = rendererNode;
+	if (!block) block = rendererNode;
 
 	// Defaults are valid without any xml node at all.
 	pushConstant.spp        = readXmlInt(block, "spp", 1, 1, 16);
@@ -536,83 +532,7 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 		LOGW("ReSTIR_GI2: saveFrame = %d is beyond the <maxFrames> window (%d), the image is frozen after frame %d\n",
 			saveFrames.back(), maxFrames, maxFrames - 1);
 }
-
-// M4 hard gate (SPEC appendix G.5, appendix A1): three scene independent invariants of the shift
-// Jacobian, checked on the CPU mirror of the shader formula at start-up.
-//   (a) coincident receivers: x1^r == x1^q -> J must be exactly 1 (SPEC 5.3 Tip 5.1 / 5.4 F1).  It is
-//       the only invariant that can be checked on a single receiver pair, and it fails immediately if
-//       the two cosines use different normals or the two distances different points.
-//   (b) A1 discriminating configuration: two coplanar receivers on the same ray from x2 (equal
-//       cosine) with d_r = 2 d_q -> J = (d_q/d_r)^2 = 1/4.  A swapped numerator/denominator (the
-//       "J vs 1/J" trap of SPEC 5.3) or a swapped receiver role shows up as 4 (or 16 for the J^2
-//       misplacement), so this pins the four factors of SPEC 5.2 that no image statistic can pin.
-//   (c) asymmetric configuration: the only one that pins *which receiver each cosine belongs to*.
-//       In (a) the cosines are never evaluated, and in (b) both sides have the same cosine, so a
-//       receiver-role swap is invisible there.  Here the two cosines differ (0.70711 vs 0.5) while
-//       both distances are 1 (the distance ratio cancels), so the correct J is 0.70711 and a swapped
-//       receiver pair gives its reciprocal 1.41421 -- a 2x difference, far outside the tolerance.
-// A failure is a LOGE with the measured value; it never asserts, M4 must not kill the process.
-void ReSTIR_GI2::runJacobianSelfCheck() {
-	constexpr float kTolerance = 1e-4f;
-
-	// (a) x1^r == x1^q at an arbitrary off axis point: distances to x2 and both cosines are non
-	//     trivial, so returning 1 cannot come from a lucky ratio.
-	const glm::vec3 samplePos(0.35f, -0.10f, 2.00f);
-	const glm::vec3 sampleNormal = glm::normalize(glm::vec3(0.20f, 0.10f, -1.0f));
-	const glm::vec3 receiver(0.10f, 0.25f, 0.60f);
-	const float     jacobianIdentity = calculateJacobian(receiver, receiver, samplePos, sampleNormal);
-
-	// (b) x2 at the origin with n2 = +Z; x1^q = (0.30, 0, 0.40) => d_q = 0.5 and cos = 0.8;
-	//     x1^r = 2 x1^q => d_r = 1.0 with the *same* cos, hence J = 0.8 * 0.25 / (0.8 * 1.0) = 0.25.
-	const glm::vec3 samplePosA1(0.0f, 0.0f, 0.0f);
-	const glm::vec3 sampleNormalA1(0.0f, 0.0f, 1.0f);
-	const glm::vec3 receiverSourceA1(0.30f, 0.0f, 0.40f);
-	const glm::vec3 receiverTargetA1 = 2.0f * receiverSourceA1;
-	const float jacobianA1 = calculateJacobian(receiverTargetA1, receiverSourceA1, samplePosA1, sampleNormalA1);
-
-	// (c) x2 at the origin with n2 = +Z, both receivers at distance 1 (so d_q = d_r and the distance
-	//     factors cancel) but at different angles from n2: x1^q at 45 deg (cos_q = 0.70711), x1^r at
-	//     60 deg (cos_r = 0.5).  Correct J = cos_r / cos_q = 0.5 / 0.70711 = 0.70711.
-	//     Swapping the two receivers (the classic role mix-up of SPEC 5.2 / V6) gives 1.41421, using
-	//     cos_q twice gives 1, using cos_r twice gives 1, so only this shape detects the swap.
-	const glm::vec3 samplePosAsym(0.0f, 0.0f, 0.0f);
-	const glm::vec3 sampleNormalAsym(0.0f, 0.0f, 1.0f);
-	const float     angleSource = 0.78539816339744831f;  // 45 deg
-	const float     angleTarget = 1.04719755119659775f;  // 60 deg
-	const glm::vec3 receiverSourceAsym(std::sin(angleSource), 0.0f, std::cos(angleSource));
-	const glm::vec3 receiverTargetAsym(std::sin(angleTarget), 0.0f, std::cos(angleTarget));
-	const float jacobianAsym = calculateJacobian(receiverTargetAsym, receiverSourceAsym, samplePosAsym,
-												 sampleNormalAsym);
-
-	const float identityError = std::fabs(jacobianIdentity - 1.0f);
-	const float a1Error       = std::fabs(jacobianA1 - 0.25f);
-	const float asymError     = std::fabs(jacobianAsym - 0.70710678f);
-
-	bool allPass = true;
-	const auto report = [&allPass](const char* label, const char* spec, float measured, float expected,
-								   float error, float tolerance) {
-		LOGI("ReSTIR_GI2: J self check %s: J = %.9g, expected %.9g, |error| = %.3e (tolerance %.0e) -- %s (%s)\n",
-			label, measured, expected, error, tolerance, (error < tolerance) ? "PASS" : "FAIL", spec);
-		if (!(error < tolerance)) {
-			allPass = false;
-			LOGE("ReSTIR_GI2: J self check %s FAILED: measured J = %.9g vs expected %.9g (|error| = %.3e >= %.0e). "
-				 "Not fatal, but the shift Jacobian of SPEC 5.1/5.2 (receiver roles) or the decision order of "
-				 "SPEC 5.4/5.3 does not hold -- do not trust any J_t number before this is fixed.\n",
-				label, measured, expected, error, tolerance);
-		}
-	};
-	report("(a) coincident receivers", "SPEC 5.3 Tip 5.1 / 5.4 F1", jacobianIdentity, 1.0f, identityError, kTolerance);
-	report("(b) A1 config: coplanar, d_r = 2 d_q, same cosine", "SPEC appendix A1", jacobianA1, 0.25f, a1Error,
-		   kTolerance);
-	// 0.70710678 = cos(60 deg) / cos(45 deg); a swapped (source, target) pair yields 1.41421356.
-	report("(c) asymmetric: cos_r 0.5 / cos_q 0.70711, d_r = d_q", "receiver role / SPEC 5.2", jacobianAsym,
-		   0.70710678f, asymError, kTolerance);
-	if (allPass)
-		LOGI("ReSTIR_GI2: J self check: all 3 configurations PASS\n");
-	else
-		LOGE("ReSTIR_GI2: J self check: FAILED (see the FAIL line(s) above), the start-up Jacobian gate is not met\n");
-}
-
+//--------------------------------------------------------------------------------------------
 void ReSTIR_GI2::init() {
 	runJacobianSelfCheck();
 
@@ -627,7 +547,6 @@ void ReSTIR_GI2::init() {
 
 	Renderer::init();
 }
-
 void ReSTIR_GI2::clean() {
 	areaLightsBuffer.clean();
 	neighborOffsetBuffer.clean();
@@ -647,12 +566,12 @@ void ReSTIR_GI2::clean() {
 	vkDestroyShaderEXT(device, vertexShader_createGBuffer, nullptr);
 	vkDestroyShaderEXT(device, fragmentShader_createGBuffer, nullptr);
 	vkDestroyShaderEXT(device, computeShader_initial, nullptr);
+	vkDestroyShaderEXT(device, computeShader_temporal, nullptr);
 	vkDestroyShaderEXT(device, computeShader_spatial, nullptr);
 	vkDestroyShaderEXT(device, computeShader_shade, nullptr);
 
 	PathTracingRenderer::clean();
 }
-
 void ReSTIR_GI2::uiRender() {
 	bool& UIModified = Application::UIModified;
 
@@ -768,7 +687,6 @@ void ReSTIR_GI2::uiRender() {
 	if (UIModified)
 		requestReset();
 }
-
 void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 	NVVK_CHECK(gBuffers.update(cmd, size));
 	// Every size below comes from the actual G-buffer size, never from a hard coded resolution.
@@ -807,11 +725,14 @@ void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 
 	const VkDeviceSize pixelCount = VkDeviceSize(extent.width) * VkDeviceSize(extent.height);
 
-	// M5a: two buffers instead of three.  H = the previous frame's final reservoir (read by
-	// initialMain, rewritten by spatialMain into this frame's result, read by shadeMain), W = this
-	// frame's temporal result (written by initialMain, read by spatialMain).  The old third buffer
-	// (pixelDataBuffer_spatial) and the end of frame copy that published it are gone: H *is* the
-	// published history, because nothing writes it after shadeMain read it and before the next frame.
+	// M5a: two buffers instead of three.  Frame picture (Phase A, one pass per line):
+	//   initialMain  : H -> W                 (this frame's canonical candidate only)
+	//   temporalMain : W[own] + H -> W[own]   (temporal merge, in place on the own pixel)
+	//   spatialMain  : W -> H                 (final reservoir; also what shadeMain reads)
+	//   shadeMain    : H
+	// The old third buffer (pixelDataBuffer_spatial) and the end of frame copy that published it are
+	// gone: H *is* the published history, because nothing writes it after shadeMain read it and
+	// before the next frame.
 	pixelDataBuffers[kPixelDataHistory].clean();
 	pixelDataBuffers[kPixelDataHistory].init({
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -876,158 +797,9 @@ void ReSTIR_GI2::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
 
 	resetFrame();
 }
-
-// M5a: one line that makes the "the third 147 MB buffer is really gone" claim checkable from the log.
-// It reports what VMA actually handed out for the two live buffers (Buffer::allocMemSize /
-// allocMemTotalSize, i.e. allocation and block size) and the VMA heap usage at this point, and derives
-// the counterfactual three buffer total from the same measured per buffer number.
-void ReSTIR_GI2::logPixelDataMemory(VkExtent2D size) {
-	const VkDeviceSize requested = VkDeviceSize(sizeof(shaderio::PixelData_ReSTIR_GI2)) * VkDeviceSize(size.width) * VkDeviceSize(size.height);
-	const VkDeviceSize historyBytes   = pixelDataBuffers[kPixelDataHistory].allocMemSize;
-	const VkDeviceSize workspaceBytes = pixelDataBuffers[kPixelDataWorkspace].allocMemSize;
-	const VkDeviceSize liveBytes      = historyBytes + workspaceBytes;
-	const double       mib = 1.0 / (1024.0 * 1024.0);
-
-	VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
-	vmaGetHeapBudgets(Application::allocator, budgets);
-
-	// Report the (single, real) device local heap the two buffers live in; on multi heap systems the
-	// largest usage is the one that matters for this renderer.
-	VkDeviceSize heapUsage = 0;
-	VkDeviceSize heapBudget = 0;
-	for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) {
-		if (budgets[i].usage > heapUsage) {
-			heapUsage  = budgets[i].usage;
-			heapBudget = budgets[i].budget;
-		}
-	}
-
-	LOGI("ReSTIR_GI2: M5a pixel data memory at %ux%u: PixelData = %llu B x %llu pixels = %.2f MiB per buffer; "
-		 "live ping pong = 2 buffers (H %llu B + W %llu B = %.2f MiB); pre-M5a layout was 3 buffers = %.2f MiB, "
-		 "so the removed spatial buffer frees %.2f MiB; VMA device heap usage %.2f / %.2f MiB\n",
-		size.width, size.height, (unsigned long long)sizeof(shaderio::PixelData_ReSTIR_GI2),
-		(unsigned long long)(VkDeviceSize(size.width) * VkDeviceSize(size.height)), double(requested) * mib,
-		(unsigned long long)historyBytes, (unsigned long long)workspaceBytes, double(liveBytes) * mib,
-		double(liveBytes) * 1.5 * mib, double(liveBytes) * 0.5 * mib,
-		double(heapUsage) * mib, double(heapBudget) * mib);
-}
-
-//--------------------------------------------------------------------------------------------------
-// Test hook: scripted camera pan (M2 criterion "ghosting", reused by M4).
-//
-// This is NOT a product feature, it only exists so the temporal reprojection can be driven by a
-// fixed, scriptable camera trajectory: the camera slides `cameraPanPixels` pixels per frame along
-// its right vector for the first `cameraPanFrames` frames and then holds still.
-//
-// The offset is a *pure function of the frame index* (no accumulated state), which is what lets
-// createGBuffers() rebuild the previous frame's panned view projection exactly for the velocity
-// pass.  `cameraPanPixels == 0` (the default) returns the zero vector and touches nothing.
-//
-// Conversion pixels -> world: at the focus distance d (the orbit pivot the user rotates around) the
-// view plane is 2 * d * tan(fovY / 2) world units high and spans the whole frame height, so
-//   worldPerPixel = 2 * d * tan(fovY / 2) / screenHeight   [m / px]
-// with fovY the *vertical* field of view in radians (nvutils::CameraManipulator::getRadFov()).
-//--------------------------------------------------------------------------------------------------
-glm::vec3 ReSTIR_GI2::cameraPanWorldOffset(int panFrameIndex) {
-	if (cameraPanPixels == 0 || cameraPanFrames <= 0 || panFrameIndex <= 0)
-		return glm::vec3(0.0f);
-
-	const int panFrame = std::min(panFrameIndex, cameraPanFrames);
-
-	// Camera right in world space: the view matrix is a rigid transform, so the first row/column of
-	// its inverse is the right axis.
-	const glm::vec3 right = glm::normalize(glm::vec3(glm::inverse(cameraPanBaseView)[0]));
-
-	const VkExtent2D extent = gBuffers.getSize();
-	const float screenHeight = float(extent.height != 0 ? extent.height : pushConstant.screenSize.y);
-	if (!(screenHeight > 0.0f))
-		return glm::vec3(0.0f);
-
-	const Scene& scene = Application::sceneResource;
-	const float focusDistance = glm::length(scene.cameraManip->getCenter() - cameraPanBaseEye);
-	const float fovY = scene.cameraManip->getRadFov();
-	if (!(focusDistance > 1e-6f) || !(fovY > 1e-6f))
-		return glm::vec3(0.0f);
-
-	const float worldPerPixel = 2.0f * focusDistance * glm::tan(0.5f * fovY) / screenHeight;
-	if (!(worldPerPixel > 0.0f) || !std::isfinite(worldPerPixel))
-		return glm::vec3(0.0f);
-
-	return right * (float(cameraPanPixels * panFrame) * worldPerPixel);
-}
-
-glm::mat4 ReSTIR_GI2::cameraPanViewProj(int panFrameIndex) {
-	const glm::vec3 offset = cameraPanWorldOffset(panFrameIndex);
-	// Translating the camera by +offset in world space gives view_new = view_old * T(-offset).
-	const glm::mat4 view = cameraPanBaseView * glm::translate(glm::mat4(1.0f), -offset);
-	return cameraPanBaseProj * view;
-}
-
-void ReSTIR_GI2::applyCameraPan(Scene& scene) {
-	// Default: completely inert, not even the base matrices are touched.
-	if (cameraPanPixels == 0)
-		return;
-
-	// Scene::preRender() has just rebuilt sceneInfo from the camera manipulator; that is the
-	// unpanned camera of *this* frame and it is also the base the previous frame's pan is
-	// reconstructed from (see cameraPanViewProj()).
-	cameraPanBaseView = scene.sceneInfo.viewMatrix;
-	cameraPanBaseProj = scene.sceneInfo.projMatrix;
-	cameraPanBaseEye = scene.sceneInfo.cameraPosition;
-
-	const glm::vec3 offset = cameraPanWorldOffset(Application::frameIndex);
-	if (offset == glm::vec3(0.0f))
-		return;
-
-	const glm::mat4 view = cameraPanBaseView * glm::translate(glm::mat4(1.0f), -offset);
-	scene.sceneInfo.viewMatrix = view;
-	scene.sceneInfo.viewInvMatrix = glm::inverse(view);
-	scene.sceneInfo.viewProjMatrix = cameraPanBaseProj * view;
-	scene.sceneInfo.cameraPosition = cameraPanBaseEye + offset;
-
-	// IMPORTANT: Application::sceneResource.cameraManip is deliberately left untouched.
-	// Scene::preRender() derives scene.cameraChange (-> ReSTIR_GI2::resetFrame(), which restarts the
-	// temporal history) by comparing the *manipulator's* view matrix against the previous frame's,
-	// so a programmatic pan must not write it.  The pan is therefore invisible to the change
-	// detector and does not reset frameIndex / the ping pong history buffer / M.
-}
-
-void ReSTIR_GI2::requestReset() {
-	pendingReset = true;
-}
-
-// M5a test hook: scripted resize.  Application::onResize() always forwards <resolution>
-// (renderResolution), so no window / xml action can drive the renderer to a *different* render size,
-// which left the resize path (buffer re-allocation, dispatch extent, history reset) untested.  This
-// hook calls the very same resize() the application calls, once, on the frame named by
-// RESTIR_GI2_RESIZE_AT_FRAME, with the size from RESTIR_GI2_RESIZE_SIZE.  Both unset = no effect at all.
-void ReSTIR_GI2::applyScriptedResize() {
-	if (resizeTestDone || resizeTestFrame < 0 || resizeTestExtent.width == 0 || resizeTestExtent.height == 0)
-		return;
-	if (Application::frameIndex != resizeTestFrame)
-		return;
-
-	resizeTestDone = true;
-	// resize() destroys and recreates the G-buffers, the M5a ping pong pair and the debug buffer, so
-	// the GPU has to be idle: preRender() runs after Application::onPreRender(), but the previous
-	// frame's command buffer may still be executing.
-	vkDeviceWaitIdle(Application::app->getDevice());
-
-	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
-	resize(cmd, resizeTestExtent);
-	Application::app->submitAndWaitTempCmdBuffer(cmd);
-
-	LOGI("ReSTIR_GI2: scripted resize to %ux%u at frame %d (resize() calls resetFrame(): the frame "
-		 "recorded now is frameIndex %d, the first frame at the new size; it is snapshotted as "
-		 "SAVE_FRAME=%d if that entry is still pending)\n",
-		resizeTestExtent.width, resizeTestExtent.height, resizeTestFrame, Application::frameIndex,
-		Application::frameIndex);
-}
-
 void ReSTIR_GI2::preRender() {
 	Scene& scene = Application::sceneResource;
-	if (scene.cameraChange)
-		requestReset();
+	if (scene.cameraChange) requestReset();
 
 	// A dynamic scene closes the temporal window.  The transition (window open -> closed) is the only
 	// frame where a stale history could still be merged, so it goes through the same reset flag.
@@ -1036,8 +808,7 @@ void ReSTIR_GI2::preRender() {
 	// (Application::frameIndex == saveFrame + 1), which the dynamic-scene verification relies on.
 	const bool dynamicScene = scene.periodInstanceCount + scene.randomInstanceCount > 0 || scene.hasDynamicLight;
 	if (dynamicScene) {
-		if (maxFrames > 1)
-			requestReset();
+		if (maxFrames > 1) requestReset();
 		maxFrames = 1;
 	}
 
@@ -1053,8 +824,7 @@ void ReSTIR_GI2::preRender() {
 		// Only log a *real* reset: on the very first frame after start-up Scene::preRender() reports
 		// cameraChange (its reference matrix is empty), and frameIndex is already 0 there.
 		if (previousFrameIndex != 0)
-			LOGI("ReSTIR_GI2: history reset consumed (frameIndex %d -> 0), this frame re-seeds the temporal history\n",
-				previousFrameIndex);
+			LOGI("ReSTIR_GI2: history reset consumed (frameIndex %d -> 0), this frame re-seeds the temporal history\n", previousFrameIndex);
 	}
 
 	// Test hook, after the reset so the pan offset follows the restarted frame index.
@@ -1176,16 +946,14 @@ void ReSTIR_GI2::preRender() {
 		// The vector is sorted and de-duplicated, and frameIndex matches at most one entry, so this is
 		// a single erase per saved frame instead of a scan over the whole list.
 		for (std::vector<int>::iterator it = pendingSaveFrames.begin(); it != pendingSaveFrames.end(); ++it) {
-			if (Application::frameIndex != *it + 1)
-				continue;
+			if (Application::frameIndex != *it + 1) continue;
 
 			const int savedFrame = *it;
 			pendingSaveFrames.erase(it);
 			// A single value keeps the historical file names (existing scripts depend on them); only a
 			// list appends the frame index.
 			char tagBuffer[16] = "";
-			if (usesSaveFrameList())
-				std::snprintf(tagBuffer, sizeof(tagBuffer), "_f%d", savedFrame);
+			if (usesSaveFrameList()) std::snprintf(tagBuffer, sizeof(tagBuffer), "_f%d", savedFrame);
 			const std::string tag = tagBuffer;
 
 			vkDeviceWaitIdle(Application::app->getDevice());
@@ -1232,22 +1000,19 @@ void ReSTIR_GI2::preRender() {
 		}
 	}
 }
-
+void ReSTIR_GI2::updateDataPerFrame(VkCommandBuffer cmd) {}
 void ReSTIR_GI2::render(VkCommandBuffer* cmdPtr) {
 	VkCommandBuffer cmd = cmdPtr[0];
 	NVVK_DBG_SCOPE(cmd);
 
-	if (pixelDataBuffers[kPixelDataHistory].buffer.buffer == VK_NULL_HANDLE ||
-		pixelDataBuffers[kPixelDataWorkspace].buffer.buffer == VK_NULL_HANDLE)
-		return;
+	if (pixelDataBuffers[kPixelDataHistory].buffer.buffer == VK_NULL_HANDLE || pixelDataBuffers[kPixelDataWorkspace].buffer.buffer == VK_NULL_HANDLE) return;
 
 	// M1 leftover F: <maxFrames> now really is a frame budget, exactly like PathTracingRenderer
 	// (PathTracingRenderer.cpp:485) and the reference ReSTIR_GI (ReSTIR_GI.cpp:153).  At the end of
 	// the window the last shaded frame stays on screen instead of accumulating forever, so
 	// SAVE_FRAME must be <= maxFrames - 1 (the constructor warns when it is not).  maxFrames <= 1
 	// means "no window" and keeps rendering (a dynamic scene renders every frame independently).
-	if (pushConstant.frameIndex >= maxFrames && maxFrames > 1)
-		return;
+	if (pushConstant.frameIndex >= maxFrames && maxFrames > 1) return;
 
 	updateDataPerFrame(cmd);
 
@@ -1278,31 +1043,44 @@ void ReSTIR_GI2::render(VkCommandBuffer* cmdPtr) {
 	// M5a zero copy ping pong: H and W are fixed roles (no parity flip), and the mapping index ->
 	// buffer is applied here, once per pass, on the CPU.  The shader only reads
 	// pushConst.inputBufferIndex / outputBufferIndex, it never derives an index itself:
-	//   initialMain : H -> W   (read the previous frame's final reservoir, write this frame's temporal one)
-	//   spatialMain : W -> H   (read this frame's temporal reservoir + the neighbours, write the final one)
-	//   shadeMain   : H        (read the final reservoir; it is also what the next frame's initialMain reads)
+	//   initialMain  : H -> W  (reads H only for the M1 accumulate carry; writes this frame's canonical candidate)
+	//   temporalMain : W[own] + H -> W[own]  (Phase A: in place on the own pixel, H is the reprojection source)
+	//   spatialMain  : W -> H  (read this frame's temporal reservoir + the neighbours, write the final one)
+	//   shadeMain    : H       (read the final reservoir; it is also what the next frame's initialMain reads)
 	// The order matters: initialMain has finished reading H before spatialMain starts writing it, which
-	// is what the COMPUTE -> COMPUTE barrier after initialPass() guarantees.
+	// is what the COMPUTE -> COMPUTE barriers after initialPass() / temporalPass() guarantee.
+	// temporalMain reads its own pixel of W through outputBufferIndex and never touches another
+	// pixel's W, so the in place read-modify-write is race free; the barrier after it is what
+	// publishes the temporally merged W to spatialMain (which does read the neighbours).
 
 	// M5a-2: per pass timing (off by default).  Slot k sits at the pass boundary k: 0 before
 	// initialMain, 1 after it, 2 after spatialMain, 3 after shadeMain.  When the hook is off this is
 	// one bool test per boundary and no query is ever written.
 	const bool timingNow = timingThisFrame();
 
-	// Pass 1: canonical GI sample (primary hit, NEE at x1, uniform hemisphere sample, NEE at x2),
-	//         merged with the reprojected reservoir of the previous frame (temporal reuse).
+	// Pass 1: canonical GI sample (primary hit, NEE at x1, uniform hemisphere sample, NEE at x2).
+	//         Phase A: it only builds the canonical candidate now; the temporal merge moved to Pass 1b.
 	setPassBuffers(historyBufferIndex, workspaceBufferIndex);
 	if (timingNow) timingStamp(cmd, 0);
 	initialPass(cmd);
 	if (timingNow) timingStamp(cmd, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
+	// Pass 1b (Phase A): temporal reuse (M2).  Merges this frame's canonical candidate (W, written by
+	// initialPass) with the reprojected reservoir of the previous frame (H) and writes the result back
+	// to W in place -- only the own pixel of W is read / written, so no cross thread hazard exists.
+	// inputBufferIndex = H (the reprojection source), outputBufferIndex = W (read-modify-write).
+	setPassBuffers(historyBufferIndex, workspaceBufferIndex);
+	temporalPass(cmd);
+	// Publish the temporally merged W to spatialMain, which reads its neighbourhood out of W.
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
 	// Pass 2: spatial reuse (M3).  Reads the temporally merged reservoirs of W (through the groupshared
 	// tile) and writes the final reservoirs to H.  It must be ordered after initialPass: the barrier
 	// above publishes every neighbour's temporally merged reservoir, otherwise a pixel can read a
 	// neighbour that has not been written yet this frame (the symptom is "occasionally the previous
-	// frame's data").  The same barrier is the WAR fence for H: initialMain read H above, spatialMain
-	// overwrites it only afterwards.
+	// frame's data").  The same barrier is the WAR fence for H: initialMain / temporalMain read H
+	// above, spatialMain overwrites it only afterwards.
 	setPassBuffers(workspaceBufferIndex, historyBufferIndex);
 	spatialPass(cmd);
 	if (timingNow) timingStamp(cmd, 2);
@@ -1346,7 +1124,209 @@ void ReSTIR_GI2::render(VkCommandBuffer* cmdPtr) {
 			timingDumpPending = true;
 	}
 }
+//--------------------------------------------------------------------------------------------
+/*
+// M4 hard gate (SPEC appendix G.5, appendix A1): three scene independent invariants of the shift
+// Jacobian, checked on the CPU mirror of the shader formula at start-up.
+//   (a) coincident receivers: x1^r == x1^q -> J must be exactly 1 (SPEC 5.3 Tip 5.1 / 5.4 F1).  It is
+//       the only invariant that can be checked on a single receiver pair, and it fails immediately if
+//       the two cosines use different normals or the two distances different points.
+//   (b) A1 discriminating configuration: two coplanar receivers on the same ray from x2 (equal
+//       cosine) with d_r = 2 d_q -> J = (d_q/d_r)^2 = 1/4.  A swapped numerator/denominator (the
+//       "J vs 1/J" trap of SPEC 5.3) or a swapped receiver role shows up as 4 (or 16 for the J^2
+//       misplacement), so this pins the four factors of SPEC 5.2 that no image statistic can pin.
+//   (c) asymmetric configuration: the only one that pins *which receiver each cosine belongs to*.
+//       In (a) the cosines are never evaluated, and in (b) both sides have the same cosine, so a
+//       receiver-role swap is invisible there.  Here the two cosines differ (0.70711 vs 0.5) while
+//       both distances are 1 (the distance ratio cancels), so the correct J is 0.70711 and a swapped
+//       receiver pair gives its reciprocal 1.41421 -- a 2x difference, far outside the tolerance.
+// A failure is a LOGE with the measured value; it never asserts, M4 must not kill the process.
+*/
+void ReSTIR_GI2::runJacobianSelfCheck() {
+	constexpr float kTolerance = 1e-4f;
 
+	// (a) x1^r == x1^q at an arbitrary off axis point: distances to x2 and both cosines are non
+	//     trivial, so returning 1 cannot come from a lucky ratio.
+	const glm::vec3 samplePos(0.35f, -0.10f, 2.00f);
+	const glm::vec3 sampleNormal = glm::normalize(glm::vec3(0.20f, 0.10f, -1.0f));
+	const glm::vec3 receiver(0.10f, 0.25f, 0.60f);
+	const float     jacobianIdentity = calculateJacobian(receiver, receiver, samplePos, sampleNormal);
+
+	// (b) x2 at the origin with n2 = +Z; x1^q = (0.30, 0, 0.40) => d_q = 0.5 and cos = 0.8;
+	//     x1^r = 2 x1^q => d_r = 1.0 with the *same* cos, hence J = 0.8 * 0.25 / (0.8 * 1.0) = 0.25.
+	const glm::vec3 samplePosA1(0.0f, 0.0f, 0.0f);
+	const glm::vec3 sampleNormalA1(0.0f, 0.0f, 1.0f);
+	const glm::vec3 receiverSourceA1(0.30f, 0.0f, 0.40f);
+	const glm::vec3 receiverTargetA1 = 2.0f * receiverSourceA1;
+	const float jacobianA1 = calculateJacobian(receiverTargetA1, receiverSourceA1, samplePosA1, sampleNormalA1);
+
+	// (c) x2 at the origin with n2 = +Z, both receivers at distance 1 (so d_q = d_r and the distance
+	//     factors cancel) but at different angles from n2: x1^q at 45 deg (cos_q = 0.70711), x1^r at
+	//     60 deg (cos_r = 0.5).  Correct J = cos_r / cos_q = 0.5 / 0.70711 = 0.70711.
+	//     Swapping the two receivers (the classic role mix-up of SPEC 5.2 / V6) gives 1.41421, using
+	//     cos_q twice gives 1, using cos_r twice gives 1, so only this shape detects the swap.
+	const glm::vec3 samplePosAsym(0.0f, 0.0f, 0.0f);
+	const glm::vec3 sampleNormalAsym(0.0f, 0.0f, 1.0f);
+	const float     angleSource = 0.78539816339744831f;  // 45 deg
+	const float     angleTarget = 1.04719755119659775f;  // 60 deg
+	const glm::vec3 receiverSourceAsym(std::sin(angleSource), 0.0f, std::cos(angleSource));
+	const glm::vec3 receiverTargetAsym(std::sin(angleTarget), 0.0f, std::cos(angleTarget));
+	const float jacobianAsym = calculateJacobian(receiverTargetAsym, receiverSourceAsym, samplePosAsym,
+		sampleNormalAsym);
+
+	const float identityError = std::fabs(jacobianIdentity - 1.0f);
+	const float a1Error = std::fabs(jacobianA1 - 0.25f);
+	const float asymError = std::fabs(jacobianAsym - 0.70710678f);
+
+	bool allPass = true;
+	const auto report = [&allPass](const char* label, const char* spec, float measured, float expected,
+		float error, float tolerance) {
+			LOGI("ReSTIR_GI2: J self check %s: J = %.9g, expected %.9g, |error| = %.3e (tolerance %.0e) -- %s (%s)\n",
+				label, measured, expected, error, tolerance, (error < tolerance) ? "PASS" : "FAIL", spec);
+			if (!(error < tolerance)) {
+				allPass = false;
+				LOGE("ReSTIR_GI2: J self check %s FAILED: measured J = %.9g vs expected %.9g (|error| = %.3e >= %.0e). "
+					"Not fatal, but the shift Jacobian of SPEC 5.1/5.2 (receiver roles) or the decision order of "
+					"SPEC 5.4/5.3 does not hold -- do not trust any J_t number before this is fixed.\n",
+					label, measured, expected, error, tolerance);
+			}
+		};
+	report("(a) coincident receivers", "SPEC 5.3 Tip 5.1 / 5.4 F1", jacobianIdentity, 1.0f, identityError, kTolerance);
+	report("(b) A1 config: coplanar, d_r = 2 d_q, same cosine", "SPEC appendix A1", jacobianA1, 0.25f, a1Error,
+		kTolerance);
+	// 0.70710678 = cos(60 deg) / cos(45 deg); a swapped (source, target) pair yields 1.41421356.
+	report("(c) asymmetric: cos_r 0.5 / cos_q 0.70711, d_r = d_q", "receiver role / SPEC 5.2", jacobianAsym,
+		0.70710678f, asymError, kTolerance);
+	if (allPass)
+		LOGI("ReSTIR_GI2: J self check: all 3 configurations PASS\n");
+	else
+		LOGE("ReSTIR_GI2: J self check: FAILED (see the FAIL line(s) above), the start-up Jacobian gate is not met\n");
+}
+
+//--------------------------------------------------------------------------------------------------
+// M5b: light selection observability (<lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM, default off).
+//
+// One uint per analytic area light; evalNEE() bumps entry `lightIndex` right after the uniform light
+// selection (ReSTIR_GI2.slang:414), so the counts say "how often was light i chosen" -- independent of
+// whether that sample was later occluded.  With `rand * areaLightCount` (uniform over lights, not
+// area weighted) a healthy scene has every count within sampling noise of total / areaLightCount, and
+// a light that is never picked shows up as a 0.
+//
+// The buffer is host visible + coherent (a few bytes), so the readback at a <saveFrame> frame is a map
+// plus a memcpy, exactly like the debug buffer.  It is created regardless of the switch and *written*
+// only when the switch is on, so a normal run performs no atomic at all.
+//--------------------------------------------------------------------------------------------------
+void ReSTIR_GI2::createLightHistogramBuffer() {
+	Application::allocator.destroyBuffer(lightHistogramBuffer);
+	lightHistogramLightCount = uint32_t(areaLights.size());
+	lightHistogramCalls = 0;
+
+	// A zero sized storage buffer is invalid, so always reserve one element.
+	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(uint32_t)) * VkDeviceSize(std::max<size_t>(areaLights.size(), 1));
+
+	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+								   .size = bufferSize,
+								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+	VmaAllocationCreateInfo vmaInfo{};
+	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	NVVK_CHECK(Application::allocator.createBuffer(lightHistogramBuffer, bufferInfo, vmaInfo));
+	NVVK_DBG_NAME(lightHistogramBuffer.buffer);
+
+	// Zero it once so the first readback cannot report uninitialised counters.
+	void* mapped = nullptr;
+	if (vmaMapMemory(Application::allocator, lightHistogramBuffer.allocation, &mapped) == VK_SUCCESS && mapped != nullptr) {
+		std::memset(mapped, 0, size_t(bufferSize));
+		vmaUnmapMemory(Application::allocator, lightHistogramBuffer.allocation);
+	}
+
+	LOGI("ReSTIR_GI2: M5b light histogram buffer: %u lights (%llu B, host visible, atomics only when "
+		"<lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM is 1)\n",
+		lightHistogramLightCount, (unsigned long long)bufferSize);
+}
+// M3: the neighbour offset table consumed by spatialMain.
+//
+// Generation: the R2 low discrepancy sequence
+//     R2(i) = (frac(0.5 + i * 0.7548776662), frac(0.5 + i * 0.5698402910))
+// (g = plastic number, alpha_k = 1 / g^k), mapped from [0,1) to [-1,1) and clipped to the unit disk,
+// exactly the construction of SIByL's FillNeighborOffsetBuffer with the difference that this table is
+// scaled by <spatialRadius> instead of a hard coded R = 250 (SPEC/task: the offsets must stay inside
+// the requested pixel radius).  It stops as soon as <count> in-disk samples exist.
+//
+// Storage: int8 pairs, i.e. 2 bytes per offset, and two offsets are packed into one 32 bit word, so
+// the whole 8192 entry table is 16 KiB.  The shader unpacks it in getNeighborOffset()
+// (ReSTIR_GI2.slang).  Duplicates are possible when radius is small (a disk of radius 20 only has
+// ~1250 integer positions), which only re-weights the selection, it does not bias it.
+void ReSTIR_GI2::createNeighborOffsets() {
+	constexpr uint32_t kOffsetCount = ReSTIR_GI2_NeighborOffsetCount;
+	static_assert(kOffsetCount % 2 == 0, "two int8 offsets are packed per 32 bit word");
+
+	const double radius = double(std::clamp(pushConstant.spatialRadius, 1, 127));
+	std::vector<uint8_t> offsets(2 * kOffsetCount);
+
+	uint32_t written = 0;
+	uint32_t index = 0;
+	// Hard stop so a degenerate radius (or an unexpected numerical pathology) can never loop forever.
+	const uint32_t kMaxIterations = 64 * kOffsetCount;
+	while (written < kOffsetCount && index < kMaxIterations) {
+		// double, not float: i * alpha exceeds 6000 for the tail of the sequence and float's 24 bit
+		// mantissa would turn frac() into a coarse quantisation.
+		const double u = std::fmod(0.5 + double(index) * 0.7548776662466927, 1.0);
+		const double v = std::fmod(0.5 + double(index) * 0.5698402909980532, 1.0);
+		++index;
+
+		const double x = 2.0 * u - 1.0;
+		const double y = 2.0 * v - 1.0;
+		if (x * x + y * y > 1.0) continue;  // disk clip
+
+		const int dx = std::clamp(int(std::lround(x * radius)), -127, 127);
+		const int dy = std::clamp(int(std::lround(y * radius)), -127, 127);
+		offsets[2 * written + 0] = uint8_t(int8_t(dx));
+		offsets[2 * written + 1] = uint8_t(int8_t(dy));
+		++written;
+	}
+
+	if (written < kOffsetCount) {
+		// Cannot happen for radius >= 1 (the disk contains the 4 axis neighbours plus the origin),
+		// but the buffer must never be uploaded half initialised.
+		LOGW("ReSTIR_GI2: neighbour offset table filled only %u / %u entries (radius %d), padding with (0,0)\n",
+			written, kOffsetCount, pushConstant.spatialRadius);
+		for (; written < kOffsetCount; ++written) {
+			offsets[2 * written + 0] = 0;
+			offsets[2 * written + 1] = 0;
+		}
+	}
+
+	std::vector<uint32_t> words(kOffsetCount / 2, 0u);
+	for (uint32_t i = 0; i < kOffsetCount / 2; ++i) {
+		// little endian on purpose, the shader reads bits 0..7 = dx of entry 2i, 8..15 = dy of 2i,
+		// 16..23 = dx of 2i+1, 24..31 = dy of 2i+1.
+		words[i] = uint32_t(offsets[4 * i + 0]) | (uint32_t(offsets[4 * i + 1]) << 8) |
+			(uint32_t(offsets[4 * i + 2]) << 16) | (uint32_t(offsets[4 * i + 3]) << 24);
+	}
+
+	neighborOffsetBuffer = FzbRenderer::Buffer("neighborOffsetBuffer_ReSTIR_GI2", false);
+	neighborOffsetBuffer.init({
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = VkDeviceSize(sizeof(uint32_t)) * words.size(),
+		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		});
+	NVVK_CHECK(Application::stagingUploader.appendBuffer(neighborOffsetBuffer.buffer, 0,
+		std::span<const uint32_t>(words)));
+
+	// Log the extent so a mistyped radius is visible without dumping the table.
+	int maxAbsX = 0;
+	int maxAbsY = 0;
+	for (uint32_t i = 0; i < kOffsetCount; ++i) {
+		maxAbsX = std::max(maxAbsX, std::abs(int(int8_t(offsets[2 * i + 0]))));
+		maxAbsY = std::max(maxAbsY, std::abs(int(int8_t(offsets[2 * i + 1]))));
+	}
+	LOGI("ReSTIR_GI2: neighbour offset table = %u offsets (R2 + disk clip), radius %d px, "
+		"int8 pairs in %u words (%llu B), |dx| <= %d, |dy| <= %d\n",
+		kOffsetCount, pushConstant.spatialRadius, (unsigned)words.size(),
+		(unsigned long long)neighborOffsetBuffer.buffer.bufferSize, maxAbsX, maxAbsY);
+}
 void ReSTIR_GI2::createSourceData() {
 	Feature::createGBuffer(true, true, (uint32_t)GBuffers_ReSTIR_GI2::eImgTonemapped);
 
@@ -1374,17 +1354,14 @@ void ReSTIR_GI2::createSourceData() {
 			const InstanceSet& instanceSet = instanceSets[setIndex];
 			for (uint32_t childIndex = 0; childIndex < instanceSet.childInstances.size(); ++childIndex) {
 				const shaderio::Instance& instance = instanceSet.childInstances[childIndex];
-				if (instance.materialIndex >= mainScene.materials.size())
-					continue;
+				if (instance.materialIndex >= mainScene.materials.size()) continue;
 
 				const shaderio::BSDFMaterial& material = mainScene.materials[instance.materialIndex];
-				if (!(luminance(material.emissive) > 0.0f))
-					continue;
+				if (!(luminance(material.emissive) > 0.0f)) continue;
 
 				const shaderio::AABB localAABB = computeLocalMeshAABB(mainScene, instance.meshIndex);
 				const glm::vec3 localSize = glm::vec3(localAABB.maximum) - glm::vec3(localAABB.minimum);
-				if (!(localSize.x > 0.0f) && !(localSize.y > 0.0f) && !(localSize.z > 0.0f))
-					continue;
+				if (!(localSize.x > 0.0f) && !(localSize.y > 0.0f) && !(localSize.z > 0.0f)) continue;
 
 				// The thin axis of the AABB is the normal of the emitting plate.
 				int thinAxis = 0;
@@ -1436,8 +1413,7 @@ void ReSTIR_GI2::createSourceData() {
 						instanceSet.instanceID.c_str());
 				}
 
-				if (source.dynamic)
-					hasDynamicAreaLights = true;
+				if (source.dynamic) hasDynamicAreaLights = true;
 
 				// PeriodMotion sets are moved by Scene::preRender() *after* this point, so start from
 				// the transform that is current right now (their base pose at load time).
@@ -1450,8 +1426,7 @@ void ReSTIR_GI2::createSourceData() {
 	}
 
 	// Required acceptance log line: the number of analytically collected area lights.
-	LOGI("ReSTIR_GI2: areaLightCount = %d (dynamic = %d)\n", (int)areaLights.size(),
-		hasDynamicAreaLights ? 1 : 0);
+	LOGI("ReSTIR_GI2: areaLightCount = %d (dynamic = %d)\n", (int)areaLights.size(), hasDynamicAreaLights ? 1 : 0);
 	if (areaLights.empty()) {
 		LOGW("ReSTIR_GI2: no emissive instance found in any instance container, the analytic area light list is empty\n");
 	}
@@ -1510,269 +1485,6 @@ void ReSTIR_GI2::createSourceData() {
 	sbtGenerator.init(Application::app->getDevice(), ptContext.rtProperties);
 }
 
-// M3: the neighbour offset table consumed by spatialMain.
-//
-// Generation: the R2 low discrepancy sequence
-//     R2(i) = (frac(0.5 + i * 0.7548776662), frac(0.5 + i * 0.5698402910))
-// (g = plastic number, alpha_k = 1 / g^k), mapped from [0,1) to [-1,1) and clipped to the unit disk,
-// exactly the construction of SIByL's FillNeighborOffsetBuffer with the difference that this table is
-// scaled by <spatialRadius> instead of a hard coded R = 250 (SPEC/task: the offsets must stay inside
-// the requested pixel radius).  It stops as soon as <count> in-disk samples exist.
-//
-// Storage: int8 pairs, i.e. 2 bytes per offset, and two offsets are packed into one 32 bit word, so
-// the whole 8192 entry table is 16 KiB.  The shader unpacks it in getNeighborOffset()
-// (ReSTIR_GI2.slang).  Duplicates are possible when radius is small (a disk of radius 20 only has
-// ~1250 integer positions), which only re-weights the selection, it does not bias it.
-void ReSTIR_GI2::createNeighborOffsets() {
-	constexpr uint32_t kOffsetCount = ReSTIR_GI2_NeighborOffsetCount;
-	static_assert(kOffsetCount % 2 == 0, "two int8 offsets are packed per 32 bit word");
-
-	const double radius = double(std::clamp(pushConstant.spatialRadius, 1, 127));
-	std::vector<uint8_t> offsets(2 * kOffsetCount);
-
-	uint32_t written = 0;
-	uint32_t index = 0;
-	// Hard stop so a degenerate radius (or an unexpected numerical pathology) can never loop forever.
-	const uint32_t kMaxIterations = 64 * kOffsetCount;
-	while (written < kOffsetCount && index < kMaxIterations) {
-		// double, not float: i * alpha exceeds 6000 for the tail of the sequence and float's 24 bit
-		// mantissa would turn frac() into a coarse quantisation.
-		const double u = std::fmod(0.5 + double(index) * 0.7548776662466927, 1.0);
-		const double v = std::fmod(0.5 + double(index) * 0.5698402909980532, 1.0);
-		++index;
-
-		const double x = 2.0 * u - 1.0;
-		const double y = 2.0 * v - 1.0;
-		if (x * x + y * y > 1.0)
-			continue;  // disk clip
-
-		const int dx = std::clamp(int(std::lround(x * radius)), -127, 127);
-		const int dy = std::clamp(int(std::lround(y * radius)), -127, 127);
-		offsets[2 * written + 0] = uint8_t(int8_t(dx));
-		offsets[2 * written + 1] = uint8_t(int8_t(dy));
-		++written;
-	}
-
-	if (written < kOffsetCount) {
-		// Cannot happen for radius >= 1 (the disk contains the 4 axis neighbours plus the origin),
-		// but the buffer must never be uploaded half initialised.
-		LOGW("ReSTIR_GI2: neighbour offset table filled only %u / %u entries (radius %d), padding with (0,0)\n",
-			written, kOffsetCount, pushConstant.spatialRadius);
-		for (; written < kOffsetCount; ++written) {
-			offsets[2 * written + 0] = 0;
-			offsets[2 * written + 1] = 0;
-		}
-	}
-
-	std::vector<uint32_t> words(kOffsetCount / 2, 0u);
-	for (uint32_t i = 0; i < kOffsetCount / 2; ++i) {
-		// little endian on purpose, the shader reads bits 0..7 = dx of entry 2i, 8..15 = dy of 2i,
-		// 16..23 = dx of 2i+1, 24..31 = dy of 2i+1.
-		words[i] = uint32_t(offsets[4 * i + 0]) | (uint32_t(offsets[4 * i + 1]) << 8) |
-				   (uint32_t(offsets[4 * i + 2]) << 16) | (uint32_t(offsets[4 * i + 3]) << 24);
-	}
-
-	neighborOffsetBuffer = FzbRenderer::Buffer("neighborOffsetBuffer_ReSTIR_GI2", false);
-	neighborOffsetBuffer.init({
-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = VkDeviceSize(sizeof(uint32_t)) * words.size(),
-		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-	});
-	NVVK_CHECK(Application::stagingUploader.appendBuffer(neighborOffsetBuffer.buffer, 0,
-		std::span<const uint32_t>(words)));
-
-	// Log the extent so a mistyped radius is visible without dumping the table.
-	int maxAbsX = 0;
-	int maxAbsY = 0;
-	for (uint32_t i = 0; i < kOffsetCount; ++i) {
-		maxAbsX = std::max(maxAbsX, std::abs(int(int8_t(offsets[2 * i + 0]))));
-		maxAbsY = std::max(maxAbsY, std::abs(int(int8_t(offsets[2 * i + 1]))));
-	}
-	LOGI("ReSTIR_GI2: neighbour offset table = %u offsets (R2 + disk clip), radius %d px, "
-		 "int8 pairs in %u words (%llu B), |dx| <= %d, |dy| <= %d\n",
-		kOffsetCount, pushConstant.spatialRadius, (unsigned)words.size(),
-		(unsigned long long)neighborOffsetBuffer.buffer.bufferSize, maxAbsX, maxAbsY);
-}
-
-//--------------------------------------------------------------------------------------------------
-// M5b: light selection observability (<lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM, default off).
-//
-// One uint per analytic area light; evalNEE() bumps entry `lightIndex` right after the uniform light
-// selection (ReSTIR_GI2.slang:414), so the counts say "how often was light i chosen" -- independent of
-// whether that sample was later occluded.  With `rand * areaLightCount` (uniform over lights, not
-// area weighted) a healthy scene has every count within sampling noise of total / areaLightCount, and
-// a light that is never picked shows up as a 0.
-//
-// The buffer is host visible + coherent (a few bytes), so the readback at a <saveFrame> frame is a map
-// plus a memcpy, exactly like the debug buffer.  It is created regardless of the switch and *written*
-// only when the switch is on, so a normal run performs no atomic at all.
-//--------------------------------------------------------------------------------------------------
-void ReSTIR_GI2::createLightHistogramBuffer() {
-	Application::allocator.destroyBuffer(lightHistogramBuffer);
-	lightHistogramLightCount = uint32_t(areaLights.size());
-	lightHistogramCalls      = 0;
-
-	// A zero sized storage buffer is invalid, so always reserve one element.
-	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(uint32_t)) * VkDeviceSize(std::max<size_t>(areaLights.size(), 1));
-
-	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-								   .size = bufferSize,
-								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
-	VmaAllocationCreateInfo vmaInfo{};
-	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
-	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
-	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-	NVVK_CHECK(Application::allocator.createBuffer(lightHistogramBuffer, bufferInfo, vmaInfo));
-	NVVK_DBG_NAME(lightHistogramBuffer.buffer);
-
-	// Zero it once so the first readback cannot report uninitialised counters.
-	void* mapped = nullptr;
-	if (vmaMapMemory(Application::allocator, lightHistogramBuffer.allocation, &mapped) == VK_SUCCESS && mapped != nullptr) {
-		std::memset(mapped, 0, size_t(bufferSize));
-		vmaUnmapMemory(Application::allocator, lightHistogramBuffer.allocation);
-	}
-
-	LOGI("ReSTIR_GI2: M5b light histogram buffer: %u lights (%llu B, host visible, atomics only when "
-		 "<lightHistogram> / RESTIR_GI2_LIGHT_HISTOGRAM is 1)\n",
-		lightHistogramLightCount, (unsigned long long)bufferSize);
-}
-
-void ReSTIR_GI2::writeLightHistogram(int dataFrame, const std::string& tag) {
-	if (lightHistogram == 0)
-		return;
-	if (lightHistogramBuffer.buffer == VK_NULL_HANDLE || lightHistogramBuffer.allocation == VK_NULL_HANDLE ||
-		lightHistogramLightCount == 0) {
-		LOGW("ReSTIR_GI2: light histogram requested but there is nothing to report (lights %u); the scene has no "
-			 "emissive instance, so NEE never runs\n",
-			lightHistogramLightCount);
-		return;
-	}
-
-	void* mapped = nullptr;
-	if (vmaMapMemory(Application::allocator, lightHistogramBuffer.allocation, &mapped) != VK_SUCCESS || mapped == nullptr) {
-		LOGE("ReSTIR_GI2: vkMapMemory on the light histogram buffer failed, no histogram written\n");
-		return;
-	}
-	(void)Application::allocator.autoInvalidateBuffer(lightHistogramBuffer);
-
-	const uint32_t*      counts = reinterpret_cast<const uint32_t*>(mapped);
-	std::vector<uint32_t> values(counts, counts + lightHistogramLightCount);
-	vmaUnmapMemory(Application::allocator, lightHistogramBuffer.allocation);
-
-	uint64_t sum = 0;
-	uint32_t minCount = UINT32_MAX;
-	uint32_t maxCount = 0;
-	for (const uint32_t value : values) {
-		sum += value;
-		minCount = std::min(minCount, value);
-		maxCount = std::max(maxCount, value);
-	}
-	lightHistogramCalls = uint32_t(std::min<uint64_t>(sum, UINT32_MAX));
-
-	// The required one line: light histogram (N lights): [c0 c1 ...]  min=.. max=.. max/min=..
-	std::string list;
-	list.reserve(size_t(lightHistogramLightCount) * 8);
-	for (uint32_t i = 0; i < values.size(); ++i) {
-		if (i != 0)
-			list += ' ';
-		list += std::to_string(values[i]);
-	}
-	const double maxOverMin = (minCount > 0) ? double(maxCount) / double(minCount) : 0.0;
-	if (minCount == 0) {
-		LOGW("ReSTIR_GI2: light histogram (frame %d): %u of %u lights were NEVER selected -> uniform light "
-			 "selection is broken (or the light list did not load)\n",
-			dataFrame, (uint32_t)std::count(values.begin(), values.end(), 0u), lightHistogramLightCount);
-		LOGI("ReSTIR_GI2: light histogram (%u lights): [%s]  min=%u  max=%u  max/min=inf  (frame %d, "
-			 "cumulative over %d NEE calls)\n",
-			lightHistogramLightCount, list.c_str(), minCount, maxCount, dataFrame, lightHistogramCalls);
-	} else {
-		LOGI("ReSTIR_GI2: light histogram (%u lights): [%s]  min=%u  max=%u  max/min=%.3f  (frame %d, "
-			 "cumulative over %d NEE calls)\n",
-			lightHistogramLightCount, list.c_str(), minCount, maxCount, maxOverMin, dataFrame, lightHistogramCalls);
-	}
-
-	// A separate file on purpose: the 17 column debug dump format must not change.
-	const std::filesystem::path path = std::filesystem::path(nvutils::getExecutablePath())
-										   .replace_filename("restir_gi2_lighthist" + tag + ".txt");
-	std::ofstream file(path);
-	if (!file.is_open()) {
-		LOGE("ReSTIR_GI2: could not open %s\n", path.string().c_str());
-		return;
-	}
-	file << "# ReSTIR_GI2 light selection histogram (uniform light selection, counted at the selection\n"
-		 << "# point of evalNEE, so this is not visibility weighted)\n";
-	file << "# frame " << dataFrame << "  lights " << lightHistogramLightCount << "  NEE calls "
-		 << lightHistogramCalls << "  min " << minCount << "  max " << maxCount << "  max/min "
-		 << (minCount > 0 ? std::to_string(maxOverMin) : std::string("inf")) << '\n';
-	file << "# index count share\n";
-	for (uint32_t i = 0; i < values.size(); ++i) {
-		const double share = (sum > 0) ? double(values[i]) / double(sum) : 0.0;
-		file << i << ' ' << values[i] << ' ' << share << '\n';
-	}
-	file.close();
-	LOGI("ReSTIR_GI2: wrote %s (%u lights, frame %d)\n", path.string().c_str(), lightHistogramLightCount, dataFrame);
-}
-
-
-
-// Emitters that live in a periodMotion / randomMotion instance set are moved by
-// Scene::preRender() every frame, so their world space quad has to be rebuilt before the frame is
-// recorded (otherwise NEE keeps lighting the room from the load time pose while the emissive plate
-// that the camera sees has already moved away).  Static scenes never enter the loop below, so
-// hasDynamicAreaLights == false costs a single branch.
-void ReSTIR_GI2::updateDynamicAreaLights(VkCommandBuffer cmd) {
-	if (!hasDynamicAreaLights || areaLights.empty())
-		return;
-
-	Scene& scene = Application::sceneResource;
-	bool changed = false;
-
-	for (size_t i = 0; i < areaLights.size() && i < areaLightSources.size(); ++i) {
-		const AreaLightSource_ReSTIR_GI2& source = areaLightSources[i];
-		if (!source.dynamic)
-			continue;
-
-		const std::vector<InstanceSet>& instanceSets = (source.containerIndex == 1) ? scene.periodInstanceSets
-													 : (source.containerIndex == 2) ? scene.randomInstanceSets
-																				 : scene.staticInstanceSets;
-		if (source.setIndex >= instanceSets.size())
-			continue;
-
-		const InstanceSet& instanceSet = instanceSets[source.setIndex];
-		// InstanceSet::transform is the one refreshed for periodMotion (Instance.cpp:151-181); the
-		// child instances keep the load time pose for the other types.
-		const glm::mat4 transform = (instanceSet.type == InstanceType::PeriodMotion
-									 || source.childIndex >= instanceSet.childInstances.size())
-										? instanceSet.transform
-										: instanceSet.childInstances[source.childIndex].transform;
-
-		const shaderio::AreaLight_ReSTIR_GI2 light = makeAreaLight(source, transform);
-		if (std::memcmp(&light, &areaLights[i], sizeof(light)) != 0) {
-			areaLights[i] = light;
-			changed = true;
-		}
-	}
-
-	if (!changed)
-		return;
-
-	// Same pattern as Scene::updateDataPerFrame(): a small transfer stage update of a device buffer.
-	const VkDeviceSize lightBytes = VkDeviceSize(sizeof(shaderio::AreaLight_ReSTIR_GI2)) * VkDeviceSize(areaLights.size());
-	nvvk::cmdBufferMemoryBarrier(cmd, { areaLightsBuffer.buffer.buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-										VK_PIPELINE_STAGE_2_TRANSFER_BIT });
-
-	// vkCmdUpdateBuffer caps one call at 64 KiB; the chunking keeps the code valid for any count.
-	constexpr VkDeviceSize kMaxUpdateSize = 65536;
-	const uint8_t* lightBytesData = reinterpret_cast<const uint8_t*>(areaLights.data());
-	for (VkDeviceSize offset = 0; offset < lightBytes; offset += kMaxUpdateSize) {
-		const VkDeviceSize chunkSize = std::min(kMaxUpdateSize, lightBytes - offset);
-		vkCmdUpdateBuffer(cmd, areaLightsBuffer.buffer.buffer, offset, chunkSize, lightBytesData + offset);
-	}
-
-	nvvk::cmdBufferMemoryBarrier(cmd, { areaLightsBuffer.buffer.buffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-										VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT });
-}
-
 void ReSTIR_GI2::createDescriptorSetLayout() {
 	SCOPED_TIMER(__FUNCTION__);
 	nvvk::DescriptorBindings bindings;
@@ -1791,9 +1503,9 @@ void ReSTIR_GI2::createDescriptorSetLayout() {
 						 .stageFlags = VK_SHADER_STAGE_ALL });
 	bindings.addBinding({ .binding = (uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::ePixelData,
 						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-						 // M5a: H and W in one descriptor array, indexed by the push constant.
-						 .descriptorCount = 2,
-						 .stageFlags = VK_SHADER_STAGE_ALL });
+		// M5a: H and W in one descriptor array, indexed by the push constant.
+		.descriptorCount = 2,
+		.stageFlags = VK_SHADER_STAGE_ALL });
 	bindings.addBinding({ .binding = (uint32_t)shaderio::StaticBindingPoints_ReSTIR_GI2::eVelocityImage,
 						 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 						 .descriptorCount = 1,
@@ -1829,7 +1541,6 @@ void ReSTIR_GI2::createDescriptorSetLayout() {
 
 	LOGI("ReSTIR_GI2: dynamic descriptor layout created\n");
 }
-
 void ReSTIR_GI2::createDescriptorSet() {
 	nvvk::WriteSetContainer write{};
 	if (!Application::sceneResource.textures.empty()) {
@@ -1854,7 +1565,6 @@ void ReSTIR_GI2::createDescriptorSet() {
 
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
 }
-
 void ReSTIR_GI2::createPipelineLayout() {
 	const VkPushConstantRange pushConstantRange{
 		.stageFlags = VK_SHADER_STAGE_ALL,
@@ -1873,7 +1583,6 @@ void ReSTIR_GI2::createPipelineLayout() {
 	NVVK_CHECK(vkCreatePipelineLayout(Application::app->getDevice(), &pipelineLayoutInfo, nullptr, &pipelineLayout));
 	NVVK_DBG_NAME(pipelineLayout);
 }
-
 void ReSTIR_GI2::compileAndCreateShaders() {
 	SCOPED_TIMER(__FUNCTION__);
 
@@ -1923,7 +1632,7 @@ void ReSTIR_GI2::compileAndCreateShaders() {
 	}
 	//--------------------------------------------------------------------------------------
 	{
-		shaderSource = shaderPath / "ReSTIR_GI2.slang";
+		shaderSource = shaderPath / "ReSTIR_GI2_initial.slang";
 		shaderCode = FzbRenderer::compileSlangShader(shaderSource, {});
 
 		vkDestroyShaderEXT(device, computeShader_initial, nullptr);
@@ -1936,7 +1645,25 @@ void ReSTIR_GI2::compileAndCreateShaders() {
 		NVVK_DBG_NAME(computeShader_initial);
 	}
 	{
-		// M3: spatial reuse, a third entry point of the same module.
+		// Phase A: temporal reuse, a compilation unit of its own (one entry point per file).  It sits
+		// between initialMain and spatialMain and rewrites W[this pixel] in place.
+		shaderSource = shaderPath / "ReSTIR_GI2_temporal.slang";
+		shaderCode = FzbRenderer::compileSlangShader(shaderSource, {});
+
+		vkDestroyShaderEXT(device, computeShader_temporal, nullptr);
+		shaderInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		shaderInfo.nextStage = 0;
+		shaderInfo.pName = "temporalMain";
+		shaderInfo.codeSize = shaderCode.codeSize;
+		shaderInfo.pCode = shaderCode.pCode;
+		vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &computeShader_temporal);
+		NVVK_DBG_NAME(computeShader_temporal);
+	}
+	{
+		// M3: spatial reuse, now a compilation unit of its own (one entry point per file).
+		shaderSource = shaderPath / "ReSTIR_GI2_spatial.slang";
+		shaderCode = FzbRenderer::compileSlangShader(shaderSource, {});
+
 		vkDestroyShaderEXT(device, computeShader_spatial, nullptr);
 		shaderInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		shaderInfo.nextStage = 0;
@@ -1947,6 +1674,9 @@ void ReSTIR_GI2::compileAndCreateShaders() {
 		NVVK_DBG_NAME(computeShader_spatial);
 	}
 	{
+		shaderSource = shaderPath / "ReSTIR_GI2_shade.slang";
+		shaderCode = FzbRenderer::compileSlangShader(shaderSource, {});
+
 		vkDestroyShaderEXT(device, computeShader_shade, nullptr);
 		shaderInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		shaderInfo.nextStage = 0;
@@ -1958,124 +1688,12 @@ void ReSTIR_GI2::compileAndCreateShaders() {
 	}
 }
 
-void ReSTIR_GI2::updateDataPerFrame(VkCommandBuffer cmd) {}
-
-void ReSTIR_GI2::pushConstants(VkCommandBuffer cmd, const void* data, uint32_t size) {
-	pushInfo.pValues = data;
-	pushInfo.size = size;
-	vkCmdPushConstants2(cmd, &pushInfo);
-}
-
-void ReSTIR_GI2::createGBuffers(VkCommandBuffer cmd) {
-	NVVK_DBG_SCOPE(cmd);
-
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, staticDescPack.getSetPtr(), 0, nullptr);
-
-	uint32_t numColorAttachments = (uint32_t)GBuffers_ReSTIR_GI2::eImgRendered;
-	std::vector<VkRenderingAttachmentInfo> colorAttachments(numColorAttachments);
-	for (uint32_t i = 0; i < numColorAttachments; ++i) {
-		nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getColorImage(i), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL });
-
-		colorAttachments[i] = DEFAULT_VkRenderingAttachmentInfo;
-		colorAttachments[i].clearValue = { .color = {0, 0, 0, 1.0f} };
-		colorAttachments[i].imageView = gBuffers.getColorImageView(i);
-	}
-
-	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getDepthImage(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS} });
-	VkRenderingAttachmentInfo depthAttachment = DEFAULT_VkRenderingAttachmentInfo;
-	depthAttachment.imageView = gBuffers.getDepthImageView();
-	depthAttachment.clearValue = { .depthStencil = DEFAULT_VkClearDepthStencilValue };
-
-	VkRenderingInfo renderingInfo = DEFAULT_VkRenderingInfo;
-	renderingInfo.renderArea = DEFAULT_VkRect2D(gBuffers.getSize());
-	renderingInfo.colorAttachmentCount = colorAttachments.size();
-	renderingInfo.pColorAttachments = colorAttachments.data();
-	renderingInfo.pDepthAttachment = &depthAttachment;
-
-	vkCmdBeginRendering(cmd, &renderingInfo);
-
-	graphicsDynamicPipeline = nvvk::GraphicsPipelineState();
-	graphicsDynamicPipeline.rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT;
-	graphicsDynamicPipeline.depthStencilState.stencilTestEnable = VK_FALSE;
-	graphicsDynamicPipeline.cmdApplyAllStates(cmd);
-	graphicsDynamicPipeline.cmdSetViewportAndScissor(cmd, Application::app->getViewportSize());
-
-	VkColorComponentFlags writeMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-	VkBool32 blendEnable = VK_FALSE;
-	for (uint32_t i = 0; i < numColorAttachments; ++i) {
-		vkCmdSetColorWriteMaskEXT(cmd, i, 1, &writeMask);
-		vkCmdSetColorBlendEnableEXT(cmd, i, 1, &blendEnable);
-	}
-
-	vkCmdSetDepthTestEnable(cmd, VK_TRUE);
-	graphicsDynamicPipeline.cmdBindShaders(cmd, { .vertex = vertexShader_createGBuffer, .fragment = fragmentShader_createGBuffer });
-
-	vkCmdSetVertexInputEXT(cmd, 0, nullptr, 0, nullptr);
-
-	createGBuffersPushConstant.vpMatrix_lastFrame =
-		Application::sceneResource.cameraInfo_lastFrame.projMatrix * Application::sceneResource.cameraInfo_lastFrame.viewMatrix;
-	// The scripted camera pan (test hook) never writes cameraManip, so the manipulator's own
-	// last-frame matrices are the *unpanned* camera.  Scene::preRender() copies sceneInfo (which
-	// still carries the pan of the previous frame) into cameraInfo_lastFrame, so the line above is in
-	// fact already right in the steady state; rebuilding it from the frame index anyway keeps the
-	// velocity pass independent of that implicit behaviour, and makes it right on the first frame
-	// after a history reset (there Scene copies the un-panned manipulator camera instead).
-	if (cameraPanPixels != 0)
-		createGBuffersPushConstant.vpMatrix_lastFrame = cameraPanViewProj(Application::frameIndex - 1);
-	createGBuffersPushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
-	for (size_t i = 0; i < Application::sceneResource.instances.size(); ++i) {
-		createGBuffersPushConstant.instanceIndex = int(i);
-
-		const FzbRenderer::InstanceSet* instanceSet = nullptr;
-		if (Application::sceneResource.periodInstanceIndexToInstanceSetIndex.count(i)) {
-			uint32_t instanceSetIndex = Application::sceneResource.periodInstanceIndexToInstanceSetIndex[i];
-			instanceSet = &Application::sceneResource.periodInstanceSets[instanceSetIndex];
-		}
-		else if (Application::sceneResource.staticInstanceIndexToInstanceSetIndex.count(i)) {
-			uint32_t instanceSetIndex = Application::sceneResource.staticInstanceIndexToInstanceSetIndex[i];
-			instanceSet = &Application::sceneResource.staticInstanceSets[instanceSetIndex];
-		}
-		createGBuffersPushConstant.tansfromMatrix_lastFrame =
-			instanceSet ? instanceSet->transform_lastTime : Application::sceneResource.instances[i].transform;
-		pushConstants(cmd, &createGBuffersPushConstant, sizeof(shaderio::CreateGBufferPushConstant_ReSTIR_GI2));
-
-		uint32_t meshIndex = Application::sceneResource.instances[i].meshIndex;
-		const shaderio::Mesh& mesh = Application::sceneResource.meshes[meshIndex];
-		const shaderio::TriangleMesh& triMesh = mesh.triMesh;
-
-		uint32_t bufferIndex = Application::sceneResource.getMeshBufferIndex(meshIndex);
-		const nvvk::Buffer& v = Application::sceneResource.bDatas[bufferIndex];
-
-		vkCmdBindIndexBuffer(cmd, v.buffer, triMesh.indices.offset, VkIndexType(mesh.indexType));
-		vkCmdDrawIndexed(cmd, triMesh.indices.count, 1, 0, 0, 0);
-	}
-	vkCmdEndRendering(cmd);
-
-	for (uint32_t i = 0; i < numColorAttachments; ++i)
-		nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getColorImage(i), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL });
-	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getDepthImage(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS} });
-}
-
-// M5a: the single place where a pass learns which ping pong element it reads / writes.  Called right
-// before each dispatch in render(); the values come from the per-frame roles (historyBufferIndex /
-// workspaceBufferIndex), never from a shader side derivation and never from the frame parity.
-void ReSTIR_GI2::setPassBuffers(int inputIndex, int outputIndex) {
-	// Both indices address the two element descriptor array of ePixelData (see resize()); anything else
-	// would be an out of bounds descriptor access.
-	if (inputIndex != kPixelDataHistory && inputIndex != kPixelDataWorkspace)
-		inputIndex = kPixelDataHistory;
-	if (outputIndex != kPixelDataHistory && outputIndex != kPixelDataWorkspace)
-		outputIndex = kPixelDataHistory;
-	pushConstant.inputBufferIndex  = inputIndex;
-	pushConstant.outputBufferIndex = outputIndex;
-}
-
 //--------------------------------------------------------------------------------------------------
 // M5a-2: per pass timing (performance harness, default off -- see ReSTIR_GI2.h).
 //
-// Shape: 4 timestamps per recorded frame, written around the three GI compute dispatches:
+// Shape: 4 timestamps per recorded frame, written around the four GI compute dispatches:
 //   slot 0 before initialMain, 1 after it, 2 after spatialMain, 3 after shadeMain.
-//   initial = t1-t0, spatial = t2-t1 (includes the barrier between the passes), shade = t3-t2,
+//   initial = t1-t0, spatial = t2-t1 (temporalMain + the barriers between the passes), shade = t3-t2,
 //   total   = t3-t0 = the sum of the three (so the reported shares add up to 100%).
 // The batch is one shot: kTimingWarmupFrames frames are recorded but not measured (P-state / cache
 // warm up), the next kTimingSampleFrames are measured, then preRender() reads the pool back, logs one
@@ -2083,8 +1701,7 @@ void ReSTIR_GI2::setPassBuffers(int inputIndex, int outputIndex) {
 // stamp is one bool test.
 //--------------------------------------------------------------------------------------------------
 void ReSTIR_GI2::createTimingQueryPool() {
-	if (gpuTiming == 0 || timingDone || timingPool != VK_NULL_HANDLE || timingActive)
-		return;
+	if (gpuTiming == 0 || timingDone || timingPool != VK_NULL_HANDLE || timingActive) return;
 
 	// M5a-2 requirement: check the timestamp support *before* creating anything.  Note that Vulkan has
 	// no `limits.timestampValidBits` field: device side it is `limits.timestampComputeAndGraphics`
@@ -2102,30 +1719,27 @@ void ReSTIR_GI2::createTimingQueryPool() {
 		vkGetPhysicalDeviceQueueFamilyProperties(Application::app->getPhysicalDevice(), &familyCount, nullptr);
 		std::vector<VkQueueFamilyProperties> families(familyCount);
 		vkGetPhysicalDeviceQueueFamilyProperties(Application::app->getPhysicalDevice(), &familyCount, families.data());
-		if (queueFamily < familyCount)
-			familyValidBits = families[queueFamily].timestampValidBits;
+		if (queueFamily < familyCount) familyValidBits = families[queueFamily].timestampValidBits;
 	}
 
 	timingPeriodNs = double(props.limits.timestampPeriod);
-	const bool timestampsUsable = (props.limits.timestampComputeAndGraphics != VK_FALSE) && familyValidBits > 0 &&
-								  timingPeriodNs > 0.0;
+	const bool timestampsUsable = (props.limits.timestampComputeAndGraphics != VK_FALSE) && familyValidBits > 0 && timingPeriodNs > 0.0;
 	timingCpuFallback = !timestampsUsable;
-	timingActive      = true;
-	timingFrame       = 0;
+	timingActive = true;
+	timingFrame = 0;
 	timingTicks.assign(size_t(kTimingFrameCount) * kTimingSlotsPerFrame, 0);
 	timingCpuMs.assign(size_t(kTimingFrameCount) * kTimingSlotsPerFrame, 0.0);
 
 	LOGI("ReSTIR_GI2: M5a-2 timing: timestampComputeAndGraphics = %u, timestampPeriod = %.3f ns, "
-		 "compute queue family %u timestampValidBits = %u -> %s\n",
+		"compute queue family %u timestampValidBits = %u -> %s\n",
 		uint32_t(props.limits.timestampComputeAndGraphics), timingPeriodNs, queueFamily, familyValidBits,
 		timingCpuFallback ? "CPU fallback (recording time, NOT GPU time)" : "VK_QUERY_TYPE_TIMESTAMP");
 
-	if (timingCpuFallback)
-		return;
+	if (timingCpuFallback) return;
 
 	VkQueryPoolCreateInfo poolInfo{
-		.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-		.queryType  = VK_QUERY_TYPE_TIMESTAMP,
+		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+		.queryType = VK_QUERY_TYPE_TIMESTAMP,
 		.queryCount = uint32_t(size_t(kTimingFrameCount) * kTimingSlotsPerFrame),
 	};
 	NVVK_CHECK(vkCreateQueryPool(Application::app->getDevice(), &poolInfo, nullptr, &timingPool));
@@ -2133,29 +1747,168 @@ void ReSTIR_GI2::createTimingQueryPool() {
 	LOGI("ReSTIR_GI2: M5a-2 timing: %d warmup + %d measured frames, 4 timestamps/frame (%zu queries)\n",
 		kTimingWarmupFrames, kTimingSampleFrames, size_t(kTimingFrameCount) * kTimingSlotsPerFrame);
 }
+//--------------------------------------------------------------------------------------------
+void ReSTIR_GI2::createDebugBuffer(VkExtent2D size) {
+	Application::allocator.destroyBuffer(debugBuffer);
+	// M4: the fresh memory is undefined, so it belongs to no frame until a compute pass writes it.
+	debugBufferFrame = -1;
 
-// Called from render() at the four pass boundaries.  GPU mode: vkCmdWriteTimestamp2 (the reported
-// span ends when the preceding compute work reached the end of the compute stage).  CPU fallback:
-// the span measures the *recording* cost of the pass, which is why the log says so explicitly.
-void ReSTIR_GI2::timingStamp(VkCommandBuffer cmd, int slot) {
-	if (timingCpuFallback) {
-		const auto now = std::chrono::steady_clock::now();
-		if (slot > 0) {
-			timingCpuMs[size_t(timingFrame) * kTimingSlotsPerFrame + size_t(slot - 1)] =
-				std::chrono::duration<double, std::milli>(now - timingCpuPoint).count();
-		}
-		timingCpuPoint = now;
+	const VkDeviceSize bufferSize = VkDeviceSize(size.width) * VkDeviceSize(size.height) * sizeof(shaderio::DebugPixel_ReSTIR_GI2);
+	if (bufferSize == 0)
 		return;
-	}
-	vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, timingPool,
-		uint32_t(size_t(timingFrame) * kTimingSlotsPerFrame + size_t(slot)));
-}
 
+	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+								   .size = bufferSize,
+								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+	VmaAllocationCreateInfo vmaInfo{};
+	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	NVVK_CHECK(Application::allocator.createBuffer(debugBuffer, bufferInfo, vmaInfo));
+	NVVK_DBG_NAME(debugBuffer.buffer);
+}
+// M5a: one line that makes the "the third 147 MB buffer is really gone" claim checkable from the log.
+// It reports what VMA actually handed out for the two live buffers (Buffer::allocMemSize /
+// allocMemTotalSize, i.e. allocation and block size) and the VMA heap usage at this point, and derives
+// the counterfactual three buffer total from the same measured per buffer number.
+void ReSTIR_GI2::logPixelDataMemory(VkExtent2D size) {
+	const VkDeviceSize requested = VkDeviceSize(sizeof(shaderio::PixelData_ReSTIR_GI2)) * VkDeviceSize(size.width) * VkDeviceSize(size.height);
+	const VkDeviceSize historyBytes = pixelDataBuffers[kPixelDataHistory].allocMemSize;
+	const VkDeviceSize workspaceBytes = pixelDataBuffers[kPixelDataWorkspace].allocMemSize;
+	const VkDeviceSize liveBytes = historyBytes + workspaceBytes;
+	const double       mib = 1.0 / (1024.0 * 1024.0);
+
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+	vmaGetHeapBudgets(Application::allocator, budgets);
+
+	// Report the (single, real) device local heap the two buffers live in; on multi heap systems the
+	// largest usage is the one that matters for this renderer.
+	VkDeviceSize heapUsage = 0;
+	VkDeviceSize heapBudget = 0;
+	for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) {
+		if (budgets[i].usage > heapUsage) {
+			heapUsage = budgets[i].usage;
+			heapBudget = budgets[i].budget;
+		}
+	}
+
+	LOGI("ReSTIR_GI2: M5a pixel data memory at %ux%u: PixelData = %llu B x %llu pixels = %.2f MiB per buffer; "
+		"live ping pong = 2 buffers (H %llu B + W %llu B = %.2f MiB); pre-M5a layout was 3 buffers = %.2f MiB, "
+		"so the removed spatial buffer frees %.2f MiB; VMA device heap usage %.2f / %.2f MiB\n",
+		size.width, size.height, (unsigned long long)sizeof(shaderio::PixelData_ReSTIR_GI2),
+		(unsigned long long)(VkDeviceSize(size.width) * VkDeviceSize(size.height)), double(requested) * mib,
+		(unsigned long long)historyBytes, (unsigned long long)workspaceBytes, double(liveBytes) * mib,
+		double(liveBytes) * 1.5 * mib, double(liveBytes) * 0.5 * mib,
+		double(heapUsage) * mib, double(heapBudget) * mib);
+}
+//--------------------------------------------------------------------------------------------
+void ReSTIR_GI2::requestReset() {
+	pendingReset = true;
+}
+//--------------------------------------------------------------------------------------------------
+// Test hook: scripted camera pan (M2 criterion "ghosting", reused by M4).
+//
+// This is NOT a product feature, it only exists so the temporal reprojection can be driven by a
+// fixed, scriptable camera trajectory: the camera slides `cameraPanPixels` pixels per frame along
+// its right vector for the first `cameraPanFrames` frames and then holds still.
+//
+// The offset is a *pure function of the frame index* (no accumulated state), which is what lets
+// createGBuffers() rebuild the previous frame's panned view projection exactly for the velocity
+// pass.  `cameraPanPixels == 0` (the default) returns the zero vector and touches nothing.
+//
+// Conversion pixels -> world: at the focus distance d (the orbit pivot the user rotates around) the
+// view plane is 2 * d * tan(fovY / 2) world units high and spans the whole frame height, so
+//   worldPerPixel = 2 * d * tan(fovY / 2) / screenHeight   [m / px]
+// with fovY the *vertical* field of view in radians (nvutils::CameraManipulator::getRadFov()).
+//--------------------------------------------------------------------------------------------------
+glm::vec3 ReSTIR_GI2::cameraPanWorldOffset(int panFrameIndex) {
+	if (cameraPanPixels == 0 || cameraPanFrames <= 0 || panFrameIndex <= 0) return glm::vec3(0.0f);
+
+	const int panFrame = std::min(panFrameIndex, cameraPanFrames);
+
+	// Camera right in world space: the view matrix is a rigid transform, so the first row/column of
+	// its inverse is the right axis.
+	const glm::vec3 right = glm::normalize(glm::vec3(glm::inverse(cameraPanBaseView)[0]));
+
+	const VkExtent2D extent = gBuffers.getSize();
+	const float screenHeight = float(extent.height != 0 ? extent.height : pushConstant.screenSize.y);
+	if (!(screenHeight > 0.0f))
+		return glm::vec3(0.0f);
+
+	const Scene& scene = Application::sceneResource;
+	const float focusDistance = glm::length(scene.cameraManip->getCenter() - cameraPanBaseEye);
+	const float fovY = scene.cameraManip->getRadFov();
+	if (!(focusDistance > 1e-6f) || !(fovY > 1e-6f))
+		return glm::vec3(0.0f);
+
+	const float worldPerPixel = 2.0f * focusDistance * glm::tan(0.5f * fovY) / screenHeight;
+	if (!(worldPerPixel > 0.0f) || !std::isfinite(worldPerPixel))
+		return glm::vec3(0.0f);
+
+	return right * (float(cameraPanPixels * panFrame) * worldPerPixel);
+}
+glm::mat4 ReSTIR_GI2::cameraPanViewProj(int panFrameIndex) {
+	const glm::vec3 offset = cameraPanWorldOffset(panFrameIndex);
+	// Translating the camera by +offset in world space gives view_new = view_old * T(-offset).
+	const glm::mat4 view = cameraPanBaseView * glm::translate(glm::mat4(1.0f), -offset);
+	return cameraPanBaseProj * view;
+}
+void ReSTIR_GI2::applyCameraPan(Scene& scene) {
+	// Default: completely inert, not even the base matrices are touched.
+	if (cameraPanPixels == 0) return;
+
+	// Scene::preRender() has just rebuilt sceneInfo from the camera manipulator; that is the
+	// unpanned camera of *this* frame and it is also the base the previous frame's pan is
+	// reconstructed from (see cameraPanViewProj()).
+	cameraPanBaseView = scene.sceneInfo.viewMatrix;
+	cameraPanBaseProj = scene.sceneInfo.projMatrix;
+	cameraPanBaseEye = scene.sceneInfo.cameraPosition;
+
+	const glm::vec3 offset = cameraPanWorldOffset(Application::frameIndex);
+	if (offset == glm::vec3(0.0f)) return;
+
+	const glm::mat4 view = cameraPanBaseView * glm::translate(glm::mat4(1.0f), -offset);
+	scene.sceneInfo.viewMatrix = view;
+	scene.sceneInfo.viewInvMatrix = glm::inverse(view);
+	scene.sceneInfo.viewProjMatrix = cameraPanBaseProj * view;
+	scene.sceneInfo.cameraPosition = cameraPanBaseEye + offset;
+
+	// IMPORTANT: Application::sceneResource.cameraManip is deliberately left untouched.
+	// Scene::preRender() derives scene.cameraChange (-> ReSTIR_GI2::resetFrame(), which restarts the
+	// temporal history) by comparing the *manipulator's* view matrix against the previous frame's,
+	// so a programmatic pan must not write it.  The pan is therefore invisible to the change
+	// detector and does not reset frameIndex / the ping pong history buffer / M.
+}
+// M5a test hook: scripted resize.  Application::onResize() always forwards <resolution>
+// (renderResolution), so no window / xml action can drive the renderer to a *different* render size,
+// which left the resize path (buffer re-allocation, dispatch extent, history reset) untested.  This
+// hook calls the very same resize() the application calls, once, on the frame named by
+// RESTIR_GI2_RESIZE_AT_FRAME, with the size from RESTIR_GI2_RESIZE_SIZE.  Both unset = no effect at all.
+void ReSTIR_GI2::applyScriptedResize() {
+	if (resizeTestDone || resizeTestFrame < 0 || resizeTestExtent.width == 0 || resizeTestExtent.height == 0) return;
+	if (Application::frameIndex != resizeTestFrame) return;
+
+	resizeTestDone = true;
+	// resize() destroys and recreates the G-buffers, the M5a ping pong pair and the debug buffer, so
+	// the GPU has to be idle: preRender() runs after Application::onPreRender(), but the previous
+	// frame's command buffer may still be executing.
+	vkDeviceWaitIdle(Application::app->getDevice());
+
+	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
+	resize(cmd, resizeTestExtent);
+	Application::app->submitAndWaitTempCmdBuffer(cmd);
+
+	LOGI("ReSTIR_GI2: scripted resize to %ux%u at frame %d (resize() calls resetFrame(): the frame "
+		"recorded now is frameIndex %d, the first frame at the new size; it is snapshotted as "
+		"SAVE_FRAME=%d if that entry is still pending)\n",
+		resizeTestExtent.width, resizeTestExtent.height, resizeTestFrame, Application::frameIndex,
+		Application::frameIndex);
+}
 void ReSTIR_GI2::collectTimingResults() {
 	constexpr int kPasses = 3;
-	const char*   passName[kPasses] = {
-		"initial (canonical + temporal merge)",
-		"spatial (k neighbours + pairwise MIS)",
+	const char* passName[kPasses] = {
+		"initial (canonical sample)",
+		"spatial (temporal merge + k neighbours + pairwise MIS)",
 		"shade (f(z) * W -> outImage)",
 	};
 
@@ -2171,7 +1924,7 @@ void ReSTIR_GI2::collectTimingResults() {
 		if (result != VK_SUCCESS) {
 			LOGE("ReSTIR_GI2: M5a-2 timing: vkGetQueryPoolResults failed (%d), no timing table\n", int(result));
 			timingActive = false;
-			timingDone   = true;
+			timingDone = true;
 			if (timingPool != VK_NULL_HANDLE) {
 				vkDestroyQueryPool(Application::app->getDevice(), timingPool, nullptr);
 				timingPool = VK_NULL_HANDLE;
@@ -2182,11 +1935,12 @@ void ReSTIR_GI2::collectTimingResults() {
 			const size_t base = size_t(kTimingWarmupFrames + f) * kTimingSlotsPerFrame;
 			for (int p = 0; p < kPasses; ++p) {
 				const uint64_t begin = timingTicks[base + size_t(p)];
-				const uint64_t end   = timingTicks[base + size_t(p) + 1];
+				const uint64_t end = timingTicks[base + size_t(p) + 1];
 				passNs[p].push_back(double(end > begin ? end - begin : 0u) * timingPeriodNs);
 			}
 		}
-	} else {
+	}
+	else {
 		for (int f = 0; f < kTimingSampleFrames; ++f) {
 			const size_t base = size_t(kTimingWarmupFrames + f) * kTimingSlotsPerFrame;
 			for (int p = 0; p < kPasses; ++p)
@@ -2201,7 +1955,7 @@ void ReSTIR_GI2::collectTimingResults() {
 		std::sort(sorted.begin(), sorted.end());
 		const size_t n = sorted.size();
 		return (n % 2u != 0u) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
-	};
+		};
 
 	// Per frame total and per frame share, so the reported numbers are shares (comparable across
 	// sessions) rather than absolute ms (the GPU clock is not locked during a run).
@@ -2225,12 +1979,12 @@ void ReSTIR_GI2::collectTimingResults() {
 	}
 	for (int p = 0; p < kPasses; ++p) {
 		shareMedian[p] = median(share[p]);
-		nsMedian[p]    = median(passNs[p]);
+		nsMedian[p] = median(passNs[p]);
 	}
 	const double totalMedian = median(totals);
 
 	const char* mode = timingCpuFallback ? "CPU fallback: recording time, not GPU time"
-										 : "GPU timestamps, share of the GI compute chain";
+		: "GPU timestamps, share of the GI compute chain";
 	LOGI("ReSTIR_GI2: M5a-2 per pass timing over %d frames (%s; warmup %d frames dropped):\n",
 		kTimingSampleFrames, mode, kTimingWarmupFrames);
 	for (int p = 0; p < kPasses; ++p) {
@@ -2240,77 +1994,150 @@ void ReSTIR_GI2::collectTimingResults() {
 	LOGI("ReSTIR_GI2: M5a-2   %-38s %5.1f%% (the three shares sum to 100%%)   median total %.0f us\n",
 		"total = sum of the 3 passes", 100.0, totalMedian / 1000.0);
 	LOGI("ReSTIR_GI2: M5a-2 note: compare the *shares*, not the us column (the GPU clock is not locked "
-		 "between runs); the timing hook ran once and is now off\n");
+		"between runs); the timing hook ran once and is now off\n");
 
 	timingActive = false;
-	timingDone   = true;
+	timingDone = true;
 	if (timingPool != VK_NULL_HANDLE) {
 		vkDestroyQueryPool(Application::app->getDevice(), timingPool, nullptr);
 		timingPool = VK_NULL_HANDLE;
 	}
 }
 
-void ReSTIR_GI2::initialPass(VkCommandBuffer cmd) {
-	NVVK_DBG_SCOPE(cmd);
-
-	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_initial);
-	pushConstants(cmd, &pushConstant, sizeof(shaderio::ReSTIR_GI2Constant));
-
-	VkExtent2D groupSize = nvvk::getGroupCounts(gBuffers.getSize(), VkExtent2D{ ReSTIR_GI2_GroupSize, ReSTIR_GI2_GroupSize });
-	vkCmdDispatch(cmd, groupSize.width, groupSize.height, 1);
-}
-
-void ReSTIR_GI2::spatialPass(VkCommandBuffer cmd) {
-	NVVK_DBG_SCOPE(cmd);
-
-	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_spatial);
-	pushConstants(cmd, &pushConstant, sizeof(shaderio::ReSTIR_GI2Constant));
-
-	// Same 16x16 tiling as initialMain: it is what makes the groupshared neighbour tile of
-	// spatialMain line up with the thread group.
-	VkExtent2D groupSize = nvvk::getGroupCounts(gBuffers.getSize(), VkExtent2D{ ReSTIR_GI2_GroupSize, ReSTIR_GI2_GroupSize });
-	vkCmdDispatch(cmd, groupSize.width, groupSize.height, 1);
-}
-
-void ReSTIR_GI2::shadePass(VkCommandBuffer cmd) {
-	NVVK_DBG_SCOPE(cmd);
-
-	// M5a: remember exactly which buffer shadeMain is about to shade.  The debug dump (written one
-	// frame later, when the hook fires) has to describe *this* buffer; writeDebugDump() checks it, so
-	// a dump can never silently report the workspace / the previous frame's buffer.
-	debugShadeInputIndex  = pushConstant.inputBufferIndex;
-	debugShadeInputBuffer = pixelDataBufferAt(debugShadeInputIndex).buffer.buffer;
-
-	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_shade);
-	pushConstants(cmd, &pushConstant, sizeof(shaderio::ReSTIR_GI2Constant));
-
-	VkExtent2D groupSize = nvvk::getGroupCounts(gBuffers.getSize(), VkExtent2D{ ReSTIR_GI2_GroupSize, ReSTIR_GI2_GroupSize });
-	vkCmdDispatch(cmd, groupSize.width, groupSize.height, 1);
-}
-
-void ReSTIR_GI2::createDebugBuffer(VkExtent2D size) {
-	Application::allocator.destroyBuffer(debugBuffer);
-	// M4: the fresh memory is undefined, so it belongs to no frame until a compute pass writes it.
-	debugBufferFrame = -1;
-
-	const VkDeviceSize bufferSize = VkDeviceSize(size.width) * VkDeviceSize(size.height) * sizeof(shaderio::DebugPixel_ReSTIR_GI2);
-	if (bufferSize == 0)
+// Emitters that live in a periodMotion / randomMotion instance set are moved by
+// Scene::preRender() every frame, so their world space quad has to be rebuilt before the frame is
+// recorded (otherwise NEE keeps lighting the room from the load time pose while the emissive plate
+// that the camera sees has already moved away).  Static scenes never enter the loop below, so
+// hasDynamicAreaLights == false costs a single branch.
+void ReSTIR_GI2::updateDynamicAreaLights(VkCommandBuffer cmd) {
+	if (!hasDynamicAreaLights || areaLights.empty())
 		return;
 
-	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-								   .size = bufferSize,
-								   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
-	VmaAllocationCreateInfo vmaInfo{};
-	vmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
-	vmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
-	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-	NVVK_CHECK(Application::allocator.createBuffer(debugBuffer, bufferInfo, vmaInfo));
-	NVVK_DBG_NAME(debugBuffer.buffer);
+	Scene& scene = Application::sceneResource;
+	bool changed = false;
+
+	for (size_t i = 0; i < areaLights.size() && i < areaLightSources.size(); ++i) {
+		const AreaLightSource_ReSTIR_GI2& source = areaLightSources[i];
+		if (!source.dynamic)
+			continue;
+
+		const std::vector<InstanceSet>& instanceSets = (source.containerIndex == 1) ? scene.periodInstanceSets
+			: (source.containerIndex == 2) ? scene.randomInstanceSets
+			: scene.staticInstanceSets;
+		if (source.setIndex >= instanceSets.size())
+			continue;
+
+		const InstanceSet& instanceSet = instanceSets[source.setIndex];
+		// InstanceSet::transform is the one refreshed for periodMotion (Instance.cpp:151-181); the
+		// child instances keep the load time pose for the other types.
+		const glm::mat4 transform = (instanceSet.type == InstanceType::PeriodMotion
+			|| source.childIndex >= instanceSet.childInstances.size())
+			? instanceSet.transform
+			: instanceSet.childInstances[source.childIndex].transform;
+
+		const shaderio::AreaLight_ReSTIR_GI2 light = makeAreaLight(source, transform);
+		if (std::memcmp(&light, &areaLights[i], sizeof(light)) != 0) {
+			areaLights[i] = light;
+			changed = true;
+		}
+	}
+
+	if (!changed)
+		return;
+
+	// Same pattern as Scene::updateDataPerFrame(): a small transfer stage update of a device buffer.
+	const VkDeviceSize lightBytes = VkDeviceSize(sizeof(shaderio::AreaLight_ReSTIR_GI2)) * VkDeviceSize(areaLights.size());
+	nvvk::cmdBufferMemoryBarrier(cmd, { areaLightsBuffer.buffer.buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+										VK_PIPELINE_STAGE_2_TRANSFER_BIT });
+
+	// vkCmdUpdateBuffer caps one call at 64 KiB; the chunking keeps the code valid for any count.
+	constexpr VkDeviceSize kMaxUpdateSize = 65536;
+	const uint8_t* lightBytesData = reinterpret_cast<const uint8_t*>(areaLights.data());
+	for (VkDeviceSize offset = 0; offset < lightBytes; offset += kMaxUpdateSize) {
+		const VkDeviceSize chunkSize = std::min(kMaxUpdateSize, lightBytes - offset);
+		vkCmdUpdateBuffer(cmd, areaLightsBuffer.buffer.buffer, offset, chunkSize, lightBytesData + offset);
+	}
+
+	nvvk::cmdBufferMemoryBarrier(cmd, { areaLightsBuffer.buffer.buffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+										VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT });
 }
 
+void ReSTIR_GI2::writeLightHistogram(int dataFrame, const std::string& tag) {
+	if (lightHistogram == 0)
+		return;
+	if (lightHistogramBuffer.buffer == VK_NULL_HANDLE || lightHistogramBuffer.allocation == VK_NULL_HANDLE ||
+		lightHistogramLightCount == 0) {
+		LOGW("ReSTIR_GI2: light histogram requested but there is nothing to report (lights %u); the scene has no "
+			"emissive instance, so NEE never runs\n",
+			lightHistogramLightCount);
+		return;
+	}
+
+	void* mapped = nullptr;
+	if (vmaMapMemory(Application::allocator, lightHistogramBuffer.allocation, &mapped) != VK_SUCCESS || mapped == nullptr) {
+		LOGE("ReSTIR_GI2: vkMapMemory on the light histogram buffer failed, no histogram written\n");
+		return;
+	}
+	(void)Application::allocator.autoInvalidateBuffer(lightHistogramBuffer);
+
+	const uint32_t* counts = reinterpret_cast<const uint32_t*>(mapped);
+	std::vector<uint32_t> values(counts, counts + lightHistogramLightCount);
+	vmaUnmapMemory(Application::allocator, lightHistogramBuffer.allocation);
+
+	uint64_t sum = 0;
+	uint32_t minCount = UINT32_MAX;
+	uint32_t maxCount = 0;
+	for (const uint32_t value : values) {
+		sum += value;
+		minCount = std::min(minCount, value);
+		maxCount = std::max(maxCount, value);
+	}
+	lightHistogramCalls = uint32_t(std::min<uint64_t>(sum, UINT32_MAX));
+
+	// The required one line: light histogram (N lights): [c0 c1 ...]  min=.. max=.. max/min=..
+	std::string list;
+	list.reserve(size_t(lightHistogramLightCount) * 8);
+	for (uint32_t i = 0; i < values.size(); ++i) {
+		if (i != 0)
+			list += ' ';
+		list += std::to_string(values[i]);
+	}
+	const double maxOverMin = (minCount > 0) ? double(maxCount) / double(minCount) : 0.0;
+	if (minCount == 0) {
+		LOGW("ReSTIR_GI2: light histogram (frame %d): %u of %u lights were NEVER selected -> uniform light "
+			"selection is broken (or the light list did not load)\n",
+			dataFrame, (uint32_t)std::count(values.begin(), values.end(), 0u), lightHistogramLightCount);
+		LOGI("ReSTIR_GI2: light histogram (%u lights): [%s]  min=%u  max=%u  max/min=inf  (frame %d, "
+			"cumulative over %d NEE calls)\n",
+			lightHistogramLightCount, list.c_str(), minCount, maxCount, dataFrame, lightHistogramCalls);
+	}
+	else {
+		LOGI("ReSTIR_GI2: light histogram (%u lights): [%s]  min=%u  max=%u  max/min=%.3f  (frame %d, "
+			"cumulative over %d NEE calls)\n",
+			lightHistogramLightCount, list.c_str(), minCount, maxCount, maxOverMin, dataFrame, lightHistogramCalls);
+	}
+
+	// A separate file on purpose: the 17 column debug dump format must not change.
+	const std::filesystem::path path = std::filesystem::path(nvutils::getExecutablePath())
+		.replace_filename("restir_gi2_lighthist" + tag + ".txt");
+	std::ofstream file(path);
+	if (!file.is_open()) {
+		LOGE("ReSTIR_GI2: could not open %s\n", path.string().c_str());
+		return;
+	}
+	file << "# ReSTIR_GI2 light selection histogram (uniform light selection, counted at the selection\n"
+		<< "# point of evalNEE, so this is not visibility weighted)\n";
+	file << "# frame " << dataFrame << "  lights " << lightHistogramLightCount << "  NEE calls "
+		<< lightHistogramCalls << "  min " << minCount << "  max " << maxCount << "  max/min "
+		<< (minCount > 0 ? std::to_string(maxOverMin) : std::string("inf")) << '\n';
+	file << "# index count share\n";
+	for (uint32_t i = 0; i < values.size(); ++i) {
+		const double share = (sum > 0) ? double(values[i]) / double(sum) : 0.0;
+		file << i << ' ' << values[i] << ' ' << share << '\n';
+	}
+	file.close();
+	LOGI("ReSTIR_GI2: wrote %s (%u lights, frame %d)\n", path.string().c_str(), lightHistogramLightCount, dataFrame);
+}
 void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 	const VkExtent2D extent = gBuffers.getSize();
 	if (debugBuffer.buffer == VK_NULL_HANDLE || debugBuffer.allocation == VK_NULL_HANDLE) {
@@ -2327,11 +2154,11 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 	// previous frame's data, so the dump is refused instead of written.
 	const int      shadeInputIndex = debugShadeInputIndex;
 	const VkBuffer shadeInputBuffer = (shadeInputIndex == kPixelDataHistory || shadeInputIndex == kPixelDataWorkspace)
-										  ? pixelDataBufferAt(shadeInputIndex).buffer.buffer
-										  : VK_NULL_HANDLE;
+		? pixelDataBufferAt(shadeInputIndex).buffer.buffer
+		: VK_NULL_HANDLE;
 	if (debugShadeInputBuffer == VK_NULL_HANDLE || shadeInputBuffer != debugShadeInputBuffer) {
 		LOGE("ReSTIR_GI2: refusing the debug dump of frame %d: dump buffer (%s) does not match the shade "
-			 "input (idx %d); the debug buffer describes a different ping pong buffer than shadeMain read\n",
+			"input (idx %d); the debug buffer describes a different ping pong buffer than shadeMain read\n",
 			dataFrame,
 			debugShadeInputBuffer == pixelDataBuffers[kPixelDataWorkspace].buffer.buffer ? "workspace W" : "unknown",
 			shadeInputIndex);
@@ -2354,7 +2181,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 
 	// `tag` is empty for the historical single value name; a <saveFrame> list adds _f<N>.
 	std::filesystem::path path = std::filesystem::path(nvutils::getExecutablePath())
-									 .replace_filename("restir_gi2_debug" + tag + ".txt");
+		.replace_filename("restir_gi2_debug" + tag + ".txt");
 	std::ofstream file(path);
 	if (!file.is_open()) {
 		LOGE("ReSTIR_GI2: could not open %s\n", path.string().c_str());
@@ -2451,9 +2278,10 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			LOGI("ReSTIR_GI2: m_prev self check (M at the cap %d, static camera, J_t off): expected %.9g, m_c %.9g\n",
 				mCap, expected, 1.0 - expected);
 		}
-	} else if (dataFrame > 0 && pushConstant.mode != 0 && pushConstant.maxFrameCount > 1 && pushConstant.directOnly == 0) {
+	}
+	else if (dataFrame > 0 && pushConstant.mode != 0 && pushConstant.maxFrameCount > 1 && pushConstant.directOnly == 0) {
 		LOGW("ReSTIR_GI2: frame %d: not a single grid point merged a temporal candidate, the reprojection "
-			 "failed everywhere (check the velocity image / the previous frame buffer)\n",
+			"failed everywhere (check the velocity image / the previous frame buffer)\n",
 			dataFrame);
 	}
 
@@ -2469,15 +2297,15 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			spatialMergedCount, gridPointCount, candidateCountMax, spatialMisWeightMin,
 			double(spatialMisWeightSum / double(spatialMergedCount)), spatialMisWeightMax);
 		LOGI("ReSTIR_GI2: spatial self check: max |m_c + sum m_j - 1| = %.3e (0 unless the m_c clamp acted), "
-			 "max |W*pHat - weightSum| / weightSum = %.3e\n",
+			"max |W*pHat - weightSum| / weightSum = %.3e\n",
 			double(spatialUnitErrorMax), double(weightSumErrorMax));
-	} else if (pushConstant.spatialNeighbors > 0 && pushConstant.mode != 0 && pushConstant.directOnly == 0) {
+	}
+	else if (pushConstant.spatialNeighbors > 0 && pushConstant.mode != 0 && pushConstant.directOnly == 0) {
 		LOGW("ReSTIR_GI2: frame %d: not a single grid point merged a spatial neighbour (spatialNeighbors = %d, "
-			 "radius = %d); check the G-buffer validity thresholds / the offset table\n",
+			"radius = %d); check the G-buffer validity thresholds / the offset table\n",
 			dataFrame, pushConstant.spatialNeighbors, pushConstant.spatialRadius);
 	}
 }
-
 // M4 (SPEC G.5 / 5.5): distribution of the temporal shift Jacobian over the debug grid of the saved
 // frame.  A static camera and a static scene make J_t == 1 on every pixel (the reprojected receiver is
 // the same world point, so shiftJacobian() takes its identity early out), which means the M4
@@ -2520,7 +2348,7 @@ void ReSTIR_GI2::logJacobianStatistics(int dataFrame) {
 	uint32_t rejectDistance = 0;     // 3: a receiver -> sample distance below 1e-4
 	uint32_t rejectNonFinite = 0;    // 4: ratio non finite or <= 0
 	uint32_t rejectUnclassified = 0; // J_t <= 0 without a code: must stay 0, otherwise the shader and
-	                                 // this reader disagree about the struct layout
+	// this reader disagree about the struct layout
 	uint32_t nonFiniteCount = 0;     // J_t itself non finite (only from a stale / uninitialised buffer)
 	double   jacobianSum = 0.0;
 	float    jacobianMin = 1e30f;
@@ -2542,11 +2370,11 @@ void ReSTIR_GI2::logJacobianStatistics(int dataFrame) {
 			if (!(jacobian > 0.0f)) {
 				++nonPositiveCount;
 				switch (int(debugPixel.jacobianRejectReason + 0.5f)) {
-					case 1: ++rejectEmptyPrev; break;
-					case 2: ++rejectBackside; break;
-					case 3: ++rejectDistance; break;
-					case 4: ++rejectNonFinite; break;
-					default: ++rejectUnclassified; break;
+				case 1: ++rejectEmptyPrev; break;
+				case 2: ++rejectBackside; break;
+				case 3: ++rejectDistance; break;
+				case 4: ++rejectNonFinite; break;
+				default: ++rejectUnclassified; break;
 				}
 			}
 		}
@@ -2557,9 +2385,9 @@ void ReSTIR_GI2::logJacobianStatistics(int dataFrame) {
 		return;
 	const double offUnityPercent = 100.0 * double(offUnityCount) / double(gridPointCount);
 	LOGI("ReSTIR_GI2: J_t at frame %d over %u grid points: min %.9g  mean %.9g  max %.9g  "
-		 "|J_t - 1| > 1e-3: %u (%.2f%%)  J_t <= 0: %u [empty previous sample %u, back side %u, "
-		 "degenerate distance %u, non finite ratio %u, unclassified %u]  non finite J_t: %u  "
-		 "[temporalJacobian = %d, pan %d px/frame for %d frames]\n",
+		"|J_t - 1| > 1e-3: %u (%.2f%%)  J_t <= 0: %u [empty previous sample %u, back side %u, "
+		"degenerate distance %u, non finite ratio %u, unclassified %u]  non finite J_t: %u  "
+		"[temporalJacobian = %d, pan %d px/frame for %d frames]\n",
 		dataFrame, gridPointCount, double(jacobianMin), jacobianSum / double(gridPointCount),
 		double(jacobianMax), offUnityCount, offUnityPercent, nonPositiveCount, rejectEmptyPrev, rejectBackside,
 		rejectDistance, rejectNonFinite, rejectUnclassified, nonFiniteCount, pushConstant.temporalJacobian,
@@ -2569,21 +2397,20 @@ void ReSTIR_GI2::logJacobianStatistics(int dataFrame) {
 		// Not an error: a static camera really is the identity shift.  Stated explicitly so this line
 		// cannot be read as "J_t was exercised" when it was not.
 		LOGW("ReSTIR_GI2: frame %d: J_t == 1 on every grid point -- the temporal shift was the identity "
-			 "(static camera / the camera pan is over). Run with a panning camera to exercise the real Jacobian\n",
+			"(static camera / the camera pan is over). Run with a panning camera to exercise the real Jacobian\n",
 			dataFrame);
 	}
 }
-
 void ReSTIR_GI2::writeSnapshot(int frameNumber, const std::string& tag) {
 	// `tag` is empty for the historical single value name restir_gi2_snapshot.png; a <saveFrame> list
 	// appends _f<N> so several frames of one run do not overwrite each other.
 	std::filesystem::path path = std::filesystem::path(nvutils::getExecutablePath())
-									 .replace_filename("restir_gi2_snapshot" + tag + ".png");
+		.replace_filename("restir_gi2_snapshot" + tag + ".png");
 	Application::app->saveImageToFile(gBuffers.getColorImage((uint32_t)GBuffers_ReSTIR_GI2::eImgTonemapped),
 		gBuffers.getSize(), path.string());
 	LOGI("ReSTIR_GI2: wrote %s (frame %d)\n", path.string().c_str(), frameNumber);
 }
-
+//--------------------------------------------------------------------------------------------
 // UI path: the "Save Frame" widget is a single value editor, so editing it replaces the list that
 // <saveFrame> / RESTIR_GI2_SAVE_FRAME may have produced and re-arms the hook (the UI edit also
 // requests a history reset, so the frame indices start over).
@@ -2593,4 +2420,177 @@ void ReSTIR_GI2::applySingleSaveFrame(int frame) {
 	if (saveFrame >= 0)
 		saveFrames.push_back(saveFrame);
 	pendingSaveFrames = saveFrames;
+}
+//--------------------------------------------------------------------------------------------
+void ReSTIR_GI2::pushConstants(VkCommandBuffer cmd, const void* data, uint32_t size) {
+	pushInfo.pValues = data;
+	pushInfo.size = size;
+	vkCmdPushConstants2(cmd, &pushInfo);
+}
+void ReSTIR_GI2::createGBuffers(VkCommandBuffer cmd) {
+	NVVK_DBG_SCOPE(cmd);
+
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, staticDescPack.getSetPtr(), 0, nullptr);
+
+	uint32_t numColorAttachments = (uint32_t)GBuffers_ReSTIR_GI2::eImgRendered;
+	std::vector<VkRenderingAttachmentInfo> colorAttachments(numColorAttachments);
+	for (uint32_t i = 0; i < numColorAttachments; ++i) {
+		nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getColorImage(i), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL });
+
+		colorAttachments[i] = DEFAULT_VkRenderingAttachmentInfo;
+		colorAttachments[i].clearValue = { .color = {0, 0, 0, 1.0f} };
+		colorAttachments[i].imageView = gBuffers.getColorImageView(i);
+	}
+
+	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getDepthImage(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS} });
+	VkRenderingAttachmentInfo depthAttachment = DEFAULT_VkRenderingAttachmentInfo;
+	depthAttachment.imageView = gBuffers.getDepthImageView();
+	depthAttachment.clearValue = { .depthStencil = DEFAULT_VkClearDepthStencilValue };
+
+	VkRenderingInfo renderingInfo = DEFAULT_VkRenderingInfo;
+	renderingInfo.renderArea = DEFAULT_VkRect2D(gBuffers.getSize());
+	renderingInfo.colorAttachmentCount = colorAttachments.size();
+	renderingInfo.pColorAttachments = colorAttachments.data();
+	renderingInfo.pDepthAttachment = &depthAttachment;
+
+	vkCmdBeginRendering(cmd, &renderingInfo);
+
+	graphicsDynamicPipeline = nvvk::GraphicsPipelineState();
+	graphicsDynamicPipeline.rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT;
+	graphicsDynamicPipeline.depthStencilState.stencilTestEnable = VK_FALSE;
+	graphicsDynamicPipeline.cmdApplyAllStates(cmd);
+	graphicsDynamicPipeline.cmdSetViewportAndScissor(cmd, Application::app->getViewportSize());
+
+	VkColorComponentFlags writeMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkBool32 blendEnable = VK_FALSE;
+	for (uint32_t i = 0; i < numColorAttachments; ++i) {
+		vkCmdSetColorWriteMaskEXT(cmd, i, 1, &writeMask);
+		vkCmdSetColorBlendEnableEXT(cmd, i, 1, &blendEnable);
+	}
+
+	vkCmdSetDepthTestEnable(cmd, VK_TRUE);
+	graphicsDynamicPipeline.cmdBindShaders(cmd, { .vertex = vertexShader_createGBuffer, .fragment = fragmentShader_createGBuffer });
+
+	vkCmdSetVertexInputEXT(cmd, 0, nullptr, 0, nullptr);
+
+	createGBuffersPushConstant.vpMatrix_lastFrame =
+		Application::sceneResource.cameraInfo_lastFrame.projMatrix * Application::sceneResource.cameraInfo_lastFrame.viewMatrix;
+	// The scripted camera pan (test hook) never writes cameraManip, so the manipulator's own
+	// last-frame matrices are the *unpanned* camera.  Scene::preRender() copies sceneInfo (which
+	// still carries the pan of the previous frame) into cameraInfo_lastFrame, so the line above is in
+	// fact already right in the steady state; rebuilding it from the frame index anyway keeps the
+	// velocity pass independent of that implicit behaviour, and makes it right on the first frame
+	// after a history reset (there Scene copies the un-panned manipulator camera instead).
+	if (cameraPanPixels != 0) createGBuffersPushConstant.vpMatrix_lastFrame = cameraPanViewProj(Application::frameIndex - 1);
+	createGBuffersPushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
+	for (size_t i = 0; i < Application::sceneResource.instances.size(); ++i) {
+		createGBuffersPushConstant.instanceIndex = int(i);
+
+		const FzbRenderer::InstanceSet* instanceSet = nullptr;
+		if (Application::sceneResource.periodInstanceIndexToInstanceSetIndex.count(i)) {
+			uint32_t instanceSetIndex = Application::sceneResource.periodInstanceIndexToInstanceSetIndex[i];
+			instanceSet = &Application::sceneResource.periodInstanceSets[instanceSetIndex];
+		}
+		else if (Application::sceneResource.staticInstanceIndexToInstanceSetIndex.count(i)) {
+			uint32_t instanceSetIndex = Application::sceneResource.staticInstanceIndexToInstanceSetIndex[i];
+			instanceSet = &Application::sceneResource.staticInstanceSets[instanceSetIndex];
+		}
+		createGBuffersPushConstant.tansfromMatrix_lastFrame =
+			instanceSet ? instanceSet->transform_lastTime : Application::sceneResource.instances[i].transform;
+		pushConstants(cmd, &createGBuffersPushConstant, sizeof(shaderio::CreateGBufferPushConstant_ReSTIR_GI2));
+
+		uint32_t meshIndex = Application::sceneResource.instances[i].meshIndex;
+		const shaderio::Mesh& mesh = Application::sceneResource.meshes[meshIndex];
+		const shaderio::TriangleMesh& triMesh = mesh.triMesh;
+
+		uint32_t bufferIndex = Application::sceneResource.getMeshBufferIndex(meshIndex);
+		const nvvk::Buffer& v = Application::sceneResource.bDatas[bufferIndex];
+
+		vkCmdBindIndexBuffer(cmd, v.buffer, triMesh.indices.offset, VkIndexType(mesh.indexType));
+		vkCmdDrawIndexed(cmd, triMesh.indices.count, 1, 0, 0, 0);
+	}
+	vkCmdEndRendering(cmd);
+
+	for (uint32_t i = 0; i < numColorAttachments; ++i)
+		nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getColorImage(i), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL });
+	nvvk::cmdImageMemoryBarrier(cmd, { gBuffers.getDepthImage(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS} });
+}
+// M5a: the single place where a pass learns which ping pong element it reads / writes.  Called right
+// before each dispatch in render(); the values come from the per-frame roles (historyBufferIndex /
+// workspaceBufferIndex), never from a shader side derivation and never from the frame parity.
+void ReSTIR_GI2::setPassBuffers(int inputIndex, int outputIndex) {
+	// Both indices address the two element descriptor array of ePixelData (see resize()); anything else
+	// would be an out of bounds descriptor access.
+	if (inputIndex != kPixelDataHistory && inputIndex != kPixelDataWorkspace)
+		inputIndex = kPixelDataHistory;
+	if (outputIndex != kPixelDataHistory && outputIndex != kPixelDataWorkspace)
+		outputIndex = kPixelDataHistory;
+	pushConstant.inputBufferIndex  = inputIndex;
+	pushConstant.outputBufferIndex = outputIndex;
+}
+// Called from render() at the four pass boundaries.  GPU mode: vkCmdWriteTimestamp2 (the reported
+// span ends when the preceding compute work reached the end of the compute stage).  CPU fallback:
+// the span measures the *recording* cost of the pass, which is why the log says so explicitly.
+void ReSTIR_GI2::timingStamp(VkCommandBuffer cmd, int slot) {
+	if (timingCpuFallback) {
+		const auto now = std::chrono::steady_clock::now();
+		if (slot > 0) {
+			timingCpuMs[size_t(timingFrame) * kTimingSlotsPerFrame + size_t(slot - 1)] =
+				std::chrono::duration<double, std::milli>(now - timingCpuPoint).count();
+		}
+		timingCpuPoint = now;
+		return;
+	}
+	vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, timingPool,
+		uint32_t(size_t(timingFrame) * kTimingSlotsPerFrame + size_t(slot)));
+}
+void ReSTIR_GI2::initialPass(VkCommandBuffer cmd) {
+	NVVK_DBG_SCOPE(cmd);
+
+	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_initial);
+	pushConstants(cmd, &pushConstant, sizeof(shaderio::ReSTIR_GI2Constant));
+
+	VkExtent2D groupSize = nvvk::getGroupCounts(gBuffers.getSize(), VkExtent2D{ ReSTIR_GI2_GroupSize, ReSTIR_GI2_GroupSize });
+	vkCmdDispatch(cmd, groupSize.width, groupSize.height, 1);
+}
+void ReSTIR_GI2::temporalPass(VkCommandBuffer cmd) {
+	NVVK_DBG_SCOPE(cmd);
+
+	// Phase A: same 16x16 tiling as initialMain.  inputBufferIndex = H (the reprojected / neighbour
+	// reservoirs), outputBufferIndex = W (own pixel, read-modify-write in place).
+	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_temporal);
+	pushConstants(cmd, &pushConstant, sizeof(shaderio::ReSTIR_GI2Constant));
+
+	VkExtent2D groupSize = nvvk::getGroupCounts(gBuffers.getSize(), VkExtent2D{ ReSTIR_GI2_GroupSize, ReSTIR_GI2_GroupSize });
+	vkCmdDispatch(cmd, groupSize.width, groupSize.height, 1);
+}
+void ReSTIR_GI2::spatialPass(VkCommandBuffer cmd) {
+	NVVK_DBG_SCOPE(cmd);
+
+	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_spatial);
+	pushConstants(cmd, &pushConstant, sizeof(shaderio::ReSTIR_GI2Constant));
+
+	// Same 16x16 tiling as initialMain: it is what makes the groupshared neighbour tile of
+	// spatialMain line up with the thread group.
+	VkExtent2D groupSize = nvvk::getGroupCounts(gBuffers.getSize(), VkExtent2D{ ReSTIR_GI2_GroupSize, ReSTIR_GI2_GroupSize });
+	vkCmdDispatch(cmd, groupSize.width, groupSize.height, 1);
+}
+void ReSTIR_GI2::shadePass(VkCommandBuffer cmd) {
+	NVVK_DBG_SCOPE(cmd);
+
+	// M5a: remember exactly which buffer shadeMain is about to shade.  The debug dump (written one
+	// frame later, when the hook fires) has to describe *this* buffer; writeDebugDump() checks it, so
+	// a dump can never silently report the workspace / the previous frame's buffer.
+	debugShadeInputIndex  = pushConstant.inputBufferIndex;
+	debugShadeInputBuffer = pixelDataBufferAt(debugShadeInputIndex).buffer.buffer;
+
+	VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	vkCmdBindShadersEXT(cmd, 1, &stage, &computeShader_shade);
+	pushConstants(cmd, &pushConstant, sizeof(shaderio::ReSTIR_GI2Constant));
+
+	VkExtent2D groupSize = nvvk::getGroupCounts(gBuffers.getSize(), VkExtent2D{ ReSTIR_GI2_GroupSize, ReSTIR_GI2_GroupSize });
+	vkCmdDispatch(cmd, groupSize.width, groupSize.height, 1);
 }

@@ -13,6 +13,7 @@ struct NEEHitPayload {
     float3 bsdf_cosine;
 
     bool isExt;
+    bool scatterIsDelta;
 
     float3 rayOrigin;
     float3 rayDirection;
@@ -54,6 +55,7 @@ void raygenMain()
     payload.pdf_bsdfSample  = 1.0f;
     payload.bsdf_cosine = float3(1.0f);
     payload.isExt = true;
+    payload.scatterIsDelta = false;
     payload.rayOrigin = ray.Origin;
     payload.rayDirection = ray.Direction;
     payload.bounceDepth = 0;
@@ -67,6 +69,13 @@ void raygenMain()
     uint lightNum = min(sceneInfo.numLights, NEE_MAX_SAMPLE_NUM);
     while (payload.bounceDepth < pushConst.maxDepth && (payload.bsdf_cosine.x + payload.bsdf_cosine.y + payload.bsdf_cosine.z > 0.0f))
     {
+        // MIS weights below describe the segment ending at the hit we are about to take.
+        // Keep the pre-trace ray: the light pdf must be evaluated at the previous vertex,
+        // for the incoming direction, not on the hit point (which is on the light).
+        const float3 prevOrigin = ray.Origin;
+        const float3 prevDir    = ray.Direction;
+        const bool   prevScatterIsDelta = payload.scatterIsDelta;
+
         #ifdef PathTracingMotionBlur
         TraceMotionRay(topLevelAS, rayFlags, 0xff, 0, 0, 0, ray, pushConst.time, payload);
         #else
@@ -76,14 +85,24 @@ void raygenMain()
         ray.Origin = payload.rayOrigin;
         ray.Direction = payload.rayDirection;
 
-        if (payload.bounceDepth == MISS_DEPTH) {}
-        else if (payload.bounceDepth > 1) { // except first boucne
+        if (payload.bounceDepth == MISS_DEPTH) {
+            // The environment/background has no light-sampling strategy of its own:
+            // the last segment still needs its 1/pdf factor (camera segment has pdf 1).
+            weight_bsdf /= (pdf_bsdfSample + 0.0001f);
+        }
+        else if (payload.bounceDepth > 1) { // except first bounce
             float pdf_directLightSample = 0.0f;
-            for (int i = 0; i < lightNum; ++i) {
-                Light light = sceneInfo.lights[i];
-                if (!isPosInDirectionLight(payload.rayOrigin, light)) continue;
-                pdf_directLightSample = getPdf_directionLightSample(ray.Origin, ray.Direction, light);
-                break; // bsdf sample only in one direct light, other light's pdf is 0
+            // A delta BSDF cannot be hit by light sampling: there is no MIS competitor
+            // for the incoming segment, so only the BSDF pdf belongs in the denominator.
+            if (!prevScatterIsDelta) {
+                for (int i = 0; i < lightNum; ++i) {
+                    Light light = sceneInfo.lights[i];
+                    // The hit point being on the light means that light sampling at the
+                    // previous vertex could have generated this incoming segment.
+                    if (!isPosInDirectionLight(payload.rayOrigin, light)) continue;
+                    pdf_directLightSample = getPdf_directionLightSample(prevOrigin, prevDir, light);
+                    break; // bsdf sample only in one direct light, other lights pdf is 0
+                }
             }
             weight_bsdf /= (pdf_bsdfSample + pdf_directLightSample + 0.0001f);
         }
@@ -160,6 +179,7 @@ void rayClosestHitMain(inout NEEHitPayload payload, in BuiltInTriangleIntersecti
     payload.rayOrigin = hitState.pos + payload.rayDirection * 0.001f;
     payload.bsdf_cosine *= callablePayload.bsdf * abs(dot(hitState.normal, payload.rayDirection));;
     payload.isExt = callablePayload.isExt;
+    payload.scatterIsDelta = (material.type == MaterialType::Conductor || material.type == MaterialType::Dielectric);
 
     payload.bounceDepth++;
 }
@@ -213,27 +233,9 @@ void conductorMaterialMain(inout CallablePayload payload) {
     payload.pdf = 1.0f;
     payload.incidence = reflect(-payload.outgoing, payload.hitNormal);
 
-    if (pushConst.HitTestShaderIndex > 0) {
-        uint lightNum = min(pushConst.sceneInfoAddress[0].numLights, NEE_MAX_SAMPLE_NUM);
-        for (int i = 0; i < lightNum; ++i) {
-            float3 radiance_nee = payload.radiance_nee[i];
-            if (radiance_nee.x + radiance_nee.y + radiance_nee.z < 0.001f) continue;
-
-            float3 sampleDir = payload.sampleDir_nee[i];
-            float3 h = normalize(sampleDir + payload.outgoing);
-            float3 bsdf = float3(0.0f);
-            if (abs(dot(h, payload.hitNormal)) > 0.99f) bsdf = float3(1.0f);
-
-            radiance_nee = radiance_nee * bsdf * max(dot(sampleDir, payload.hitNormal), 0.0f);
-
-            float pdf_directLightSample = payload.radiancePdf_nee[i];
-            float pdf_bsdfSample = abs(dot(sampleDir, payload.hitNormal)) > 0.99f ? 1.0f : 0.0f;
-
-            //radiance_nee *= pdf_directLightSample / (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
-            radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
-            payload.radianceSum_nee += radiance_nee;
-        }
-    }
+    // Delta BSDF: light sampling cannot produce the mirror direction, so there is no
+    // MIS competitor for this scatter. The BSDF strategy alone is unbiased, and
+    // the scatterIsDelta handling in raygenMain gives it the full weight. No NEE term.
 }
 
 [shader("callable")]
@@ -243,52 +245,15 @@ void dielectricMaterialMain(inout CallablePayload payload) {
 
     PopulateCallablePayload_DielectricMaterial(payload);
 
-    if (pushConst.HitTestShaderIndex > 0) {
-        uint lightNum = min(pushConst.sceneInfoAddress[0].numLights, NEE_MAX_SAMPLE_NUM);
-        for (int i = 0; i < lightNum; ++i) {
-            float3 radiance_nee = payload.radiance_nee[i];
-            if (radiance_nee.x + radiance_nee.y + radiance_nee.z < 0.001f) continue;
-
-            float pdf_bsdfSample = 0.0f;
-
-            float cosineOH = dot(payload.outgoing, payload.hitNormal);
-            float3 F = schlickFresnel(payload.material.albedo, float3(1.0F), cosineOH);
-
-            float3 sampleDir = payload.sampleDir_nee[i];
-            float3 bsdf = float3(0.0f);
-            if (dot(sampleDir, payload.hitNormal) > 0.0f) {
-                float3 h = normalize(sampleDir + payload.outgoing);
-                if (abs(dot(h, payload.hitNormal)) > 0.99f) {
-                    bsdf = F;
-                    pdf_bsdfSample = 1.0f;
-                }
-            } else {
-                float3 h = normalize(eta * payload.outgoing + sampleDir);
-                if (abs(dot(h, payload.hitNormal)) > 0.99f) {
-                    bsdf = 1.0f - F;
-                    pdf_bsdfSample = 1.0f;
-                }
-            }
-
-            radiance_nee = radiance_nee * bsdf * abs(dot(sampleDir, payload.hitNormal));
-
-            float pdf_directLightSample = payload.radiancePdf_nee[i];
-
-            //radiance_nee *= pdf_directLightSample / (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
-            radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
-            payload.radianceSum_nee += radiance_nee;
-        }
-    }
+    // Delta BSDF: light sampling cannot produce this reflection/refraction direction,
+    // so there is no MIS competitor for this scatter. The BSDF strategy alone is
+    // unbiased, and the scatterIsDelta handling in raygenMain gives it the full weight.
 }
 
 [shader("callable")]
 void roughConductorMaterialMain(inout CallablePayload payload) {
     PopulateCallablePayload_RoughConductorMaterial(payload);
 
-    float3 outgoing_tangentSpace = mul(payload.TBN, payload.outgoing);
-    float roughness = payload.material.roughness;
-    float G1_outgoing, G1_incidence;
-
     if (pushConst.HitTestShaderIndex > 0) {
         uint lightNum = min(pushConst.sceneInfoAddress[0].numLights, NEE_MAX_SAMPLE_NUM);
         for (int i = 0; i < lightNum; ++i) {
@@ -296,38 +261,16 @@ void roughConductorMaterialMain(inout CallablePayload payload) {
             if (radiance_nee.x + radiance_nee.y + radiance_nee.z < 0.001f) continue;
 
             float3 sampleDir = payload.sampleDir_nee[i];
-
-            float3 h = normalize(sampleDir + payload.outgoing);
-            float3 h_tangentSpace = mul(payload.TBN, h); // h需要在切线空间中
-            // 因为TBN可能不准，导致出现细微的小于0的z，导致出错。上面的h不用这样是因为hvd_ggx_sample_vndf必然生成z大于0的h
-            if (h_tangentSpace.z == 0.0f) continue;
-
-            float cosineOH = dot(outgoing_tangentSpace, h_tangentSpace);
-            if (cosineOH <= 0.0f) continue;
-
-            float D_costhetaNH = hvd_ggx_eval(float2(1.0f / roughness), h_tangentSpace);
-            float D = D_costhetaNH / h_tangentSpace.z;
-
-            float3 F = schlickFresnel(payload.material.albedo, float3(1.0F), cosineOH);
-
-            float3 incidence_tangentSpace = mul(payload.TBN, sampleDir);
-
-            float G2 = ggx_smith_shadow_mask(
-                G1_outgoing,
-                G1_incidence,
-                outgoing_tangentSpace,
-                incidence_tangentSpace,
-                float2(roughness)
-            );
-            if (G2 <= 0.0f) continue;
-
-            float3 bsdf = (D * G2 * F) / (4.0f * outgoing_tangentSpace.z * incidence_tangentSpace.z);
+            // Use the same BSDF and pdf as the BSDF sampler, so both MIS strategies
+            // share one definition (the previous inline formula did not match it).
+            float3 bsdf = getBSDF_RoughConductor(payload.material.albedo, payload.material.roughness,
+                                                 sampleDir, payload.hitNormal, payload.outgoing, payload.TBN);
             radiance_nee = radiance_nee * bsdf * max(dot(sampleDir, payload.hitNormal), 0.0f);
 
             float pdf_directLightSample = payload.radiancePdf_nee[i];
-            float pdf_bsdfSample = D_costhetaNH / (4.0f * cosineOH);
+            float pdf_bsdfSample = getPdf_RoughConductor(payload.material.roughness,
+                                                         sampleDir, payload.hitNormal, payload.outgoing, payload.TBN);
 
-            //radiance_nee *= pdf_directLightSample / (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             payload.radianceSum_nee += radiance_nee;
         }
@@ -341,10 +284,6 @@ void roughDielectricMaterialMain(inout CallablePayload payload) {
 
     PopulateCallablePayload_RoughDielectricMaterial(payload);
 
-    float3 outgoing_tangentSpace = mul(payload.TBN, payload.outgoing);
-    float roughness = payload.material.roughness;
-    float G1_outgoing, G1_incidence;
-
     if (pushConst.HitTestShaderIndex > 0) {
         uint lightNum = min(pushConst.sceneInfoAddress[0].numLights, NEE_MAX_SAMPLE_NUM);
         for (int i = 0; i < lightNum; ++i) {
@@ -352,52 +291,16 @@ void roughDielectricMaterialMain(inout CallablePayload payload) {
             if (radiance_nee.x + radiance_nee.y + radiance_nee.z < 0.001f) continue;
 
             float3 sampleDir = payload.sampleDir_nee[i];
-
-            bool refraction = dot(sampleDir, payload.hitNormal) < 0.0f;
-            float3 h;
-            if (refraction) h = normalize(sampleDir + payload.outgoing * eta);
-            else h = normalize(sampleDir + payload.outgoing);
-
-            // 这里与roughConductor不同，h需要与法线同侧  h需要在切线空间中
-            float3 h_tangentSpace = mul(payload.TBN, h);
-            if (h_tangentSpace.z < 0.0f) h_tangentSpace = -h_tangentSpace;
-            float D_costhetaNH = hvd_ggx_eval(float2(1.0f / roughness), h_tangentSpace);
-            float D = D_costhetaNH / max(h_tangentSpace.z, 0.001f);
-
-            float cosineOH = max(dot(outgoing_tangentSpace, h_tangentSpace), 0.001f);
-            float3 F = schlickFresnel(payload.material.albedo, float3(1.0F), cosineOH);
-
-            h_tangentSpace = faceforward(h_tangentSpace, outgoing_tangentSpace, -h_tangentSpace); // dot(I, nerf) < 0 return n;else return -n
-
-            float3 incidence_tangentSpace = mul(payload.TBN, sampleDir);
-
-            float G2 = ggx_smith_shadow_mask(
-                G1_outgoing,
-                G1_incidence,
-                outgoing_tangentSpace,
-                incidence_tangentSpace,
-                float2(roughness)
-            );
-
-            float pdf_bsdfSample;
-
-            float3 bsdf = float3(1.0f);
-            if (refraction) {
-                float weight = dot(incidence_tangentSpace, h_tangentSpace) / eta + cosineOH;
-                pdf_bsdfSample = max(D_costhetaNH * cosineOH / (weight * weight), 0.001f);
-
-                payload.bsdf = D * G2 * (1.0f - F) * abs(dot(incidence_tangentSpace, h_tangentSpace)) * cosineOH
-                        / (weight * weight * abs(outgoing_tangentSpace.z) * abs(incidence_tangentSpace.z) + 0.001f);
-            } else {
-                pdf_bsdfSample = max(D_costhetaNH / (4.0f * cosineOH), 0.001f);
-                bsdf = (D * G2 * F) / (4.0f * abs(outgoing_tangentSpace.z) * abs(incidence_tangentSpace.z) + 0.001f);
-            }
-                
+            // Shared evaluation, identical to the BSDF sampler. This also removes the
+            // old refraction branch that wrote payload.bsdf instead of a local bsdf.
+            float3 bsdf = getBSDF_RoughDielectric(eta, payload.material.albedo, payload.material.roughness,
+                                                  sampleDir, payload.hitNormal, payload.outgoing, payload.TBN);
             radiance_nee = radiance_nee * bsdf * abs(dot(sampleDir, payload.hitNormal));
 
             float pdf_directLightSample = payload.radiancePdf_nee[i];
+            float pdf_bsdfSample = getPdf_RoughDielectric(eta, payload.material.albedo, payload.material.roughness,
+                                                          sampleDir, payload.hitNormal, payload.outgoing, payload.TBN);
 
-            //radiance_nee *= pdf_directLightSample / (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             payload.radianceSum_nee += radiance_nee;
         }

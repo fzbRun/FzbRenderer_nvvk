@@ -5,7 +5,7 @@ ReSTIR GI（Generalized Resampled Importance Sampling 的 GI 特化）：每像�
 
 - 类型名：`ReSTIR_GI2`（`rendererInfo/rendererInfo.xml` 的 `<renderer type>`）
 - 继承：`PathTracingRenderer`（白拿 TLAS/SBT/`ptContext`）
-- 代码：`ReSTIR_GI2.h/.cpp`、`ReSTIR_GI2Shaderio.h`（C++/Slang 共享结构体）、`shaders/ReSTIR_GI2.slang`（`initialMain`/`spatialMain`/`shadeMain` 三个入口）、`shaders/createGBuffers.slang`
+- 代码：`ReSTIR_GI2.h/.cpp`、`ReSTIR_GI2Shaderio.h`（C++/Slang 共享结构体）、`shaders/ReSTIR_GI2_common.slang`（共用声明与函数，无入口）、`shaders/ReSTIR_GI2_initial.slang`（`initialMain`）、`shaders/ReSTIR_GI2_spatial.slang`（`spatialMain` + 它的 groupshared tile）、`shaders/ReSTIR_GI2_shade.slang`（`shadeMain`）、`shaders/createGBuffers.slang`（光栅速度 pass）
 
 ## 怎么跑
 

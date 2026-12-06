@@ -73,6 +73,9 @@ private:
 
 	void createGBuffers(VkCommandBuffer cmd);
 	void initialPass(VkCommandBuffer cmd);
+	// Phase A: temporal reuse is a pass of its own now (ReSTIR_GI2_temporal.slang / temporalMain).
+	// It sits between initialPass and spatialPass and rewrites W[this pixel] in place.
+	void temporalPass(VkCommandBuffer cmd);
 	void spatialPass(VkCommandBuffer cmd);
 	void shadePass(VkCommandBuffer cmd);
 
@@ -130,17 +133,20 @@ private:
 
 	// ---- M5a-2: per pass GPU timing (performance harness, default OFF) -------------------------
 	//   <gpuTiming value="0"/>   env: RESTIR_GI2_GPU_TIMING
-	// VK_QUERY_TYPE_TIMESTAMP around the three GI compute passes.  After kTimingWarmupFrames (not
+	// VK_QUERY_TYPE_TIMESTAMP around the GI compute passes.  After kTimingWarmupFrames (not
 	// measured) + kTimingSampleFrames (measured) recorded frames it logs ONE table of the per pass
 	// *share* of the GI chain (median + min/max over the sample frames) and then stops: the whole
 	// batch is one shot, so a run without the switch has no query pool, no query writes and only one
 	// bool test per stamp.
+	// Phase A: the schema stayed at 3 spans / 4 timestamps.  The new temporal pass is dispatched
+	// between the "after initialMain" and "after spatialMain" stamps, so its cost is reported inside
+	// the spatial span (see the pass names in collectTimingResults()).
 	// If the device limit or the compute queue family reports 0 valid timestamp bits (or a zero
 	// timestampPeriod) it falls back to CPU side (recording time) spans and says so in the log.
 	static constexpr int kTimingWarmupFrames  = 8;
 	static constexpr int kTimingSampleFrames  = 32;  // >= the required 16
 	static constexpr int kTimingFrameCount    = kTimingWarmupFrames + kTimingSampleFrames;
-	static constexpr int kTimingSlotsPerFrame = 4;   // t0 .. t3, three passes
+	static constexpr int kTimingSlotsPerFrame = 4;   // t0 .. t3, three spans over four passes
 	void createTimingQueryPool();
 	void timingStamp(VkCommandBuffer cmd, int slot);
 	void collectTimingResults();
@@ -241,6 +247,7 @@ private:
 	VkShaderEXT fragmentShader_createGBuffer{};
 
 	VkShaderEXT computeShader_initial{};
+	VkShaderEXT computeShader_temporal{};
 	VkShaderEXT computeShader_spatial{};
 	VkShaderEXT computeShader_shade{};
 
