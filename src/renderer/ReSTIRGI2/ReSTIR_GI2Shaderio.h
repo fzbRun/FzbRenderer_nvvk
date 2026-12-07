@@ -102,7 +102,8 @@ struct PixelData_ReSTIR_GI2 {
 	float3      emissive;    // 100  material emissive at x1 (camera sees the light)
 	float3      directLight; // 112  one sample NEE to the analytic area lights at x1
 	float3      f;           // 124  integrand f(z) = bsdf(w_o,w_i) * <cos> * z.radiance (SPEC 2.2)
-	float       sourcePdf;   // 136  p_omega of the canonical direction (1 / (2 pi) for M0/M1)
+	float       sourcePdf;   // 136  solid angle pdf of the canonical direction (Phase B: the BSDF
+	                          //      density from getPdf(); it used to be the analytic 1 / (2 pi))
 	int         materialIndex; // 140 -1 = primary ray miss
 	// M1 only: image space frame accumulation (see the <accumulate> switch).  M2 must disable it,
 	// because temporal reservoir reuse plus a sliding average would count history twice (V8).

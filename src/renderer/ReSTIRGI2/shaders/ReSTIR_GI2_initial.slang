@@ -18,7 +18,8 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     uint randomSeed = xxhash32(uint3(threadIndex, uint(pushConst.frameIndex) + uint(pushConst.seedBase) * 0x9E3779B1u));
 
     PixelData_ReSTIR_GI2 pixelData = makeEmptyPixelData(randomSeed);
-    const float pOmega = pixelData.sourcePdf;  // uniform hemisphere: p_omega = 1 / (2 pi)
+    // Phase B: pOmega (the canonical direction's solid angle pdf) is only known after the BSDF
+    // sample below, so the canonical candidate reads pixelData.sourcePdf directly.
     float pHat = 0.0f;
     // Phase A: the temporal MIS state (misWeightPrev / pHatCurPrev / jacobianTemporal /
     // jacobianRejectReason) and the merge itself moved to ReSTIR_GI2_temporal.slang (temporalMain),
@@ -91,19 +92,40 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
             pixelData.directLight = (pushConst.neeAtX1 != 0) ? nee : float3(0.0f);
             if (pushConst.neeAtX1 == 0) randomSeed = seedBeforeNEE;
 
-            // Canonical GI sample: uniform hemisphere around n1 (p_omega = 1/(2 pi) exactly,
-            // which is what makes the SPEC 3.4 identity W * p_omega == 1 checkable).
-            float r1 = rand(randomSeed);
-            float r2 = rand(randomSeed);
-            float phi = 2.0f * M_PI * r1;
-            float cosTheta = r2;
-            float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
-            float3 tangent, bitangent;
-            orthonormalBasis(payload.hitNormal, tangent, bitangent);
-            float3 wi = normalize(tangent * (sinTheta * cos(phi)) + bitangent * (sinTheta * sin(phi)) +
-                                  payload.hitNormal * cosTheta);
+            // Phase B: the canonical direction is sampled from the BSDF instead of a uniform
+            // hemisphere.  The six material branches are *not* rewritten here: BSDF_SAMPLE() (the
+            // shared callable dispatcher in feature/PathTracing/shaders/pathTracingCommon.slang)
+            // fills incidence / bsdf / pdf for one sampled direction.
+            //
+            // RISK (why acceptance 1 exists): BSDF_SAMPLE() and getPdf() are two separate
+            // implementations of the same density.  If any of the six materials disagrees, f / pdf is
+            // biased and the *converged* image moves; the "converged value must not change" gate is
+            // what catches that.
+            CallablePayload canonicalPayload = payload;   // copy: BSDF_SAMPLE mutates the payload
+            BSDF_SAMPLE(canonicalPayload);
+            // Keep the outer stream in sync with the copy, so RNGState still means "after this
+            // candidate's draws" and x2 / the next frame continue the same stream.
+            randomSeed = canonicalPayload.randomSeed;
 
-            float cosAtReceiver = max(0.0f, dot(wi, payload.hitNormal));
+            float3 wi = canonicalPayload.incidence;
+            float  cosAtReceiver = max(0.0f, dot(wi, payload.hitNormal));
+            // The *solid angle* pdf of that direction, from the shared getPdf() (never derived
+            // analytically here).  f below still uses getBSDF(payload.material, ...) exactly as
+            // before, so f and pdf describe the same material.
+            float sourcePdf = getPdf(payload.material, wi, payload.hitNormal, payload.outgoing,
+                                     payload.TBN, payload.isExt);
+            // Degenerate sample (one of the callable's zero-bsdf early outs, or a non positive /
+            // non finite density): there is no direction to trace.  Fall back to the existing
+            // "zero target" candidate -- cosAtReceiver = 0 skips the x2 trace, f stays 0 and pHat = 0,
+            // so weightSum / W are exactly 0 and 1/pdf is never evaluated with a bad pdf (W must never
+            // become inf).
+            if (!(sourcePdf > 0.0f) || !isfinite(sourcePdf)) {
+                wi = payload.hitNormal;
+                cosAtReceiver = 0.0f;
+                sourcePdf = 1.0f;   // placeholder, never used as a weight: pHat == 0
+            }
+            pixelData.sourcePdf = sourcePdf;
+            // f(z) is unchanged: bsdf * <cos> * L_o.  Only the sampling density changed (Phase B).
             float3 bsdf = getBSDF(payload.material, wi, payload.hitNormal, payload.outgoing,
                                   payload.TBN, payload.isExt);
 
@@ -183,7 +205,10 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
             // pixel] in place.  M = 1 is the marker "a canonical candidate exists here"; the pass
             // reads p_hat(Y_cur) and W_c back from reservoir.pHat / sourcePdf, so the single
             // candidate bookkeeping MakeGIReservoir() writes below is all it needs.
-            pixelData.reservoir = MakeGIReservoir(canonicalSample, 1.0f / pOmega, pHat, 1.0f);
+            // Phase B: the input UCW of the canonical candidate is 1 / sourcePdf, with sourcePdf the
+            // *BSDF* solid angle density of the sampled direction (SPEC V20 keeps the 1/p form; only
+            // the density changed from the old analytic 1 / (2 pi)).
+            pixelData.reservoir = MakeGIReservoir(canonicalSample, 1.0f / pixelData.sourcePdf, pHat, 1.0f);
         }
     }
 
@@ -201,7 +226,7 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     if (pushConst.debugDump != 0) {
         DebugPixel_ReSTIR_GI2 debugPixel;
         debugPixel.W = pixelData.reservoir.W;
-        debugPixel.p_source = pOmega;
+        debugPixel.p_source = pixelData.sourcePdf;
         debugPixel.M = pixelData.reservoir.M;
         debugPixel.pHat = pixelData.reservoir.pHat;
         // Temporal MIS defaults; temporalMain overwrites them for every pixel that has a canonical

@@ -4,13 +4,13 @@
 // reuse (M3), with the reservoir semantics of SPEC section 3 (MakeGIReservoir / CombineGIReservoirs /
 // FinalizeGIResampling).
 //
-// initialMain: primary ray -> x1, one uniform hemisphere BSDF sample -> x2, and (Phase A) *no* NEE at
+// initialMain: primary ray -> x1, one *BSDF-sampled* direction (Phase B) -> x2, and (Phase A) *no* NEE at
 //              x2.  The radiance baked into the reservoir depends on where x2 landed, in four cases:
 //              the material emissive when x2 is on an emissive body (this is the shipped direct-light
 //              path, because neeAtX1 defaults to 0 and rule 1 is then gated off), 0 when x2 is on an
 //              ordinary surface, RayMiss() for a miss, and 0 for a declared-light hit while neeAtX1 = 1
 //              (that transport belongs to the x1 NEE).  Plus the canonical reservoir (M = 1,
-//              weightSum = w_c, W = 1 / p_omega).  Reads H (only for the M1 accumulate carry), writes
+//              weightSum = w_c, W = 1 / p_source).  Reads H (only for the M1 accumulate carry), writes
 //              W (this frame's canonical candidate).
 // temporalMain: the temporal merge of M2 with the reprojected reservoir of the previous frame, in
 //              place on W: reads W[this pixel] + H[reprojected / neighbour pixels], writes
@@ -72,7 +72,7 @@
 //   [4i + 0] = (sumMSurviving, misSum, rejectedAfterMIS, C_used)
 //   [4i + 1] = (rejJacobian, rejCosOrDistance, rejVisibility, rejEnvironment)
 //   [4i + 2] = (misWeightCur, zeroWeightCandidates, selectedNeighbour, mergedCount)
-//   [4i + 3] = (C_valid, C_used / C_valid, validCandidateCount, 0)
+//   [4i + 3] = (C_valid, C_used / C_valid, validCandidateCount, nearSpecularGuarded)
 // sumMSurviving = m_self + sum of the m_j of the candidates that were evaluated successfully; by
 // construction it is 1 - (clamp on m_c) + (float rounding), so a value < 1 on high-rejection pixels is
 // exactly the "the MIS denominator counted a candidate that then contributed nothing" signature.
@@ -117,7 +117,8 @@ void storePixelData(uint pixelIndex, PixelData_ReSTIR_GI2 pixelData)
 // SPEC 2.2 / 3.4: turn one candidate into a one-candidate reservoir.
 //   sample : the candidate's sample fields (position / normal / radiance / RNGState / isEnvironment)
 //   Wc     : the *input* UCW of that candidate; for the canonical sample it is the analytic
-//            1 / p_omega (SPEC V20), never p_hat / p_omega
+//            1 / p_source, the BSDF solid angle density of the sampled direction (SPEC V20), never
+//            p_hat / p_source
 //   pHat   : p_hat evaluated at the candidate's sample, at the *current* receiver (SPEC 2.2)
 //   misWeight : m_i of that candidate.  A single canonical candidate has m_c = 1 (Eq.38 with M = 1)
 //            and J_c = 1 (identity shift), so w_c = 1 * pHat * Wc and W = weightSum / pHat.

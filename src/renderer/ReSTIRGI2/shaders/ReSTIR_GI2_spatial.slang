@@ -297,6 +297,15 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // (SPEC 4.3(2), B2 ruling): feeding a confidence sum into C breaks sum_i m_i = 1 by construction.
     const float C = float(1 + mergedCount);
 
+    // Phase B guard (near-specular reuse): a BSDF-sampled direction that is perfectly valid for its
+    // own receiver can fall outside the *current* receiver's BSDF support.  p_hat_cur is then exactly
+    // 0 (or numerically so), the pairwise denominator collapses towards (C-1)*p_hat_left, and the
+    // candidate would be handed a full 1/C of the MIS budget while its own w_j is ~0: the canonical
+    // share shrinks and a later W = weightSum / p_hat could divide by ~0.  Treat such a candidate as
+    // "cannot produce y": m_j = 0 (so m_c = 1 - sum m_j absorbs it, partition of unity kept), hence
+    // w_j = 0, and it is still merged (M += M_j).  Counted into the mis-stats record (rec3.w).
+    const float kMinPHatCur = 1e-8f;
+    int nearSpecularGuarded = 0;    // statistics only
     float misSum = 0.0f;
     int zeroWeightCandidates = 0;   // statistics only: candidates with m_j == 0 (see the record layout)
     for (int i = 0; i < mergedCount; ++i) {
@@ -307,6 +316,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         candidates[i].misWeight = (denominator > 0.0f)
                                       ? ((C - 1.0f) / C) * candidates[i].pHatLeft / denominator
                                       : 0.0f;
+        if (!(candidates[i].pHatCur > kMinPHatCur) && candidates[i].misWeight > 0.0f) {
+            candidates[i].misWeight = 0.0f;   // Phase B guard, see the comment above
+            ++nearSpecularGuarded;            // statistics only
+        }
         misSum += candidates[i].misWeight;
         if (candidates[i].misWeight == 0.0f)
             ++zeroWeightCandidates;   // statistics only
@@ -385,7 +398,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                                            float(rejVisibility), float(rejEnvironment));
         misStatsBuffer[base + 2u] = float4(misWeightCur, float(zeroWeightCandidates),
                                            selectedNeighbour ? 1.0f : 0.0f, float(mergedCount));
-        misStatsBuffer[base + 3u] = float4(cValid, cRatio, float(validCandidates), 0.0f);
+        misStatsBuffer[base + 3u] = float4(cValid, cRatio, float(validCandidates),
+                                           float(nearSpecularGuarded));
     }
 
     storePixelData(pixelIndex, pixelData);

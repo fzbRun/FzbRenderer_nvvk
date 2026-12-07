@@ -1887,6 +1887,7 @@ void ReSTIR_GI2::logMisStats(int dataFrame) {
 	double   ratioSumByC[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
 	uint32_t ratioCountByC[5] = { 0, 0, 0, 0, 0 };
 	double   cValidSum = 0.0;
+	double   nearSpecularTotal = 0.0;   // Phase B guard counter (rec3.w)
 
 	for (uint32_t i = 0; i < misStatsPixels; ++i) {
 		const float* r0 = values + 16u * size_t(i);
@@ -1914,6 +1915,7 @@ void ReSTIR_GI2::logMisStats(int dataFrame) {
 			ratioSumByC[cBucket] += double(ratio);
 			++ratioCountByC[cBucket];
 			cValidSum += double(r0[12]);
+			nearSpecularTotal += double(r0[15]);
 		}
 		rejectedTotal += double(rejected);
 		for (int r = 0; r < 4; ++r)
@@ -1975,9 +1977,9 @@ void ReSTIR_GI2::logMisStats(int dataFrame) {
 			ratioCountByC[4] ? ratioSumByC[4] / double(ratioCountByC[4]) : 0.0, ratioCountByC[4]);
 	}
 	LOGI("ReSTIR_GI2: mis stats (frame %d): rejectedAfterMIS total = %.0f (jacobian %.0f, cos/dist %.0f, "
-		 "visibility %.0f, environment %.0f); mean per merged px = %.4f\n",
+		 "visibility %.0f, environment %.0f); mean per merged px = %.4f; Phase B near-specular guard = %.0f\n",
 		dataFrame, rejectedTotal, reasonTotal[0], reasonTotal[1], reasonTotal[2], reasonTotal[3],
-		rejectedTotal / double(merged));
+		rejectedTotal / double(merged), nearSpecularTotal);
 	LOGI("ReSTIR_GI2: mis stats (frame %d): sumMSurviving by rejected count: k=0 %.9f (n %u)  k=1 %.9f (n %u)  "
 		 "k=2 %.9f (n %u)  k>=3 %.9f (n %u)\n",
 		dataFrame, bucketCount[0] ? bucketSum[0] / double(bucketCount[0]) : 0.0, bucketCount[0],

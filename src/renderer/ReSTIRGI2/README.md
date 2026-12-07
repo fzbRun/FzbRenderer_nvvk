@@ -102,12 +102,62 @@ BSDF 采样命中发光体（规则 2）估计；规则 1 与 x1 的 NEE 一起�
   新引入的**：Phase A 默认配置的成像与旧 "NEE=0 + ZERO=0" 配置的 meanLum 四位小数一致（101.6384 / 101.4815）。
 - 与 `LIGHT_COUNT`/`NEE_MAX_SAMPLE_NUM`/`shiftJacobian`/空间复用 J 的用法无关。
 
+## Phase B：canonical 采样改为 BSDF 采样（`sourcePdf` = 真实立体角 pdf）
+
+`initialMain` 的 canonical 方向不再用均匀半球（旧的解析 `p_omega = 1/(2 pi)`），而是复用共享 callable：
+
+```slang
+CallablePayload canonicalPayload = payload;   // copy: BSDF_SAMPLE mutates the payload
+BSDF_SAMPLE(canonicalPayload);               // fills incidence / bsdf / pdf
+float3 wi = canonicalPayload.incidence;
+float sourcePdf = getPdf(payload.material, wi, payload.hitNormal, payload.outgoing, payload.TBN, payload.isExt);
+```
+
+`pixelData.sourcePdf` = 该方向的**立体角 pdf**（来自 `getPdf`，`MakeGIReservoir` 的输入 UCW 变成 `1 / sourcePdf`）；
+`f` 仍是 `getBSDF(...) * <cos> * L_o`；**`p̂` 本 Phase 未动**（留给 Phase C）。
+
+- **不做材质分支**：六种材质的采样与密度都在 `pathTracingCommon.slang` 的 `BSDF_SAMPLE` / `getPdf` 里，
+  这里只调用，不重写。
+- **退化样本**：`getPdf <= 0` 或非有限 ⇒ 没有可追踪方向，退回既有"零目标 canonical"路径
+  （`cos = 0` ⇒ 不追踪 x2、`f = 0`、`p̂ = 0` ⇒ `weightSum = W = 0`），`sourcePdf` 给 1 的占位值，
+  保证永远不出现 `1/0`（`W` 不会变成 inf）。
+- **近镜面守卫**（`spatialMain`）：被复用的方向可能落在当前像素 BSDF 支撑外 ⇒ `p̂_cur ≈ 0`。
+  此时把该候选的 `m_j` 置 0（于是 `w_j = 0`，`m_c = 1 − Σm_j` 精确吸收，partition of unity 不变），
+  候选仍计入 `M`，并计入 `misStats` 的 `rec3.w`（`RESTIR_GI2_MIS_STATS=1` 时每帧打印
+  "Phase B near-specular guard = N"）。本 Phase 全部 run 实测 **0 次**（方向退化到 0 的情况已被
+  拒绝计数覆盖）。
+- **结果**：**收敛值不变** —— 线性 HDR 总均值 Phase A `4.069386` → Phase B `4.070865`（**+0.036%**，
+  两臂同为 mode 0 + `ACCUMULATE=1` + 512 帧）；tonemapped 块中位数 Phase B/Phase A = **0.9911（−0.89%）**、
+  Phase B/PT `maxDepth=1` = **0.9701（−2.99%）**。tonemapped `meanLum` 99.42 → 96.25（−3.2%）是**方差**
+  造成的（BSDF 采样在掠射灯位上命中率低）：高频噪声代理 73.9 → 101.7（+38%），凹的 tonemap 把均值压低；
+  线性均值没变 ⇒ 没有系统偏差。
+- **1 spp 噪声**（4 seed @512，mode 1 默认）：跨 seed `var = 275.14`、`sqrt(var) = 16.59`
+  （Phase A 280.59 / 16.75，略好 1.9%）；`256→512` 漂移 −0.08%。
+- **风险（已写进 shader 注释）**：`BSDF_SAMPLE` 与 `getPdf` 是两套实现，六种材质任一不一致就会让 `f/pdf`
+  有偏；验收 1（收敛值不变）就是它的门。
+
 ## 冻结基线
 
 `veach-ajar`、1280×720、`J_t=1`、`k=3`、`SPATIAL_VISIBILITY=1`、`ACCUMULATE=0`、`maxFrames=512`、
 **不设任何 env**、`SAVE_FRAME=1,2,3,7,31,32`：
 
-**Phase A 重取的 6 个 SHA（`neeAtX1` 默认 0 之后）**：
+**Phase B 重取的 6 个 SHA（canonical 改为 BSDF 采样之后）**：
+
+```
+f1  FCBD7D0641F14A56CDB08C20AC85CDB2CF0E48025DEA551081782AFBCCD91559
+f2  7735D55FD490B0E7D9A4B7809917C2807DEBB4B7D49365AFD7993164C49A4467
+f3  79C34BF1CE8F60A9F4C30466C7A4FD62BDBDF5148A7014745C54D516978316FE
+f7  3E3B442E890C1881286C8E9A1AC5729AA5DF86741D8D484670560D2BFB9987FE
+f31 B56D1CB1A02232660928B07A89A74DAC5C00731C3BDB25B3BE51C6FD9DEBF82B
+f32 BD5FFE03B5FB3E3CAA7A2E4E162B3A8BDACE7960549EA924B5399ABDFB1FBC3B
+```
+
+`meanLum` = 19.3886 / 36.0037 / 63.2098 / 152.1116 / 145.2021 / 144.1110。这 6 帧同样都在 BSDF-only 的
+burn-in 内（512 帧稳态 `meanLum` = 102.15，256 帧 102.23，漂移 −0.08%）⇒ 只作确定性门。
+
+**pre-Phase-B 的 Phase A 6 个 SHA（`f1 6F6B513B…` 那组，meanLum 16.0255 / … / 131.6697）自 Phase B 起作废**：
+
+**Phase A 的 6 个 SHA（`neeAtX1` 默认 0 之后，pre-Phase-B）**：
 
 ```
 f1  6F6B513B1915C76B9493C13B775BDBC063CB04544FC3BBBEB02D55C0BA976D6D
