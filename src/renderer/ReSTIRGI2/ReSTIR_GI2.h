@@ -316,6 +316,11 @@ private:
 // so a long convergence run (4096 frames) pays the debug cost on the dumped frame only.  Default 0
 // keeps every existing behaviour (env RESTIR_GI2_DUMP_AT_SAVE).
 int  debugDumpAtSave = 0;
+// Phase F: true when debugBuffer was allocated at full pixel resolution.  It is a 1 element dummy
+// otherwise (no dump and no save frame armed), so the DUMP=0 run does not pay 140.6 MiB for a buffer
+// nothing reads.  Recreated only in resize(); arming a dump at runtime therefore needs a restart.
+bool debugBufferFullSize = false;
+VkExtent2D debugBufferExtent{};
 
 	// Set by requestReset() (UI edit, camera change, a dynamic scene closing the temporal window) and
 	// consumed once in preRender(); see the comment there.

@@ -1696,7 +1696,17 @@ void ReSTIR_GI2::createDebugBuffer(VkExtent2D size) {
 	// M4: the fresh memory is undefined, so it belongs to no frame until a compute pass writes it.
 	debugBufferFrame = -1;
 
-	const VkDeviceSize bufferSize = VkDeviceSize(size.width) * VkDeviceSize(size.height) * sizeof(shaderio::DebugPixel_ReSTIR_GI2);
+	debugBufferExtent = size;
+	// Phase F: allocate the full per pixel buffer only when this run can actually read it back -- a
+	// dump was requested, RESTIR_GI2_DUMP_AT_SAVE is on, or a <saveFrame> is armed (the J_t statistics
+	// read the buffer even with <debugDump> off).  Otherwise a single element dummy keeps the
+	// descriptor valid and the default run pays ~160 B instead of 140.6 MiB.
+	const bool needFullSize = (debugDumpUser != 0) || (debugDumpAtSave != 0) || (saveFrame >= 0) ||
+	                          (!pendingSaveFrames.empty());
+	debugBufferFullSize = needFullSize;
+	const VkDeviceSize elementCount =
+		needFullSize ? VkDeviceSize(size.width) * VkDeviceSize(size.height) : VkDeviceSize(1);
+	const VkDeviceSize bufferSize = elementCount * VkDeviceSize(sizeof(shaderio::DebugPixel_ReSTIR_GI2));
 	if (bufferSize == 0)
 		return;
 
@@ -1709,6 +1719,11 @@ void ReSTIR_GI2::createDebugBuffer(VkExtent2D size) {
 	vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 	NVVK_CHECK(Application::allocator.createBuffer(debugBuffer, bufferInfo, vmaInfo));
 	NVVK_DBG_NAME(debugBuffer.buffer);
+	LOGI("ReSTIR_GI2: debug buffer = %.2f MiB (%llu elements x %u B), %s\n",
+		double(bufferSize) / (1024.0 * 1024.0), (unsigned long long)elementCount,
+		(unsigned)sizeof(shaderio::DebugPixel_ReSTIR_GI2),
+		needFullSize ? "full size (debug readback armed)" :
+                       "1 element dummy (<debugDump> off and no save frame)");
 }
 //--------------------------------------------------------------------------------------------------
 // Phase C acceptance: per pixel term statistics (<termStats> / RESTIR_GI2_TERM_STATS, default off).
@@ -2322,6 +2337,11 @@ void ReSTIR_GI2::writeLightHistogram(int dataFrame, const std::string& tag) {
 	LOGI("ReSTIR_GI2: wrote %s (%u lights, frame %d)\n", path.string().c_str(), lightHistogramLightCount, dataFrame);
 }
 void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
+	if (!debugBufferFullSize) {
+		LOGW("ReSTIR_GI2: debug buffer is a 1 element dummy (it was created before a dump / save frame was "
+		     "armed); restart with <debugDump> / RESTIR_GI2_DEBUG_DUMP or SAVE_FRAME set\n");
+		return;
+	}
 	const VkExtent2D extent = gBuffers.getSize();
 	if (debugBuffer.buffer == VK_NULL_HANDLE || debugBuffer.allocation == VK_NULL_HANDLE) {
 		LOGE("ReSTIR_GI2: debug buffer is not available, no debug dump written\n");
@@ -2527,6 +2547,11 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 // the SPEC 5.4 rejection (back side / degenerate distance / non finite); it is counted separately
 // because those pixels hand a 0 weight to the merge, they are not an error by themselves.
 void ReSTIR_GI2::logJacobianStatistics(int dataFrame) {
+	if (!debugBufferFullSize) {
+		LOGW("ReSTIR_GI2: debug buffer is a 1 element dummy (it was created before a dump / save frame was "
+		     "armed); restart with <debugDump> / RESTIR_GI2_DEBUG_DUMP or SAVE_FRAME set\n");
+		return;
+	}
 	const VkExtent2D extent = gBuffers.getSize();
 	if (debugBuffer.buffer == VK_NULL_HANDLE || debugBuffer.allocation == VK_NULL_HANDLE) {
 		LOGW("ReSTIR_GI2: frame %d: no J_t statistics, the debug buffer is not available\n", dataFrame);
