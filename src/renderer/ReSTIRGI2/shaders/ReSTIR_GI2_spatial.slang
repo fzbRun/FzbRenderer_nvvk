@@ -281,6 +281,18 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         ++mergedCount;
     }
 
+    // B4 diagnostic: give every candidate the canonical's (W, p_hat_<-) pair, so m_j and w_j use one
+    // set of quantities and the only difference left between a candidate and the canonical is the
+    // sample position.  Deliberately not an estimator -- a bisection probe only.
+    if (pushConst.diagForcePairOwn != 0) {
+        const float pHatOwn = pixelData.reservoir.pHat;
+        const float WOwn = (pixelData.sourcePdf > 0.0f) ? (1.0f / pixelData.sourcePdf) : 0.0f;
+        for (int i = 0; i < mergedCount; ++i) {
+            candidates[i].pHatLeft        = pHatOwn;
+            candidates[i].reservoir.W     = WOwn;
+        }
+    }
+
     //------------------------------------------------------------------------------------------
     // MIS + merge phase (SPEC 4.2, |R| = 1)
     //------------------------------------------------------------------------------------------
