@@ -245,6 +245,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                         if (visible) {
                             // f(Y_j) and p_hat_cur(Y_j) share this single BSDF evaluation
                             // (SPEC 2.2 / V11 / V12), exactly like the canonical candidate's.
+                            // P_j^cur is *re-evaluated* here: the candidate's own stored radiance L_j
+                            // with THIS receiver's bsdf / cos.  Never this pixel's radiance, and never
+                            // the neighbour's stored p_hat -- that one only enters as the pulled-back
+                            // P_j^<- below.  Do not "optimise" it back into a reuse of the stored value.
                             const float3 bsdf = getBSDF(materialCur, wi, normalCur, pixelData.outgoing,
                                                         TBNCur, true /* isExt: always true here */);
                             // Phase C: the MIS target carries the receiver cosine (the same helper as

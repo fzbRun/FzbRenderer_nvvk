@@ -223,7 +223,9 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                                                     outgoing, TBNCur, true);  // isExt, as in initialMain
                     fPrev = bsdfPrev * cosAtReceiverPrev * previousSample.radiance;
                     // Phase C: the target carries the *current receiver's* cosine, via the same helper
-                    // as the canonical / spatial targets.
+                    // as the canonical / spatial targets.  Re-evaluated from the candidate's own
+                    // radiance L_j (previousSample.radiance) with this receiver's bsdf / cos; the stored
+                    // p_hat is only used as the pulled-back P_j^<- (pPrevMapped) below.
                     pHatCurPrev = giTargetFunction(previousSample.radiance, bsdfPrev, cosAtReceiverPrev);
                 }
             }
