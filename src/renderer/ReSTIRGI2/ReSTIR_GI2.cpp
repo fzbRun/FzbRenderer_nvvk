@@ -2396,11 +2396,11 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 
 	// Only a strided grid of pixels is dumped (~900 lines at the default stride 32, 25% of the image
 	// at stride 2, every pixel at stride 1), never a subsample of the image data itself.
-	// Columns (46): x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
+	// Columns (49): x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
 	//          m_c_spatial C sumM_j weightSum matIdx cosX1 depthX1
 	//          c0W c0J c0Pcur c0Pleft c0M c0Vis  c1W c1J c1Pcur c1Pleft c1M c1Vis
 	//          c2W c2J c2Pcur c2Pleft c2M c2Vis  w_c sumWj
-	//          c0Psrc c1Psrc c2Psrc c0M_j c1M_j c2M_j
+	//          c0Psrc c1Psrc c2Psrc c0M_j c1M_j c2M_j  c0x1x c0x1y c0x1z
 	//   (the first six are the M1 layout, m_prev/m_c/pHatCurPrev/J_t are the M2 temporal MIS self
 	//    check, lr/lg/lb are the SPEC 3.6 linear HDR radiance that the unbiased energy test has to
 	//    use instead of the tonemapped 8-bit image -- with RESTIR_GI2_DUMP_ACCUM=1 these three hold
@@ -2415,11 +2415,14 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 	//    The appended 6 columns (Step 2 attribution, dump only) are p_source_j of slots 0/1/2 followed
 	//    by M_j of slots 0/1/2, so W_j * p_source_j == 1 and rho_j = p_source_c / p_source_j can be
 	//    checked offline.  Columns 0..39 are byte for byte what they always were.
+	//    The appended 3 columns (anchor, dump only) are the world space x1 the pixel shaded
+	//    (hitPosX1.x/y/z), so an analytic fixture is evaluated at the measured geometry instead of a
+	//    camera reprojection.  Columns 0..45 are byte for byte what they were before this append.
 	//    DEBUG_DUMP = 0 means none of the appended columns is ever written.)
 	const uint32_t gridStep = uint32_t(std::clamp(debugDumpStride, 1, 64));
 	const uint32_t gridWidth = (extent.width + gridStep - 1) / gridStep;
 	const uint32_t gridHeight = (extent.height + gridStep - 1) / gridStep;
-	char line[2048];   // 46 columns, Phase E + Step 2 attribution
+	char line[2048];   // 49 columns, Phase E + Step 2 attribution + anchor x1
 	uint32_t gridPointCount = 0;
 	// Statistics for the temporal MIS self check (SPEC 4.2): on a static scene every pixel that did
 	// merge a temporal candidate must report m_prev == c / (1 + c), i.e. 20/21 once c = min(M,20) = 20.
@@ -2464,7 +2467,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			std::snprintf(line, sizeof(line),
 				"%u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
 				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
-				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
 				x, y, debugPixel.W, debugPixel.p_source, debugPixel.M, debugPixel.pHat,
 				debugPixel.misWeightPrev, debugPixel.misWeightCur, debugPixel.pHatCurPrev,
 				debugPixel.jacobianTemporal, debugPixel.linearColor.x, debugPixel.linearColor.y,
@@ -2479,7 +2482,8 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 				debugPixel.candB[2].x, debugPixel.candB[2].y,
 				debugPixel.wCanonical, debugPixel.sumWj,
 				debugPixel.candPsrc.x, debugPixel.candPsrc.y, debugPixel.candPsrc.z,
-				debugPixel.candM.x, debugPixel.candM.y, debugPixel.candM.z);
+				debugPixel.candM.x, debugPixel.candM.y, debugPixel.candM.z,
+				debugPixel.hitPosX1.x, debugPixel.hitPosX1.y, debugPixel.hitPosX1.z);
 			file << line;
 			++gridPointCount;
 		}

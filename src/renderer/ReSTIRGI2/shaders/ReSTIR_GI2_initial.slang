@@ -267,6 +267,9 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         // Step 2 attribution columns (dump only): p_source_j / M_j of the three candidate slots.
         debugPixel.candPsrc = float4(0.0f);
         debugPixel.candM = float4(0.0f);
+        // Anchor dump (dump only, appended after the 46 existing text columns): x1 in world space, so
+        // the analytic fixture is evaluated at the measured hit position.
+        debugPixel.hitPosX1 = float4(pixelData.hitPos, 0.0f);
         // Bucketing columns (appended after the 17 original ones): x1 material index, the canonical
         // direction's cosine at x1, and the camera distance of x1.  matIdx = -1 means "no surface"
         // (miss); cosX1 = 0 means "no canonical direction" (light surface / degenerate BSDF sample).
