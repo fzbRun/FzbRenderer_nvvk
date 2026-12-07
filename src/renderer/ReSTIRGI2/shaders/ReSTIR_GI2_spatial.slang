@@ -145,8 +145,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // the spatial pass is a separate entry point without a payload, so it is rebuilt here from the
     // stored UV with the same guard traceSurface() uses.
     BSDFMaterial materialCur = sceneInfo.materials[pixelData.materialIndex];
-    if ((materialCur.materialMapIndex.x >= 0 || materialCur.materialMapIndex.y >= 0 ||
-         materialCur.materialMapIndex.z >= 0) &&
+    if ((materialCur.materialMapIndex.x >= 0 || materialCur.materialMapIndex.y >= 0 || materialCur.materialMapIndex.z >= 0) &&
         any(pixelData.texCoords != float2(0.0f, 0.0f)))
         getBSDFTextureData(materialCur, pixelData.texCoords);
 
@@ -165,8 +164,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     const int neighborCount = clamp(pushConst.spatialNeighbors, 0, ReSTIR_GI2_MaxSpatialNeighbors);
     uint offsetStart = 0;
     if (neighborCount > 0)
-        offsetStart = min(uint(rand(randomSeed) * float(ReSTIR_GI2_NeighborOffsetCount)),
-                          uint(ReSTIR_GI2_NeighborOffsetCount - 1));
+        offsetStart = min(uint(rand(randomSeed) * float(ReSTIR_GI2_NeighborOffsetCount)), uint(ReSTIR_GI2_NeighborOffsetCount - 1));
 
     const int2 groupMin = int2(threadIndex) - int2(groupThreadIndex);
 
@@ -189,18 +187,15 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         const int2 neighborPixel = int2(threadIndex) + getNeighborOffset(offsetIndex);
 
         // These are the only legal early outs (SPEC 3.5): bounds and geometry, never sample content.
-        if (any(neighborPixel < int2(0, 0)) || any(neighborPixel >= int2(screenSize)))
-            continue;
+        if (any(neighborPixel < int2(0, 0)) || any(neighborPixel >= int2(screenSize))) continue;
 
         const SpatialNeighborTile neighbor = getNeighborTile(neighborPixel, groupMin, sceneInfo.cameraPosition);
         const int neighborMaterialIndex = int(neighbor.hitNormalMat.w);
-        if (neighborMaterialIndex < 0)
-            continue;   // no surface behind that pixel (G-buffer only, V18)
+        if (neighborMaterialIndex < 0) continue;   // no surface behind that pixel (G-buffer only, V18)
 
         const float3 neighborHitPos = neighbor.hitPosDepth.xyz;
         const float  depthNeighbor = neighbor.hitPosDepth.w;
-        if (!IsValidNeighbor(normalCur, neighbor.hitNormalMat.xyz, depthCur, depthNeighbor))
-            continue;   // normal > 0.5 dot, relative depth < 0.1 (SPEC 3.5 / guide 9.2)
+        if (!IsValidNeighbor(normalCur, neighbor.hitNormalMat.xyz, depthCur, depthNeighbor)) continue;   // normal > 0.5 dot, relative depth < 0.1 (SPEC 3.5 / guide 9.2)
 
         SpatialCandidate candidate;
         candidate.reservoir  = tileToReservoir(neighbor);
@@ -240,8 +235,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                         // still contributes weight.  p_hat is allowed to omit V, f is not -- here f
                         // and p_hat share the single BSDF evaluation below, behind the same
                         // visibleToSample() gate, so omitting the ray drops V from f as well.
-                        const bool visible = (pushConst.spatialVisibility == 0) ||
-                                             visibleToSample(receiverCur, candidate.reservoir.position);
+                        const bool visible = (pushConst.spatialVisibility == 0) || visibleToSample(receiverCur, candidate.reservoir.position);
                         if (visible) {
                             // f(Y_j) and p_hat_cur(Y_j) share this single BSDF evaluation
                             // (SPEC 2.2 / V11 / V12), exactly like the canonical candidate's.
@@ -257,30 +251,14 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                             candidate.f = bsdf * cosAtReceiver * candidate.reservoir.radiance;
                             candidate.pHatLeft = candidate.reservoir.pHat / jacobian;   // p_hat_{<-j}
                             candidate.jacobian = jacobian;
-                            if (!isfinite(candidate.pHatCur) || candidate.pHatCur < 0.0f)
-                                candidate.pHatCur = 0.0f;
-                            if (!isfinite(candidate.pHatLeft) || candidate.pHatLeft < 0.0f)
-                                candidate.pHatLeft = 0.0f;
+                            if (!isfinite(candidate.pHatCur) || candidate.pHatCur < 0.0f) candidate.pHatCur = 0.0f;
+                            if (!isfinite(candidate.pHatLeft) || candidate.pHatLeft < 0.0f) candidate.pHatLeft = 0.0f;
                         }
-                        else {
-                            rejectReason = 3;   // statistics only
-                        }
-                    }
-                    else {
-                        rejectReason = 2;       // statistics only: receiver cosine <= 0
-                    }
-                }
-                else {
-                    rejectReason = 2;           // statistics only: degenerate receiver distance
-                }
-            }
-            else {
-                rejectReason = 1;               // statistics only: shift Jacobian rejected
-            }
-        }
-        else {
-            rejectReason = 4;                   // statistics only: environment sample
-        }
+                        else rejectReason = 3; // statistics only
+                    } else rejectReason = 2; // statistics only: receiver cosine <= 0
+                } else rejectReason = 2; // statistics only: degenerate receiver distance
+            } else rejectReason = 1; // statistics only: shift Jacobian rejected
+        } else rejectReason = 4; // statistics only: environment sample
 
         // Statistics only: a candidate that failed the validity chain keeps m_j = 0 and is still
         // counted in C (SPEC 3.5 / V1: the neighbour set must not depend on the sample content).
@@ -319,16 +297,13 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         // A candidate that cannot produce y has P_j^cur = P_j^<- = 0, so m_j = 0 and its share falls
         // back to the canonical candidate (SPEC 3.5: "m_i = 0 when source i cannot produce y").
         const float denominator = candidates[i].pHatCur + (C - 1.0f) * candidates[i].pHatLeft;
-        candidates[i].misWeight = (denominator > 0.0f)
-                                      ? ((C - 1.0f) / C) * candidates[i].pHatLeft / denominator
-                                      : 0.0f;
+        candidates[i].misWeight = (denominator > 0.0f) ? ((C - 1.0f) / C) * candidates[i].pHatLeft / denominator : 0.0f;
         if (!(candidates[i].pHatCur > kMinPHatCur) && candidates[i].misWeight > 0.0f) {
             candidates[i].misWeight = 0.0f;   // Phase B guard, see the comment above
             ++nearSpecularGuarded;            // statistics only
         }
         misSum += candidates[i].misWeight;
-        if (candidates[i].misWeight == 0.0f)
-            ++zeroWeightCandidates;   // statistics only
+        if (candidates[i].misWeight == 0.0f) ++zeroWeightCandidates;   // statistics only
     }
     // m_c = 1 - sum m_j: mathematically equal to the sum form of SPEC 4.2 but it satisfies the
     // partition of unity to floating point accuracy for free (SPEC 4.2 "code shape").
