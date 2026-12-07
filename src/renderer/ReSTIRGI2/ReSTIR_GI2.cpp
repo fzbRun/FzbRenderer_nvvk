@@ -269,12 +269,11 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	directOnly = readXmlInt(block, "directOnly", 0, 0, 1);
 	readEnvInt("RESTIR_GI2_DIRECT_ONLY", directOnly, 0, 1);
 
-	// Phase D: x1 NEE switch.  Source priority: env RESTIR_GI2_NEE_X1 > xml <neeAtX1> > default 1.
-	// 1 = initialMain runs evalNEE() at x1 and shadeMain adds the direct term (historical behaviour,
-	// every baseline).  0 = the direct term is dropped and the RNG is rolled back, so x2 and every
-	// downstream pass draw the same numbers as with 1.  It is NOT a BSDF-only estimator: the declared
-	// lights then contribute nothing at all (NEE skipped AND rule 1 still zeroes x2 hits on them).
-	pushConstant.neeAtX1 = readXmlInt(block, "neeAtX1", 1, 0, 1);
+	// Phase A: x1 NEE switch, default 0.  Source priority: env RESTIR_GI2_NEE_X1 > xml <neeAtX1> >
+	// default 0.  0 = the shipped BSDF-only direct light: the direct term is dropped (directLight = 0)
+	// and the RNG is rolled back, while rule 1 is gated off so the BSDF sample at x2 covers the
+	// declared lights.  1 = the pre-Phase-A behaviour (evalNEE at x1, rule 1 active).
+	pushConstant.neeAtX1 = readXmlInt(block, "neeAtX1", 0, 0, 1);
 	readEnvInt("RESTIR_GI2_NEE_X1", pushConstant.neeAtX1, 0, 1);
 	// Phase D: rule 1 switch (Phase C: "x2 on a declared emitter -> radiance 0").  Source priority:
 	// env RESTIR_GI2_ZERO_DECLARED_EMITTER_HIT > xml <zeroDeclaredEmitterHit> > default 1.  0 = x2
@@ -390,17 +389,19 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 		 "the allowed light count follows once the light list is built)\n",
 		directOnly, lightMask);
 	// Phase D: the two diagnostic switches.  Both default to 1, i.e. the certified Phase C behaviour.
-	// The neeAtX1 wording is deliberately blunt: 0 drops the direct term, it does not re-estimate it.
-	LOGI("ReSTIR_GI2: neeAtX1 = %d (env RESTIR_GI2_NEE_X1 > xml <neeAtX1> > default 1; 0 = the direct term is "
-		 "dropped entirely, NOT an unbiased BSDF-only estimate)\n",
+	// Phase A: the shipped default is 0 (pure BSDF-sampled direct light, rule 1 gated off).
+	// The wording is deliberately blunt: 0 drops the x1 direct term, the direct light is then carried
+	// by the BSDF sample at x2.
+	LOGI("ReSTIR_GI2: neeAtX1 = %d (env RESTIR_GI2_NEE_X1 > xml <neeAtX1> > default 0; 0 = the x1 NEE direct "
+		 "term is dropped AND rule 1 is gated off, so the BSDF sample at x2 carries the direct light; "
+		 "1 = pre-Phase-A behaviour)\n",
 		pushConstant.neeAtX1);
 	LOGI("ReSTIR_GI2: zeroDeclaredEmitterHit = %d (env RESTIR_GI2_ZERO_DECLARED_EMITTER_HIT > xml "
-		 "<zeroDeclaredEmitterHit> > default 1; 0 = x2 takes the material emissive of a declared emitter, and "
-		 "neeAtX1 = 0 + this 0 is the BSDF-only estimator)\n",
+		 "<zeroDeclaredEmitterHit> > default 1; only active while neeAtX1 = 1)\n",
 		pushConstant.zeroDeclaredEmitterHit);
 	if (misStats != 0)
 		LOGI("ReSTIR_GI2: MIS stats armed (RESTIR_GI2_MIS_STATS = 1): spatialMain stores m_j / rejection "
-			 "bookkeeping per pixel and four 'mis stats' lines are logged per frame; the estimator and "
+			 "bookkeeping per pixel and six 'mis stats' lines are logged per frame; the estimator and "
 			 "the random stream are unchanged\n");
 	if (mCap != int(kGIReservoirMCapDefault))
 		LOGW("ReSTIR_GI2: M cap = %d differs from the certified default %g; the M2-M4 baselines were produced "
@@ -550,29 +551,26 @@ void ReSTIR_GI2::uiRender() {
 			UIModified = true;
 		}
 		ImGui::TextDisabled("off: J_t = 1 (ReSTIR GI 2021 temporal stage); on: real shift Jacobian");
-		// Phase D: the two direct-light diagnostic switches (push constants like temporalJacobian, so
-		// an edit goes through the UIModified -> requestReset() path and restarts the history).
-		// Semantics (also in the push constant comment): with "NEE at x1" OFF the direct term is
-		// dropped, *not* re-estimated by the BSDF path -- the declared <light> emitters are zeroed at
-		// x2 by rule 1, so the image loses all lamp illumination.  Turning the rule 1 switch off as
-		// well is what turns the pair into a BSDF-only estimator; its convergence check is that the
-		// image agrees with the neeAtX1 = 1 one.
+		// Phase A: the x1 NEE switch, default OFF.  "NEE at x1" OFF drops the directLight term and
+		// gates rule 1 off, so the BSDF sample at x2 carries the direct light: this is the shipped
+		// pure-BSDF-sampled direct light estimator.  ON restores the pre-Phase-A behaviour (x1 NEE
+		// direct light + rule 1, i.e. the BSDF sample must not repeat the emitter).
 		bool neeAtX1 = pushConstant.neeAtX1 != 0;
 		if (ImGui::Checkbox("NEE at x1 (direct light)", &neeAtX1)) {
 			pushConstant.neeAtX1 = neeAtX1 ? 1 : 0;
 			UIModified = true;
 		}
-		ImGui::TextDisabled("OFF: direct term dropped. Declared <light> emitters contribute NOTHING "
-							"(x2 hits on them are zeroed by rule 1), so the image loses all lamp "
-							"illumination -- this is a diagnostic, not an unbiased BSDF-only renderer.");
+		ImGui::TextDisabled("OFF (default): directLight = 0 and rule 1 is gated off -- the BSDF sample at x2 "
+							"carries the direct light (noisier, unbiased). ON: x1 NEE direct light + rule 1 zeroes "
+							"declared-emitter hits at x2 (pre-Phase-A behaviour).");
 		bool zeroDeclaredEmitterHit = pushConstant.zeroDeclaredEmitterHit != 0;
 		if (ImGui::Checkbox("Zero declared emitter hit at x2", &zeroDeclaredEmitterHit)) {
 			pushConstant.zeroDeclaredEmitterHit = zeroDeclaredEmitterHit ? 1 : 0;
 			UIModified = true;
 		}
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("OFF + NEE at x1 OFF = BSDF-only estimator (unbiased, noisy); it must converge to "
-							  "the neeAtX1 = 1 image.");
+			ImGui::SetTooltip("Only active while NEE at x1 is ON: OFF + NEE at x1 OFF = BSDF-only estimator "
+							  "(unbiased, noisy); it must converge to the neeAtX1 = 1 image.");
 		// Spatial reuse: the neighbour count is a push constant, so it can be edited at runtime; the
 		// offset table itself was baked with <spatialRadius> at start-up (restart to change it).
 		int spatialNeighbors = pushConstant.spatialNeighbors;

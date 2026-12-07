@@ -9,16 +9,20 @@ ReSTIR GI（Generalized Resampled Importance Sampling 的 GI 特化）：每像�
 
 ## 当前实现的边界（先读这段）
 
-**本渲染器包含直接光 + 1 次弹射的间接光**；不含 2 次以上的互反射。
-三条路径按定义域互斥划分（见下文的规则 1/2/3/4），**不使用 MIS**：x1 的 NEE = 直接光、x2 的 NEE = 1 次弹射间接光、
-x2 命中"灯表外的发光体" = BSDF 补 NEE 采样域之外的发光体。
+**本渲染器当前是"纯 BSDF 采样的直接光"**：默认 `neeAtX1 = 0`，`directLight` 恒为 0，直接光完全由 x2 的
+BSDF 采样命中发光体（规则 2）估计；规则 1 与 x1 的 NEE 一起被 `neeAtX1 = 0` 关掉。**不含间接光 / 互反射**
+（M6a 的 x2 `evalNEE` 已按 Phase A 回退为 0）。
 
-> **历史对照（pre-M6a）**：Phase C 曾把规则 4（普通面）置 0，即不含 1 次弹射间接光；`camera → x1 → x2(漫反射) → light`
-> 那条路径在 `veach-ajar` 上占 **35.46%** 的能量（151.78 → 97.96，比值 0.6454；证据：Phase C 默认配置的 f31 与
-> `RESTIR_GI2_DIRECT_ONLY=1` 逐字节相同）。M6a 已恢复该路径，那组数字只作历史对照。
+- **`neeAtX1 = 0` 时 `SceneInfo.lights` 与 `isPosOnNeeLightList` 不参与任何成像计算**：规则 1 的
+  `pushConst.neeAtX1 != 0` 短路让 `isPosOnNeeLightList` 根本不被调用；`evalNEE` 在 x1 仍被调用但返回值被丢弃、
+  随机流回滚（保持与 `neeAtX1 = 1` 逐位相同的随机流，是诊断开关的刻意设计，不是灯表参与成像）。
+  灯表的声明只影响 `neeAtX1 = 1` 的可选路径（x1 NEE + 规则 1）。
+- **回退路径**：`neeAtX1 = 1`（+ `zeroDeclaredEmitterHit = 1`）恢复 pre-Phase-A 行为（x1 NEE 直接光 + 规则 1）；
+  `zeroDeclaredEmitterHit` 只在 `neeAtX1 = 1` 时有效。
 
-`isPosOnNeeLightList` 用于**避免与 NEE 重复计数**：两者定义域互补——灯表内归 NEE（x2 落在灯表上 → radiance 0），
-灯表外归 BSDF（x2 落在未声明的发光体上 → 取该材质 `emissive`）。
+> **历史对照（pre-Phase-A）**：`neeAtX1 = 1` 时是 "x1 NEE 直接光 + 规则 1"（Phase C / Phase D / M6a 的默认）。
+> M6a 曾把 x2 普通面改成 `evalNEE(x2)`（1 次弹射间接光），Phase A 已回退；更早 Phase C 的
+> "151.78 → 97.96，35.46%" 那组只作历史对照。
 
 **进一步加 MIS 的前置条件（Phase 2，未做）**：现在的三条路径定义域互斥，所以不需要 MIS。
 若要再让 **BSDF 采样也覆盖已声明的灯**（从而必须在 x1 NEE / x2 NEE 之间分摊权重），
@@ -33,6 +37,8 @@ x2 命中"灯表外的发光体" = BSDF 补 NEE 采样域之外的发光体。
 ```xml
 <sceneXML path = "veach-ajar" />
 <renderer type = "ReSTIR_GI2">
+    <neeAtX1 value="0"/>          <!-- 默认：纯 BSDF 采样的直接光；1 = 回到 x1 NEE（pre-Phase-A） -->
+    <zeroDeclaredEmitterHit value="1"/>  <!-- 只在 neeAtX1=1 时有效 -->
     <spp value="1"/> <maxFrames value="512"/> <mode value="1"/>
     <spatialNeighbors value="3"/> <spatialRadius value="20"/> <spatialVisibility value="1"/>
     <temporalJacobian value="1"/> <mCap value="20"/> <accumulate value="0"/>
@@ -70,30 +76,30 @@ x2 命中"灯表外的发光体" = BSDF 补 NEE 采样域之外的发光体。
 - **删除**：`AreaLight_ReSTIR_GI2` 结构体、`areaLightsBuffer`（创建/上传/描述符/动态刷新）、push constant 的
   `areaLightCount`（槽位 16 改成 `areaSampler`，push constant 仍 96 B）。光源直方图的桶下标改成 SceneInfo 灯下标。
 
-## M6a：x2 的 radiance 规则（x2 的 NEE 回归，不引入 MIS）
+## Phase A：默认 = 纯 BSDF 采样的直接光（`neeAtX1 = 0`）
 
-`initialMain` 里 x2 的 outgoing radiance 在 `evalNEE` / `material.emissive` / `RayMiss` 之间按四条互斥规则决定
-（`isPosOnNeeLightList()`，`ReSTIR_GI2_common.slang`）：
+`initialMain` 里 x2 的 outgoing radiance 按四条规则决定（`isPosOnNeeLightList()`，`ReSTIR_GI2_common.slang`）：
 
 | 条件 | radiance | 理由 |
 |---|---|---|
-| x2 在 NEE 光列表的某盏 `Area` 光源上 | `0` | 该传输（灯 → x1 → 眼）已被 x1 的 NEE 估过，再算就是重复计数 |
-| x2 不在光列表、但材质 emissive 亮度 > 0 | `material.emissive` | NEE 的采样域里没有这块发光体，BSDF 采样是唯一能看见它的估计量（定义域互补） |
+| x2 在 NEE 光列表的某盏 `Area` 光源上，**且 `neeAtX1 = 1`** | `0` | 该传输（灯 → x1 → 眼）已被 x1 的 NEE 估过，再算就是重复计数 |
+| x2 命中材质 emissive 亮度 > 0 的发光体 | `material.emissive` | **默认配置的直接光路径**（灯表内外都走这里） |
 | 光线打空 | `RayMiss(wi)` | 环境，解析 NEE 永远采不到 |
-| 其余（普通面） | **`evalNEE(x2)`**（M6a） | 1 次弹射的间接光；x1 NEE（直接光）与它传输互斥，直接相加，不需要 MIS |
+| 其余（普通面） | `0` | Phase A 只做直接光；M6a 的 x2 `evalNEE` 已回退 |
 
 - `isPosOnNeeLightList()` 自己实现（不复用 `pathTracingCommon.slang` 的 `isPosInLight`：后者循环上界是
   `NEE_MAX_SAMPLE_NUM`(=1)，只判 `lights[0]`）。判定 = 平面距离 `|dot(x2-pos, direction)| < 1e-3` 且
   `edge1/edge2` 解出的 `(u,v) ∈ [0,1]±1e-4`；只判 `LightType::Area`；循环上界 `min(numLights, LIGHT_COUNT)`。
 - `ReSTIR_GI2_temporal.slang`：上一帧样本 `radiance == 0` 时直接跳过 J_t 与可见性射线（权重本来就是 0，
   与 J_t 取什么值无关）。注意这会让这些像素的 J_t 停在 1、`J_t <= 0` 计数下降，**不是 Jacobian 坏了**。
-- **结果（必读）**：`veach-ajar` 的 `meanLum` 回到 **150.68**（512 帧；Phase B 的 151.78 → 0.993×，M6a 没有
-  x2 的 BSDF/灯采样 MIS，0.7% 的差属预期）。`restir_gi2_multilight` 的 reservoir 份额从 pre-M6a 的 **3.92%**
-  升到 **8.70%**，而 `direct` 项完全不变（43.332479）。
-- 收敛口径（`mode=0` + `maxFrames=1` + `ACCUMULATE=1`，512 帧）vs PT `maxDepth=2`（`useNEE=true`，512 帧）：
-  块中位数比值 **1.000**、mean relLumDiff **−0.74%**、斜率 0.997、r = 0.974。
-- 不引入 MIS 的理由：x1 NEE（直接）、x2 NEE（1 次弹射间接）、x2 命中灯表外发光体（BSDF）三者的传输
-  **定义域互斥**，各自在自己区域里是唯一估计量；x2 落在灯表内仍返回 0（那条传输归 x1 NEE）。
+- **结果（512 帧，必读）**：`veach-ajar` 默认配置 reservoir 份额 **0 → 23.64%**（direct = 2.927626，纯 emissive；
+  reservoir = 0.906398）。收敛口径（`mode=0` + `maxFrames=1` + `ACCUMULATE=1`，512 帧）vs PT `maxDepth=1`
+  （`useNEE=true`，512 样本）：**块中位数 0.9894（−1.06%，PASS ±3%）**、meanLum 99.4234 vs 105.6198（0.9413）、
+  mean signed relLumDiff −6.48%、斜率 0.9641、r = 0.9354。回退路径（`neeAtX1 = 1`）同口径：块中位数
+  **1.000000（0.00%）**、meanLum 105.0910 vs 105.6198（0.9950）、mean signed −0.68%、斜率 0.9943、r = 0.9925。
+- **收敛值变了吗？变了。** 线性 HDR 总均值 **3.9488 → 4.0694（+3.05%）**；tonemapped `meanLum` 105.09 → 99.42
+  （−5.4%）。这是 Phase D 追查里已知的"BSDF 灯项比 NEE 高 11.7%"（两臂都不复用，mode 0 对照），**不是 Phase A
+  新引入的**：Phase A 默认配置的成像与旧 "NEE=0 + ZERO=0" 配置的 meanLum 四位小数一致（101.6384 / 101.4815）。
 - 与 `LIGHT_COUNT`/`NEE_MAX_SAMPLE_NUM`/`shiftJacobian`/空间复用 J 的用法无关。
 
 ## 冻结基线
@@ -101,7 +107,24 @@ x2 命中"灯表外的发光体" = BSDF 补 NEE 采样域之外的发光体。
 `veach-ajar`、1280×720、`J_t=1`、`k=3`、`SPATIAL_VISIBILITY=1`、`ACCUMULATE=0`、`maxFrames=512`、
 **不设任何 env**、`SAVE_FRAME=1,2,3,7,31,32`：
 
-**M6a 重取的 6 个 SHA（x2 NEE 回归之后）**：
+**Phase A 重取的 6 个 SHA（`neeAtX1` 默认 0 之后）**：
+
+```
+f1  6F6B513B1915C76B9493C13B775BDBC063CB04544FC3BBBEB02D55C0BA976D6D
+f2  455288EA396C9C201C132CF6FE2894163E537BF9CF4A4C84CCBDCC7C4878070F
+f3  52D47688F9AF8A454A71C260D09ACE170EFB1E4084911A2F34F48F7EC55B9FE6
+f7  3374F1149FE76874CC0DBECE1832D638C5076174A6033CDF7D1335A6D00799B3
+f31 35B794AED0AA0BD0E3152BDF801B010EE9E56E14325D41FAEA8A34FC8729C86F
+f32 AAB77DCEDD6E882EA009C953A74D5B1E95943A6E05FDF4CBC0243471F8DA9EF7
+```
+
+`meanLum` = 16.0255 / 37.5490 / 75.6178 / 148.2421 / 132.5006 / 131.6697。
+**注意 f1..f32 全部落在 BSDF-only 的 burn-in 里**（reservoir 链要到 ~200 帧才稳；512 帧稳态 `meanLum` = 101.48，
+与 256 帧的 101.64 差 −0.15%）。这组 SHA 只用于确定性/回归，不要拿 f31 当收敛值。
+
+**pre-Phase-A 的 M6a 6 个 SHA（`f1 8B76B5DA…` 那组，meanLum 138.3488 / … / 151.7325）自 Phase A 起作废，只作历史对照**：
+
+**M6a 的 6 个 SHA（x2 NEE 回归之后，pre-Phase-A）**：
 
 ```
 f1  8B76B5DA9C621D610CD932EF28BECB229BA01E06C50DD6D1279EE1414CBF8D9F

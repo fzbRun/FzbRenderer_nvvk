@@ -4,14 +4,14 @@
 // reuse (M3), with the reservoir semantics of SPEC section 3 (MakeGIReservoir / CombineGIReservoirs /
 // FinalizeGIResampling).
 //
-// initialMain: primary ray -> x1, one NEE sample at x1 (direct light), one uniform hemisphere
-//              BSDF sample -> x2, and one NEE sample at x2 (M6a, 1-bounce indirect light).  The
-//              radiance baked into the reservoir depends on where x2 landed, in four disjoint cases:
-//              0 when x2 is on a declared light, the material emissive when x2 is on an emissive body
-//              that is not in the light list, RayMiss() for a miss, and evalNEE(x2) for an ordinary
-//              surface.  The three estimators have disjoint domains, so they simply add (no MIS).
-//              Plus the canonical reservoir (M = 1, weightSum = w_c, W = 1 / p_omega).  Reads
-//              H (only for the M1 accumulate carry), writes W (this frame's canonical candidate).
+// initialMain: primary ray -> x1, one uniform hemisphere BSDF sample -> x2, and (Phase A) *no* NEE at
+//              x2.  The radiance baked into the reservoir depends on where x2 landed, in four cases:
+//              the material emissive when x2 is on an emissive body (this is the shipped direct-light
+//              path, because neeAtX1 defaults to 0 and rule 1 is then gated off), 0 when x2 is on an
+//              ordinary surface, RayMiss() for a miss, and 0 for a declared-light hit while neeAtX1 = 1
+//              (that transport belongs to the x1 NEE).  Plus the canonical reservoir (M = 1,
+//              weightSum = w_c, W = 1 / p_omega).  Reads H (only for the M1 accumulate carry), writes
+//              W (this frame's canonical candidate).
 // temporalMain: the temporal merge of M2 with the reprojected reservoir of the previous frame, in
 //              place on W: reads W[this pixel] + H[reprojected / neighbour pixels], writes
 //              W[this pixel] (<ReSTIR_GI2_temporal.slang> owns that block).
@@ -30,14 +30,12 @@
 // same seed (xxhash32(pixel, frame)), so the two runs differ only by the reservoir bookkeeping.
 // Temporal reuse only runs in mode 1, so mode 0 is the untouched M0/M1 single sample baseline.
 //
-// Phase D diagnostic switches (both default 1 = the Phase C behaviour certified by the 6 frame
-// baseline).  pushConst.neeAtX1 = 0 drops the direct term at x1 (evalNEE is still called and its
-// random stream is rolled back, so every downstream draw stays bit identical); that is NOT a BSDF-only
-// estimator, because the declared lights are still zeroed at x2 by rule 1, so they contribute nothing
-// at all and the image loses all lamp illumination.  pushConst.zeroDeclaredEmitterHit = 0 disables
-// rule 1, so x2 takes the declared emitter's material emissive instead; paired with neeAtX1 = 0 this
-// is a genuine BSDF-only estimator, and the convergence check is that its image agrees with the
-// neeAtX1 = 1 image.
+// Phase A: the shipped estimator is the *pure BSDF-sampled direct light*, so pushConst.neeAtX1
+// defaults to 0.  It drops the direct term at x1 (evalNEE is still called and its random stream is
+// rolled back, so every downstream draw stays bit identical to the neeAtX1 = 1 run) and it also gates
+// rule 1 off, so the BSDF sample at x2 keeps the declared emitters and carries the direct light.
+// pushConst.zeroDeclaredEmitterHit only matters while neeAtX1 = 1 (it disables rule 1 there); with
+// neeAtX1 = 1 and zeroDeclaredEmitterHit = 1 the image is the pre-Phase-A one (x1 NEE + rule 1).
 //
 // <accumulate> (default **0** from M2 on) is the temporary M1 device: it sums the shaded color over
 // frames in PixelData.accum / sampleCount and outputs the mean.  It MUST stay off now that the
@@ -620,15 +618,15 @@ bool sampleSphericalRectangle(float3 hitPos, float3 corner, float3 edge1, float3
 //
 // Why the question exists: the reservoir bakes exactly one radiance estimate per path, so what the
 // BSDF sample finds at x2 has to be classified into mutually exclusive cases, and this predicate is
-// the boundary between the first two (M6a keeps the Phase C rule set, it only fills in case 4):
-//   * x2 on a declared area light (this function) -> radiance = 0.  The path "this emitter -> x1 ->
-//     eye" is exactly what the NEE at x1 already estimated (the BSDF sample and the light sample
-//     cover the same transport), so adding it again would count that light twice.
-//   * x2 on an emissive body that is NOT in the light list -> radiance = material emissive.  The NEE
-//     sampling domain does not contain such a body at all, so the BSDF sample is the only estimator
-//     that can see it: the two domains are complementary, nothing is counted twice.
-//   * x2 on an ordinary surface -> evalNEE(x2) (M6a): the 1-bounce indirect light.  x1's NEE is
-//     direct light, this one is one bounce deeper, so the two are disjoint and add without MIS.
+// the boundary between the first two (Phase A: it is only consulted while neeAtX1 != 0):
+//   * x2 on a declared area light (this function), neeAtX1 = 1 and zeroDeclaredEmitterHit = 1 ->
+//     radiance = 0.  The path "this emitter -> x1 -> eye" is exactly what the NEE at x1 already
+//     estimated (the BSDF sample and the light sample cover the same transport), so adding it again
+//     would count that light twice.  With neeAtX1 = 0 there is no x1 NEE, so this test is short
+//     circuited away and the emitter is kept (the shipped BSDF-only direct light).
+//   * x2 on any other emissive body -> radiance = material emissive.  With neeAtX1 = 1 such a body is
+//     outside the NEE sampling domain, so the BSDF sample is the only estimator that can see it.
+//   * x2 on an ordinary surface -> radiance = 0 (Phase A: direct light only, no 1-bounce indirect).
 //
 // Why not pathTracingCommon.slang's isPosInLight(): it loops `i < NEE_MAX_SAMPLE_NUM` (= 1), so it
 // would only ever test lights[0] and silently miss lights[1..].  This renderer's NEE list is

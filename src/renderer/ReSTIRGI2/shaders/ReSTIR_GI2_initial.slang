@@ -134,42 +134,32 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                     samplePos = payload2.hitPos;
                     sampleNormal = payload2.hitNormal;
                     //--------------------------------------------------------------------------------
-                    // M6a: the radiance x2 sends back toward x1.  Four mutually exclusive cases, and the
-                    // whole point is that their domains do not overlap -- which is why no MIS is needed:
-                    //   (1) x2 is on a *declared* area light (the NEE light list) -> 0.  The path
-                    //       "that emitter -> x1 -> eye" is the same transport the NEE at x1 already
-                    //       estimated, so baking it here would count that light twice.
-                    //   (2) x2 is on an emissive body that is NOT in the light list -> the material
-                    //       emissive.  Such a body is outside the NEE sampling domain, so the BSDF
-                    //       sample is the only way to see it; the two domains are complementary.
+                    // Phase A: the radiance x2 sends back toward x1.  Four mutually exclusive cases:
+                    //   (1) x2 is on a *declared* area light (the NEE light list) -> 0, but ONLY while
+                    //       neeAtX1 = 1.  Then the path "that emitter -> x1 -> eye" is the same
+                    //       transport the NEE at x1 already estimated, so baking it here would count
+                    //       that light twice.  With neeAtX1 = 0 there is no x1 NEE and this case falls
+                    //       through to (2): the BSDF sample is the estimator of the direct light.
+                    //   (2) x2 is on an emissive body (declared or not) -> the material emissive.  With
+                    //       neeAtX1 = 0 this is the shipped direct-light path; with neeAtX1 = 1 it only
+                    //       covers bodies outside the NEE sampling domain (complementary domains).
                     //   (3) the ray missed everything -> RayMiss(wi), the environment (kept: the
                     //       analytic NEE can never produce a sky / background sample).
-                    //   (4) M6a: anything else (an ordinary surface) -> evalNEE(x2), i.e. one more
-                    //       bounce of NEE from the second vertex.  This is the 1-bounce indirect light;
-                    //       x1's NEE and this one estimate disjoint transport (direct vs one-bounce
-                    //       indirect), so the two NEE estimates simply add and no MIS is needed.
+                    //   (4) anything else (an ordinary surface) -> 0.  Phase A keeps this at 0: the
+                    //       renderer is a *direct light only* estimator, no 1-bounce indirect light.
                     // Note that traceSurface() already multiplied a back facing material emissive by
                     // 0, so case (2) never returns the emission of a surface we are behind.
                     //--------------------------------------------------------------------------------
-                    // Phase D: rule 1 (case (1) above) is behind pushConst.zeroDeclaredEmitterHit.
-                    // With 1 (default) the behaviour is exactly Phase C.  With 0 the declared emitter's
-                    // own material emissive is used, i.e. the BSDF sample takes over the transport the
-                    // x1 NEE would otherwise estimate (rules 2/3/4 are unchanged).  Paired with
-                    // neeAtX1 = 0 this is a genuine BSDF-only estimator: it is unbiased, its image is
-                    // noisy, and it must converge to the neeAtX1 = 1 image.  That agreement is the
-                    // self check -- if the two converged runs disagree, the NEE/BSDF bookkeeping is
-                    // wrong, not the noise.
-                    if (pushConst.zeroDeclaredEmitterHit != 0 && isPosOnNeeLightList(payload2.hitPos, sceneInfo)) {
+                    // Phase A gate: rule 1 needs BOTH switches.  neeAtX1 = 0 (the default) disables it
+                    // even with zeroDeclaredEmitterHit = 1, which is what lets the BSDF sample see the
+                    // declared lights and makes the default a pure BSDF-sampled direct light estimator.
+                    if (pushConst.zeroDeclaredEmitterHit != 0 && pushConst.neeAtX1 != 0 &&
+                        isPosOnNeeLightList(payload2.hitPos, sceneInfo)) {
                         radiance = float3(0.0f);                      // (1) already in the x1 NEE
                     } else if (luminance(payload2.material.emissive) > 0.0f) {
-                        radiance = payload2.material.emissive;        // (2) unlisted emitter
+                        radiance = payload2.material.emissive;        // (2) emitter (declared or not)
                     } else {
-                        // (4) M6a: an ordinary surface is no longer black.  Its own NEE sample estimates
-                        // the light it receives one bounce deeper (same argument list as the x1 NEE,
-                        // evaluated at x2: position / shading normal / outgoing = -wi / TBN / material).
-                        radiance = evalNEE(randomSeed, payload2.hitPos, payload2.hitNormal,
-                                           payload2.outgoing, payload2.TBN, payload2.material,
-                                           payload2.isExt);
+                        radiance = float3(0.0f);                      // (4) ordinary surface: direct light only
                     }
                 } else {
                     // Background / sky is never part of the analytic NEE, so it is sampled here.

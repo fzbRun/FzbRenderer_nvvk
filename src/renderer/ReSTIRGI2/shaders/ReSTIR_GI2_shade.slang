@@ -40,9 +40,9 @@ void shadeMain(uint2 threadIndex : SV_DispatchThreadID) {
     // and their shares of the image mean therefore add up to 100%.
     //   * direct    = emissive (L_e seen directly at x1) + directLight (the NEE at x1)
     //   * reservoir = f(z) * W (mode 1) or f(z) / p_source (mode 0), i.e. everything the second
-    //                 bounce contributes.  From M6a on this is nonzero wherever x2 is an ordinary
-    //                 surface (its own NEE = 1-bounce indirect light), an emissive body outside the
-    //                 NEE light list, or the ray missed the scene; only a declared-light hit is 0.
+    //                 bounce contributes.  Phase A (default neeAtX1 = 0): this is the *direct light*
+    //                 sampled by the BSDF, i.e. nonzero wherever x2 landed on an emissive body (the
+    //                 declared lights included, rule 1 being gated off); an ordinary surface is 0.
     // Written *before* the accumulate block below, so the number is the single frame estimate.
     if (pushConst.termStats != 0) {
         termStatsBuffer[pixelIndex] = float2(luminance(directTerm), luminance(reservoirTerm));
