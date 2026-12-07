@@ -133,33 +133,16 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                 if (traceSurface(ray2, payload2, materialIndex2, texCoords2)) {
                     samplePos = payload2.hitPos;
                     sampleNormal = payload2.hitNormal;
-                    //--------------------------------------------------------------------------------
-                    // Phase A: the radiance x2 sends back toward x1.  Four mutually exclusive cases:
-                    //   (1) x2 is on a *declared* area light (the NEE light list) -> 0, but ONLY while
-                    //       neeAtX1 = 1.  Then the path "that emitter -> x1 -> eye" is the same
-                    //       transport the NEE at x1 already estimated, so baking it here would count
-                    //       that light twice.  With neeAtX1 = 0 there is no x1 NEE and this case falls
-                    //       through to (2): the BSDF sample is the estimator of the direct light.
-                    //   (2) x2 is on an emissive body (declared or not) -> the material emissive.  With
-                    //       neeAtX1 = 0 this is the shipped direct-light path; with neeAtX1 = 1 it only
-                    //       covers bodies outside the NEE sampling domain (complementary domains).
-                    //   (3) the ray missed everything -> RayMiss(wi), the environment (kept: the
-                    //       analytic NEE can never produce a sky / background sample).
-                    //   (4) anything else (an ordinary surface) -> 0.  Phase A keeps this at 0: the
-                    //       renderer is a *direct light only* estimator, no 1-bounce indirect light.
-                    // Note that traceSurface() already multiplied a back facing material emissive by
-                    // 0, so case (2) never returns the emission of a surface we are behind.
-                    //--------------------------------------------------------------------------------
-                    // Phase A gate: rule 1 needs BOTH switches.  neeAtX1 = 0 (the default) disables it
-                    // even with zeroDeclaredEmitterHit = 1, which is what lets the BSDF sample see the
-                    // declared lights and makes the default a pure BSDF-sampled direct light estimator.
+                    // x2 送回 x1 的辐射度：默认取该点的自发光（发光体才非零，普通面天然为 0）。
+                    radiance = payload2.material.emissive;
+                    // 唯一需要覆盖的情况：x2 落在声明过的面光上，且 x1 的 NEE 正在工作
+                    //   => 同一条传输（该发光体 -> x1 -> eye）已被 NEE 估计过，再烘一次就是重复计数。
+                    // 门控必须同时要求 neeAtX1 != 0：neeAtX1 = 0（默认）时 x1 根本没有 NEE，这条
+                    // 传输必须由 BSDF 采样保留，否则默认配置的灯会被整个抹掉（见 push constant 注释）。
+                    // traceSurface() 已把背面的 material emissive 乘 0，所以这里不会取到身后的发光面。
                     if (pushConst.zeroDeclaredEmitterHit != 0 && pushConst.neeAtX1 != 0 &&
                         isPosOnNeeLightList(payload2.hitPos, sceneInfo)) {
-                        radiance = float3(0.0f);                      // (1) already in the x1 NEE
-                    } else if (luminance(payload2.material.emissive) > 0.0f) {
-                        radiance = payload2.material.emissive;        // (2) emitter (declared or not)
-                    } else {
-                        radiance = float3(0.0f);                      // (4) ordinary surface: direct light only
+                        radiance = float3(0.0f);
                     }
                 } else {
                     // Background / sky is never part of the analytic NEE, so it is sampled here.
