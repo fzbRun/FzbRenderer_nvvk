@@ -24,6 +24,12 @@ canonical 方向由共享的 `BSDF_SAMPLE` 采样、`getPdf` 给出立体角密�
   （纯 emissive）、`reservoir = 1.066857`、**reservoir 份额 26.71%** —— **不是 0**。旧文档里
   "`veach-ajar` 上 reservoir 恒为 0" 只在 `neeAtX1 = 1` + 规则 1 时成立（那是 pre-Phase-A 的默认）。
 - **直接光由谁提供**：**BSDF 采样**（默认），x1 的 NEE **只在手动开启 `neeAtX1 = 1` 时**提供。
+- **默认配置的已知特征（中性事实，不是缺陷）**：默认是**纯 BSDF 采样的直接光**，1 spp 预览会明显**更暗更噪**
+  （`veach-ajar` f31 `meanLum` **≈48 vs NEE 路径 ≈105**），**收敛值不受影响**（4096 帧 @vs PT `maxDepth=1`
+  = **0.9921**）。**需要平滑预览**时可用 `RESTIR_GI2_NEE_X1=1`（NEE 路径 512 帧即收敛，见帧数规则）。
+- **头号内部正确性证据**：两个**独立估计量**在 4096 帧下收敛到 **0.3% 以内** ——
+  NEE 路径 **0.9951** vs BSDF 路径 **0.9921**（都以 PT `maxDepth=1` 为参照）。两条路径的实现与采样方式完全不同，
+  却不依赖任何"外部渲染器约定"地对上，这是本项目最硬的一条自证。
 
 ### 四象限：`neeAtX1` × `zeroDeclaredEmitterHit`
 
@@ -56,11 +62,16 @@ canonical 方向由共享的 `BSDF_SAMPLE` 采样、`getPdf` 给出立体角密�
 
 构建：`cmake --build build --config Release --target FzbRenderer_nvvk`（增量；改 `.slang` 后删同名 `.spv`）。
 
-**默认 `spatialNeighbors = 0`（正确性优先）**：k > 0 的 spatial 复用带着已知的 k 依赖偏差
-（4096 帧收敛：`k0/PT = 0.9921`、`k3/PT = 1.1073` ⇒ **`k3/k0 = +11.6%`**；线性域 B4–B9 近似常数 **~1.5×**），
-默认值会污染后续所有对比，所以默认关掉。代价只是噪声：跨 seed `sqrt(var)` 约 **16.75 vs 9.80**。
-**要用 k > 0 时必须同时报告这条已知偏差**。下一个里程碑 = **Talbot MIS**，验收：
+**默认 `spatialNeighbors = 0`（临时，挂 Talbot MIS，与 NEE 无关）**：
+`k > 0` 的 spatial 复用带着**已知偏差**（4096 帧收敛：`k0/PT = 0.9921`、`k3/PT = 1.1073` ⇒ **`k3/k0 = +11.6%`**；
+线性域 B4–B9 近似常数 **~1.5×**）。机制已定稿：**defensive pairwise MIS（Eq 38）的 `m_j` 尺度不变，
+压不住 `p_source` 极小、`W_j` 极大的尾部候选**（top 1% 候选占 `Σw` 的 81%，其 `m_j` 与普通候选无差别 0.190 vs 0.188）。
+代价只是噪声：跨 seed `sqrt(var)` 约 **16.75 vs 9.80**。
+**要用 k > 0 时必须同时报告这条已知偏差。** 默认值会在 **Talbot MIS** 落地后重新评估，验收：
 `k = 0/1/2/3` @4096 收敛值两两一致（块中位数 1.00 ± 2%）。
+
+**运行中动态打开 `debugDump` / `saveFrame` 需要重启**：未开启时 debug buffer 只分配 **1 个元素占位**（160 B，
+原为 140.62 MiB 满尺寸），占位状态下 `writeDebugDump` 只打一条警告并跳过，避免重建缓冲时描述符指向旧 buffer。
 
 **自动化/实验用的环境变量**（优先级：env > xml > 内置默认）
 `RESTIR_GI2_SAVE_FRAME`（支持逗号列表，如 `1,2,3,7,31,32` → `restir_gi2_snapshot_f<N>.png`）、
