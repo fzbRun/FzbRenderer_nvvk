@@ -58,7 +58,10 @@ canonical 方向由共享的 `BSDF_SAMPLE` 采样、`getPdf` 给出立体角密�
 
 **自动化/实验用的环境变量**（优先级：env > xml > 内置默认）
 `RESTIR_GI2_SAVE_FRAME`（支持逗号列表，如 `1,2,3,7,31,32` → `restir_gi2_snapshot_f<N>.png`）、
-`RESTIR_GI2_DEBUG_DUMP` + `RESTIR_GI2_DEBUG_DUMP_STRIDE`（dump 17 列文本，含 `W/p_source/M/pHat/.../lr lg lb` 线性色）、
+`RESTIR_GI2_DEBUG_DUMP` + `RESTIR_GI2_DEBUG_DUMP_STRIDE`（dump **20 列**文本：原来的 17 列
+`x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb m_c_spatial C sumM_j weightSum` 顺序与含义不变，
+末尾追加 `matIdx`（x1 材质索引，-1 = 无表面）、`cosX1`（canonical 方向在 x1 的余弦，0 = 无候选）、
+`depthX1`（x1 的相机距离，m）；`lr lg lb` 是线性色）、
 `RESTIR_GI2_MCAP`、`RESTIR_GI2_TEMPORAL_JACOBIAN`、`RESTIR_GI2_SPATIAL_NEIGHBORS`、`RESTIR_GI2_SPATIAL_VISIBILITY`、
 `RESTIR_GI2_SEED_BASE`、`RESTIR_GI2_CAMERA_PAN` + `RESTIR_GI2_CAMERA_PAN_FRAMES`（脚本化相机平移，测试用）、
 `RESTIR_GI2_DIRECT_ONLY` + `RESTIR_GI2_LIGHT_MASK`（调试：跳过 GI 项 / 只让指定位的灯参与 NEE）、

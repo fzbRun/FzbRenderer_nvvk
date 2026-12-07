@@ -125,7 +125,9 @@ CHECK_STRUCT_ALIGNMENT(PixelData_ReSTIR_GI2)
 //   pos = corner v0, edge1 = v1 - v0, edge2 = v3 - v0, direction = normalize(cross(edge1, edge2)),
 //   any point = pos + u * edge1 + v * edge2, u/v in [0,1], area = |cross(edge1, edge2)|.
 
-// SPEC appendix A2: 64 B per pixel debug readback (text dump, never a PNG).
+// SPEC appendix A2: per pixel debug readback (text dump, never a PNG).  It was 64 B / 17 columns;
+// the bucketing columns appended at the end grow it to 80 B / 20 columns (the first 17 are
+// byte for byte what they always were).
 // The first four floats are the M1 layout (unchanged, so existing dump parsers keep working); the
 // next four M2 floats are the temporal MIS self check, the next three are the SPEC 3.6 linear HDR
 // color (the shaded estimate *before* the tonemapper, which is what the energy bias test needs:
@@ -156,6 +158,14 @@ struct DebugPixel_ReSTIR_GI2 {
 	// 4 = the ratio was non finite or <= 0 (SPEC 5.4).  It occupies the slot M1 called `padding`, so
 	// the readback size (64 B) and the 17 text columns of the dump are unchanged.
 	float jacobianRejectReason;  // 60
+	// Bucketing follow-up (diagnostic only).  Written by initialMain inside the same
+	// `if (pushConst.debugDump != 0)` block that fills the columns above, so DEBUG_DUMP = 0 does not
+	// touch them and the rendered image / random stream are unaffected.  They let the offline deficit
+	// analysis bucket pixels by material, canonical cosine and camera depth.
+	float matIdx;                // 64  x1 material index (pixelData.materialIndex); -1 = no surface
+	float cosX1;                 // 68  dot(wi_canonical, n1); 0 when there is no canonical direction
+	float depthX1;               // 72  |x1 - cameraPosition| in metres; 0 when there is no surface
+	float padding0;              // 76  keeps sizeof a multiple of 8 (CHECK_STRUCT_ALIGNMENT)
 };
 CHECK_STRUCT_ALIGNMENT(DebugPixel_ReSTIR_GI2)
 
@@ -300,7 +310,7 @@ static_assert(offsetof(PixelData_ReSTIR_GI2, accum) == 144, "PixelData.accum");
 static_assert(offsetof(PixelData_ReSTIR_GI2, sampleCount) == 156, "PixelData.sampleCount");
 static_assert(offsetof(PixelData_ReSTIR_GI2, texCoords) == 160, "PixelData.texCoords");
 
-static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 64, "DebugPixel_ReSTIR_GI2 sizeof changed");
+static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 80, "DebugPixel_ReSTIR_GI2 sizeof changed");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, p_source) == 4, "DebugPixel.p_source");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, M) == 8, "DebugPixel.M");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, pHat) == 12, "DebugPixel.pHat");
@@ -314,6 +324,10 @@ static_assert(offsetof(DebugPixel_ReSTIR_GI2, spatialCandidates) == 48, "DebugPi
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, spatialMisSum) == 52, "DebugPixel.spatialMisSum");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, weightSum) == 56, "DebugPixel.weightSum");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, jacobianRejectReason) == 60, "DebugPixel.jacobianRejectReason");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, matIdx) == 64, "DebugPixel.matIdx");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, cosX1) == 68, "DebugPixel.cosX1");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, depthX1) == 72, "DebugPixel.depthX1");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, padding0) == 76, "DebugPixel.padding0");
 
 static_assert(sizeof(CreateGBufferPushConstant_ReSTIR_GI2) == 144, "GBuffer push constant sizeof changed");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_lastFrame) == 64, "GBuffer pc.tansfromMatrix_lastFrame");

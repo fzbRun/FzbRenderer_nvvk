@@ -18,6 +18,10 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     uint randomSeed = xxhash32(uint3(threadIndex, uint(pushConst.frameIndex) + uint(pushConst.seedBase) * 0x9E3779B1u));
 
     PixelData_ReSTIR_GI2 pixelData = makeEmptyPixelData(randomSeed);
+    // Bucketing column (debug dump only): the canonical direction's cosine at x1.  It is assigned
+    // inside the canonical branch below and read only by the `debugDump != 0` block at the end;
+    // nothing on the shading / RNG path reads it.
+    float canonicalCosX1 = 0.0f;
     // Phase B: pOmega (the canonical direction's solid angle pdf) is only known after the BSDF
     // sample below, so the canonical candidate reads pixelData.sourcePdf directly.
     float pHat = 0.0f;
@@ -124,6 +128,7 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                 cosAtReceiver = 0.0f;
                 sourcePdf = 1.0f;   // placeholder, never used as a weight: pHat == 0
             }
+            canonicalCosX1 = cosAtReceiver;   // debug dump only (0 for a degenerate sample)
             pixelData.sourcePdf = sourcePdf;
             // f(z) is unchanged: bsdf * <cos> * L_o.  Only the sampling density changed (Phase B).
             float3 bsdf = getBSDF(payload.material, wi, payload.hitNormal, payload.outgoing,
@@ -237,7 +242,8 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         debugPixel.pHatCurPrev = 0.0f;
         debugPixel.jacobianTemporal = 1.0f;
         // M4 follow-up: cause of a rejected J_t (kJacobianReject*), read only by the J_t statistics
-        // line on the CPU.  It does not appear in the text dump (the 17 columns are unchanged).
+        // line on the CPU.  It does not appear in the text dump (the original 17 columns are
+        // unchanged; the dump now has 20, see writeDebugDump).
         debugPixel.jacobianRejectReason = float(kJacobianRejectNone);
         // Final sum_i w_i of the temporal stage.  temporalMain overwrites it with the value of its
         // finalized reservoir, then spatialMain with the value that also includes the spatial
@@ -250,6 +256,14 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         debugPixel.spatialMisSum = 0.0f;
         // Initialised here, filled by shadeMain (the linear HDR color only exists after shading).
         debugPixel.linearColor = float3(0.0f);
+        // Bucketing columns (appended after the 17 original ones): x1 material index, the canonical
+        // direction's cosine at x1, and the camera distance of x1.  matIdx = -1 means "no surface"
+        // (miss); cosX1 = 0 means "no canonical direction" (light surface / degenerate BSDF sample).
+        debugPixel.matIdx = float(pixelData.materialIndex);
+        debugPixel.cosX1 = canonicalCosX1;
+        debugPixel.depthX1 = (pixelData.materialIndex >= 0)
+                                 ? length(pixelData.hitPos - sceneInfo.cameraPosition)
+                                 : 0.0f;
         debugBuffer[pixelIndex] = debugPixel;
     }
 }

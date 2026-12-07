@@ -2360,12 +2360,16 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 	// Only a strided grid of pixels is dumped (~900 lines at the default stride 32, 25% of the image
 	// at stride 2, every pixel at stride 1), never a subsample of the image data itself.
 	// Columns: x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
-	//          m_c_spatial C sumM_j weightSum
+	//          m_c_spatial C sumM_j weightSum matIdx cosX1 depthX1
 	//   (the first six are the M1 layout, m_prev/m_c/pHatCurPrev/J_t are the M2 temporal MIS self
 	//    check, lr/lg/lb are the SPEC 3.6 linear HDR radiance that the unbiased energy test has to
-	//    use instead of the tonemapped 8-bit image, and the last four are the M3 spatial merge:
+	//    use instead of the tonemapped 8-bit image, the next four are the M3 spatial merge:
 	//    m_c = 1 - sum m_j, C = 1 + k candidate count, sum m_j, and the final sum_i w_i which must
 	//    satisfy W * pHat == weightSum exactly, SPEC 1 / 3.1).
+	//    The last THREE columns are appended (the original 17 are unchanged, so old parsers that read
+	//    by index keep working): matIdx = x1 material index (-1 = no surface / miss), cosX1 =
+	//    dot(wi_canonical, n1) (0 = no canonical direction), depthX1 = |x1 - cameraPosition| in m
+	//    (0 = no surface).  DEBUG_DUMP = 0 means none of them is ever written.)
 	const uint32_t gridStep = uint32_t(std::clamp(debugDumpStride, 1, 64));
 	const uint32_t gridWidth = (extent.width + gridStep - 1) / gridStep;
 	const uint32_t gridHeight = (extent.height + gridStep - 1) / gridStep;
@@ -2412,12 +2416,14 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			}
 			candidateCountMax = std::max(candidateCountMax, debugPixel.spatialCandidates);
 			std::snprintf(line, sizeof(line),
-				"%u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+				"%u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
+				"%.9g %.9g %.9g\n",
 				x, y, debugPixel.W, debugPixel.p_source, debugPixel.M, debugPixel.pHat,
 				debugPixel.misWeightPrev, debugPixel.misWeightCur, debugPixel.pHatCurPrev,
 				debugPixel.jacobianTemporal, debugPixel.linearColor.x, debugPixel.linearColor.y,
 				debugPixel.linearColor.z, debugPixel.misWeightSpatial, debugPixel.spatialCandidates,
-				debugPixel.spatialMisSum, debugPixel.weightSum);
+				debugPixel.spatialMisSum, debugPixel.weightSum, debugPixel.matIdx, debugPixel.cosX1,
+				debugPixel.depthX1);
 			file << line;
 			++gridPointCount;
 		}
