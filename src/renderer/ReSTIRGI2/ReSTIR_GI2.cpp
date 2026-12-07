@@ -358,6 +358,10 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	// The radius is baked into the offset table at init(), so this only takes effect on a fresh run.
 	readEnvInt("RESTIR_GI2_SPATIAL_RADIUS", pushConstant.spatialRadius, 1, 127);
 	readEnvInt("RESTIR_GI2_SPATIAL_VISIBILITY", pushConstant.spatialVisibility, 0, 1);
+	// B1/B2/B3 bisection (diagnostic only, default 0; see build/logs/restir_gi2/VERIFY_bisect.md).
+	readEnvInt("RESTIR_GI2_DIAG_SELF_NEIGHBOR", pushConstant.diagSelfNeighbor, 0, 1);
+	readEnvInt("RESTIR_GI2_DIAG_FORCE_JACOBIAN_ONE", pushConstant.diagForceJacobianOne, 0, 1);
+	readEnvInt("RESTIR_GI2_DIAG_FORCE_W_OWN", pushConstant.diagForceWOwn, 0, 1);
 	// M5a-2: per pass timing switch (default 0 = off).
 	readEnvInt("RESTIR_GI2_GPU_TIMING", gpuTiming, 0, 1);
 	// M5b: light selection histogram switch (default 0 = off).
@@ -414,6 +418,9 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	LOGI("ReSTIR_GI2: zeroDeclaredEmitterHit = %d (env RESTIR_GI2_ZERO_DECLARED_EMITTER_HIT > xml "
 		 "<zeroDeclaredEmitterHit> > default 1; only active while neeAtX1 = 1)\n",
 		pushConstant.zeroDeclaredEmitterHit);
+	// B1/B2/B3 bisection provenance: which diagnostic switch (at most one) this run used.
+	LOGI("ReSTIR_GI2: diag switches: selfNeighbor=%d forceJ1=%d forceWOwn=%d\n", pushConstant.diagSelfNeighbor,
+		pushConstant.diagForceJacobianOne, pushConstant.diagForceWOwn);
 	if (misStats != 0)
 		LOGI("ReSTIR_GI2: MIS stats armed (RESTIR_GI2_MIS_STATS = 1): spatialMain stores m_j / rejection "
 			 "bookkeeping per pixel and six 'mis stats' lines are logged per frame; the estimator and "

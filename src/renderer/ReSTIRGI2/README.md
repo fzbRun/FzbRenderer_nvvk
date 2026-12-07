@@ -111,6 +111,9 @@
   50% 支撑缺口的**有偏设计取舍**（U2），不能当收敛值。
 - **绝对锚点（已做，2026-12-07）**：闭式解 fixture 见 `build/logs/restir_gi2/VERIFY_anchor.md`。
   `restir_gi2_analytic` 现在是可二分 spatial 的测试床（场景小、几何实测、答案已知）。
+- **spatial 二分（已做，2026-12-07）**：B1 自复用 = **1.000**（合并算术/Eq.38 排除）、B2 强制 J=1 只变
+  +0.02%~+0.06%、B3 强制 W_j=1/p_source_c **更亮**（全局 +7%~+13%）⇒ 放大器不在合并算术 / J / W_j 的尺度，
+  落在 **p̂ 这一层**（`p̂_cur` 与 `p̂_←` 的两次估值）。见 `build/logs/restir_gi2/VERIFY_bisect.md`。
 - **下一步**：在 `restir_gi2_analytic` 上用无偏锚点（`maxFrames=1`+`ACCUMULATE=1`）定位 spatial 的
   +23.7%/+42.5%/+53.9%（相对闭式解）。这是唯一一条有绝对参考的路径；不要再用 PT 做完整 GI 口径的验收。
 
@@ -183,6 +186,7 @@ f32 069A0D631F49CA10733F593B63668FE0F1D4E34E0FE3650A024E2835E492DA0A
 | `RESTIR_GI2_DUMP_AT_SAVE` | 1 = 只在 `<saveFrame>` 写 dump（4096 帧 run 用；否则 67→2.4 fps） |
 | `RESTIR_GI2_NEE_X1` / `_ZERO_DECLARED_EMITTER_HIT` | §1 的两个开关 |
 | `RESTIR_GI2_SPATIAL_NEIGHBORS` / `_VISIBILITY` | 空间复用 k / 可见性射线 |
+| `RESTIR_GI2_DIAG_SELF_NEIGHBOR` / `_FORCE_JACOBIAN_ONE` / `_FORCE_W_OWN` | **诊断开关（默认 0，只用于二分定位，别同时开）**：邻居=自身 / J 恒 1（保留背面/距离拒绝）/ 候选 W_j 用当前像素的 `1/p_source_c`。结论见 `build/logs/restir_gi2/VERIFY_bisect.md` |
 | `RESTIR_GI2_MCAP` / `_TEMPORAL_JACOBIAN` | M 上限 / J_t 开关 |
 | `RESTIR_GI2_ACCUMULATE` | 帧平均（受 §1 的互斥约束） |
 | `RESTIR_GI2_TERM_STATS` | 逐像素写 `(direct, reservoir)`，CPU 每帧汇总；默认 0 时图逐字节不变 |

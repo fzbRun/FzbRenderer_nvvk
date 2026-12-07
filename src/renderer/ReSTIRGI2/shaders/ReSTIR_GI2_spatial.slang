@@ -188,7 +188,9 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
 
     for (int i = 0; i < neighborCount; ++i) {
         const uint offsetIndex = (offsetStart + uint(i)) % uint(ReSTIR_GI2_NeighborOffsetCount);
-        const int2 neighborPixel = int2(threadIndex) + getNeighborOffset(offsetIndex);
+        const int2 neighborPixel = (pushConst.diagSelfNeighbor != 0)
+                                       ? int2(threadIndex)
+                                       : int2(threadIndex) + getNeighborOffset(offsetIndex);
 
         // These are the only legal early outs (SPEC 3.5): bounds and geometry, never sample content.
         if (any(neighborPixel < int2(0, 0)) || any(neighborPixel >= int2(screenSize))) continue;
@@ -337,8 +339,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     for (int i = 0; i < mergedCount; ++i) {
         // w_j = m_j * P_j^cur * W_j * J_j.  J_j is multiplied here and divided in pHatLeft above:
         // those are the only two appearances of J in the whole pass (SPEC 5 / A1).
-        const float weight = candidates[i].misWeight * candidates[i].pHatCur *
-                             candidates[i].reservoir.W * candidates[i].jacobian;
+        float Wj = candidates[i].reservoir.W;
+        // B3 diagnostic: deliberately inconsistent -- neighbour sample weighted with OUR 1/pdf.
+        if (pushConst.diagForceWOwn != 0) Wj = 1.0f / pixelData.sourcePdf;
+        const float weight = candidates[i].misWeight * candidates[i].pHatCur * Wj * candidates[i].jacobian;
         GIReservoir candidate = candidates[i].reservoir;
         // The candidate's p_hat must be the one at *this* receiver, because it becomes the denominator
         // of FinalizeGIResampling() if the candidate is selected (SPEC 3.3).

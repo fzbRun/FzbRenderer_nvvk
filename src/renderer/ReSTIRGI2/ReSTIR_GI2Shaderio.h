@@ -317,6 +317,11 @@ struct ReSTIR_GI2Constant {
 	// (converged) linear color instead of the single frame value (env RESTIR_GI2_DUMP_ACCUM,
 	// default 0).  It only changes the debug readback, never the shaded image or the random stream.
 	int        dumpAccum         = 0;   // 108 (was tail padding)
+	// B1/B2/B3 bisection (diagnostic only, default 0; see build/logs/restir_gi2/VERIFY_bisect.md).
+	int        diagSelfNeighbor     = 0;   // 112  1 = spatial candidate is the pixel itself
+	int        diagForceJacobianOne = 0;   // 116  1 = shiftJacobian returns 1 after all rejections
+	int        diagForceWOwn        = 0;   // 120  1 = w_j uses 1/p_source of the *current* pixel
+	int        padding7             = 0;   // 124  keeps sizeof a multiple of 8 (now 128)
 };
 CHECK_STRUCT_ALIGNMENT(ReSTIR_GI2Constant)
 
@@ -379,7 +384,7 @@ static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_last
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, instanceIndex) == 128, "GBuffer pc.instanceIndex");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, sceneInfoAddress) == 136, "GBuffer pc.sceneInfoAddress");
 
-static_assert(sizeof(ReSTIR_GI2Constant) == 112, "ReSTIR_GI2Constant sizeof changed");
+static_assert(sizeof(ReSTIR_GI2Constant) == 128, "ReSTIR_GI2Constant sizeof changed");
 static_assert(sizeof(ReSTIR_GI2Constant) <= 256, "push constant must stay <= 256 B");
 static_assert(offsetof(ReSTIR_GI2Constant, maxFrameCount) == 8, "pc.maxFrameCount");
 static_assert(offsetof(ReSTIR_GI2Constant, areaSampler) == 16, "pc.areaSampler");
@@ -403,6 +408,10 @@ static_assert(offsetof(ReSTIR_GI2Constant, neeAtX1) == 96, "pc.neeAtX1");
 static_assert(offsetof(ReSTIR_GI2Constant, zeroDeclaredEmitterHit) == 100, "pc.zeroDeclaredEmitterHit");
 static_assert(offsetof(ReSTIR_GI2Constant, misStats) == 104, "pc.misStats");
 static_assert(offsetof(ReSTIR_GI2Constant, dumpAccum) == 108, "pc.dumpAccum");
+static_assert(offsetof(ReSTIR_GI2Constant, diagSelfNeighbor) == 112, "pc.diagSelfNeighbor");
+static_assert(offsetof(ReSTIR_GI2Constant, diagForceJacobianOne) == 116, "pc.diagForceJacobianOne");
+static_assert(offsetof(ReSTIR_GI2Constant, diagForceWOwn) == 120, "pc.diagForceWOwn");
+static_assert(offsetof(ReSTIR_GI2Constant, padding7) == 124, "pc.padding7");
 #endif
 
 NAMESPACE_SHADERIO_END()

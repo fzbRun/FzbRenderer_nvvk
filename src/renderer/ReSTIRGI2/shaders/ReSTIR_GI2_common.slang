@@ -315,6 +315,8 @@ float shiftJacobian(float3 receiverTarget, float3 receiverSource, float3 sampleP
         rejectReason = kJacobianRejectNonFinite;
         return 0.0f;
     }
+    // B2 diagnostic: every rejection above still applies, only the ratio is replaced.
+    if (pushConst.diagForceJacobianOne != 0) return 1.0f;
     return jacobian;
 }
 
