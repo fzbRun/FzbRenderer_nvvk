@@ -68,17 +68,21 @@
 // summed on the CPU into one "term stats" line per frame; with the default 0 nothing is stored, so a
 // normal run pays one bool test and an 8 byte dummy allocation.
 [[vk::binding(StaticBindingPoints_ReSTIR_GI2::eTermStats, 0)]] RWStructuredBuffer<float2, ScalarDataLayout> termStatsBuffer;
-// Phase D follow-up (diagnostic only): spatial-pass MIS statistics, three float4 per pixel:
-//   [3i + 0] = (sumMSurviving, misSum, rejectedAfterMIS, C)
-//   [3i + 1] = (rejJacobian, rejCosOrDistance, rejVisibility, rejEnvironment)
-//   [3i + 2] = (misWeightCur, zeroWeightCandidates, selectedNeighbour, mergedCount)
+// Phase D follow-up (diagnostic only): spatial-pass MIS statistics, four float4 per pixel:
+//   [4i + 0] = (sumMSurviving, misSum, rejectedAfterMIS, C_used)
+//   [4i + 1] = (rejJacobian, rejCosOrDistance, rejVisibility, rejEnvironment)
+//   [4i + 2] = (misWeightCur, zeroWeightCandidates, selectedNeighbour, mergedCount)
+//   [4i + 3] = (C_valid, C_used / C_valid, validCandidateCount, 0)
 // sumMSurviving = m_self + sum of the m_j of the candidates that were evaluated successfully; by
 // construction it is 1 - (clamp on m_c) + (float rounding), so a value < 1 on high-rejection pixels is
 // exactly the "the MIS denominator counted a candidate that then contributed nothing" signature.
 // rejectedAfterMIS counts the candidates that failed the validity chain (shift Jacobian / receiver
 // cosine or degenerate distance / visibility ray / environment sample); zeroWeightCandidates counts
 // every candidate with m_j == 0, including those whose radiance is 0 (a legal zero target, not a
-// rejection).  Written by spatialMain only when pushConst.misStats != 0 (env RESTIR_GI2_MIS_STATS).
+// rejection).  C_valid is the number of sources that could actually produce y (the canonical plus every
+// candidate with J > 0 && visible && cos > 0); the MIS denominator uses the constant proxy (C - 1), so
+// ratio = C_used / C_valid > 1 means "the denominator counts sources that cannot contribute".
+// Written by spatialMain only when pushConst.misStats != 0 (env RESTIR_GI2_MIS_STATS).
 [[vk::binding(StaticBindingPoints_ReSTIR_GI2::eMisStats, 0)]] RWStructuredBuffer<float4, ScalarDataLayout> misStatsBuffer;
 
 // The only two places that touch the ping pong pair.  The index is always the one the C++ side put into

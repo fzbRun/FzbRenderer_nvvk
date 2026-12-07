@@ -1812,7 +1812,7 @@ void ReSTIR_GI2::createMisStatsBuffer(VkExtent2D size) {
 
 	const bool fullSize = (misStats != 0) && size.width != 0 && size.height != 0;
 	const uint32_t elementCount = fullSize ? (size.width * size.height) : 1u;
-	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(float)) * 12 * VkDeviceSize(elementCount);
+	const VkDeviceSize bufferSize = VkDeviceSize(sizeof(float)) * 16 * VkDeviceSize(elementCount);
 
 	VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 								   .size = bufferSize,
@@ -1833,21 +1833,22 @@ void ReSTIR_GI2::createMisStatsBuffer(VkExtent2D size) {
 	misStatsPixels = fullSize ? elementCount : 0;
 
 	if (misStats != 0) {
-		LOGI("ReSTIR_GI2: MIS stats buffer: %u pixels x 48 B (%llu B, host visible), four lines per frame\n",
+		LOGI("ReSTIR_GI2: MIS stats buffer: %u pixels x 64 B (%llu B, host visible), six lines per frame\n",
 			misStatsPixels, (unsigned long long)bufferSize);
 	} else {
-		LOGI("ReSTIR_GI2: MIS stats OFF (RESTIR_GI2_MIS_STATS unset): a 48 B dummy is bound, spatialMain "
+		LOGI("ReSTIR_GI2: MIS stats OFF (RESTIR_GI2_MIS_STATS unset): a 64 B dummy is bound, spatialMain "
 			 "never stores into it\n");
 	}
 }
 //--------------------------------------------------------------------------------------------------
-// Four "mis stats" lines per frame, called from preRender() of frame N + 1 (the buffer belongs to frame
+// Six "mis stats" lines per frame, called from preRender() of frame N + 1 (the buffer belongs to frame
 // N, same convention as logTermStats()).  Only pixels that actually ran the spatial merge are counted
 // (C >= 1; the pass leaves C = 0 everywhere it takes the pass-through early out).  The four lines are:
 //   1. sumMSurviving (mean / min / p1 / p5) + the merged pixel count
 //   2. rejectedAfterMIS total + the per reason split + the mean per merged pixel
 //   3. sumMSurviving bucketed by the pixel's rejected candidate count (0 / 1 / 2 / >=3)
-//   4. the weight bookkeeping: mean misSum, mean m_c, mean zero-weight candidate count, the share of
+//   4. C_used / C_valid (mean / min / p1 / p5 / p50 / p95) + the same ratio bucketed by C = 2 / 3 / 4
+//   5. the weight bookkeeping: mean misSum, mean m_c, mean zero-weight candidate count, the share of
 //      pixels where a neighbour replaced the canonical sample, and the mean C
 //--------------------------------------------------------------------------------------------------
 void ReSTIR_GI2::logMisStats(int dataFrame) {
@@ -1880,9 +1881,17 @@ void ReSTIR_GI2::logMisStats(int dataFrame) {
 	double   selectedTotal = 0.0;
 	double   cTotal = 0.0;
 	uint32_t merged = 0;
+	// Phase D follow-up #2: the C_used / C_valid ledger (see the C_valid record at the declaration).
+	std::vector<float> ratios;
+	ratios.reserve(misStatsPixels);
+	double   ratioSum = 0.0;
+	float    ratioMin = std::numeric_limits<float>::infinity();
+	double   ratioSumByC[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+	uint32_t ratioCountByC[5] = { 0, 0, 0, 0, 0 };
+	double   cValidSum = 0.0;
 
 	for (uint32_t i = 0; i < misStatsPixels; ++i) {
-		const float* r0 = values + 12u * size_t(i);
+		const float* r0 = values + 16u * size_t(i);
 		const float  C = r0[3];
 		if (!(C >= 1.0f))
 			continue;   // pass-through pixel: the pass wrote no record (C stays 0)
@@ -1898,6 +1907,16 @@ void ReSTIR_GI2::logMisStats(int dataFrame) {
 		const int bucket = int(std::clamp(rejected, 0.0f, 3.0f));
 		bucketSum[bucket] += double(sumSurv);
 		++bucketCount[bucket];
+		const float ratio = r0[13];
+		if (std::isfinite(ratio)) {
+			ratios.push_back(ratio);
+			ratioSum += double(ratio);
+			ratioMin = std::min(ratioMin, ratio);
+			const int cBucket = int(std::clamp(C, 0.0f, 4.0f));
+			ratioSumByC[cBucket] += double(ratio);
+			++ratioCountByC[cBucket];
+			cValidSum += double(r0[12]);
+		}
 		rejectedTotal += double(rejected);
 		for (int r = 0; r < 4; ++r)
 			reasonTotal[r] += double(r0[4 + r]);
@@ -1909,7 +1928,7 @@ void ReSTIR_GI2::logMisStats(int dataFrame) {
 	}
 
 	// Clear in place while the mapping is still open: the next frame starts from 0 again.
-	std::memset(mapped, 0, size_t(sizeof(float)) * 12 * size_t(misStatsPixels));
+	std::memset(mapped, 0, size_t(sizeof(float)) * 16 * size_t(misStatsPixels));
 	vmaUnmapMemory(Application::allocator, misStatsBuffer.allocation);
 
 	if (merged == 0) {
@@ -1935,6 +1954,28 @@ void ReSTIR_GI2::logMisStats(int dataFrame) {
 		 "(over %u merged px of %u = %.2f%% of the image)\n",
 		dataFrame, mean, double(minSum), double(quantile(0.01)), double(quantile(0.05)), merged, misStatsPixels,
 		share);
+	// The C_used / C_valid diagnostic: the MIS denominator uses the constant proxy (C - 1) while
+	// C_valid counts only the sources that could actually produce y (canonical + J > 0 && visible && cos > 0).
+	if (!ratios.empty()) {
+		std::vector<float> ratioScratch = ratios;
+		auto ratioQuantile = [&ratioScratch](double q) {
+			const size_t k = size_t(q * double(ratioScratch.size() - 1));
+			std::nth_element(ratioScratch.begin(), ratioScratch.begin() + static_cast<std::ptrdiff_t>(k),
+							 ratioScratch.end());
+			return ratioScratch[k];
+		};
+		LOGI("ReSTIR_GI2: mis stats (frame %d): C_used/C_valid mean = %.6f  min = %.6f  p1 = %.6f  p5 = %.6f  "
+			 "p50 = %.6f  p95 = %.6f  (mean C_used %.3f, mean C_valid %.3f)\n",
+			dataFrame, ratioSum / double(ratios.size()), double(ratioMin), double(ratioQuantile(0.01)),
+			double(ratioQuantile(0.05)), double(ratioQuantile(0.50)), double(ratioQuantile(0.95)),
+			cTotal / double(merged), cValidSum / double(merged));
+		LOGI("ReSTIR_GI2: mis stats (frame %d): C_used/C_valid by C: C=2 %.6f (n %u)  C=3 %.6f (n %u)  "
+			 "C=4 %.6f (n %u)\n",
+			dataFrame,
+			ratioCountByC[2] ? ratioSumByC[2] / double(ratioCountByC[2]) : 0.0, ratioCountByC[2],
+			ratioCountByC[3] ? ratioSumByC[3] / double(ratioCountByC[3]) : 0.0, ratioCountByC[3],
+			ratioCountByC[4] ? ratioSumByC[4] / double(ratioCountByC[4]) : 0.0, ratioCountByC[4]);
+	}
 	LOGI("ReSTIR_GI2: mis stats (frame %d): rejectedAfterMIS total = %.0f (jacobian %.0f, cos/dist %.0f, "
 		 "visibility %.0f, environment %.0f); mean per merged px = %.4f\n",
 		dataFrame, rejectedTotal, reasonTotal[0], reasonTotal[1], reasonTotal[2], reasonTotal[3],

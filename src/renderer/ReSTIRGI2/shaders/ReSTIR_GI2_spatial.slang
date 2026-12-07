@@ -371,13 +371,21 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // see the record layout at the misStatsBuffer declaration in ReSTIR_GI2_common.slang.  Nothing in
     // this block feeds back into a weight, a sample or the random stream.
     if (pushConst.misStats != 0) {
-        const uint base = 3u * pixelIndex;
+        const uint base = 4u * pixelIndex;
         const int  rejectedAfterMIS = rejJacobian + rejCosOrDistance + rejVisibility + rejEnvironment;
+        // C_valid: the sources that could actually have produced y, i.e. the canonical plus every
+        // candidate that passed the validity chain (J > 0 && visible && cos > 0).  The MIS denominator
+        // uses the constant proxy (C - 1) instead, so ratio = C_used / C_valid > 1 measures the
+        // "denominator counts sources that cannot contribute" hypothesis directly.
+        const int   validCandidates = mergedCount - rejectedAfterMIS;
+        const float cValid = float(1 + validCandidates);
+        const float cRatio = (cValid > 0.0f) ? (C / cValid) : 0.0f;
         misStatsBuffer[base + 0u] = float4(misWeightCur + misSum, misSum, float(rejectedAfterMIS), C);
         misStatsBuffer[base + 1u] = float4(float(rejJacobian), float(rejCosOrDistance),
                                            float(rejVisibility), float(rejEnvironment));
         misStatsBuffer[base + 2u] = float4(misWeightCur, float(zeroWeightCandidates),
                                            selectedNeighbour ? 1.0f : 0.0f, float(mergedCount));
+        misStatsBuffer[base + 3u] = float4(cValid, cRatio, float(validCandidates), 0.0f);
     }
 
     storePixelData(pixelIndex, pixelData);
