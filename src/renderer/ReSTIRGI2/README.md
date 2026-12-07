@@ -9,28 +9,37 @@ ReSTIR GI（Generalized Resampled Importance Sampling 的 GI 特化）：每像�
 
 ## 当前实现的边界（先读这段）
 
-**本渲染器当前是"纯 BSDF 采样的直接光"**：默认 `neeAtX1 = 0`，`directLight` 恒为 0，直接光完全由 x2 的
-BSDF 采样命中发光体（规则 2）估计；规则 1 与 x1 的 NEE 一起被 `neeAtX1 = 0` 关掉。**不含间接光 / 互反射**
-（M6a 的 x2 `evalNEE` 已按 Phase A 回退为 0）。
+**本渲染器只用 BSDF 采样估计直接光**：`camera → x1 ─BSDF→ x2`，x2 命中发光体取其材质 `emissive`，
+打空取环境（`RayMiss`），普通面为 0。**默认不做 NEE**（`neeAtX1 = 0`，`directLight` 恒为 0）；
+NEE 是可选加速路径（`neeAtX1 = 1`，见下面的四象限表）。**不含漫反射互反射**。
+`p̂ = luminance(radiance · bsdf · cos)`（Phase C：四处消费者统一走 `giTargetFunction`，见后文）。
+canonical 方向由共享的 `BSDF_SAMPLE` 采样、`getPdf` 给出立体角密度（Phase B）。
+**直接光降噪完全依赖 reservoir 的时间/空间复用**。
 
-- **`neeAtX1 = 0` 时 `SceneInfo.lights` 与 `isPosOnNeeLightList` 不参与任何成像计算**：规则 1 的
+- **`neeAtX1 = 0`（默认）时 `SceneInfo.lights` 与 `isPosOnNeeLightList` 不参与任何成像计算**：规则 1 的
   `pushConst.neeAtX1 != 0` 短路让 `isPosOnNeeLightList` 根本不被调用；`evalNEE` 在 x1 仍被调用但返回值被丢弃、
-  随机流回滚（保持与 `neeAtX1 = 1` 逐位相同的随机流，是诊断开关的刻意设计，不是灯表参与成像）。
-  灯表的声明只影响 `neeAtX1 = 1` 的可选路径（x1 NEE + 规则 1）。
-- **回退路径**：`neeAtX1 = 1`（+ `zeroDeclaredEmitterHit = 1`）恢复 pre-Phase-A 行为（x1 NEE 直接光 + 规则 1）；
-  `zeroDeclaredEmitterHit` 只在 `neeAtX1 = 1` 时有效。
+  随机流回滚（保持与 `neeAtX1 = 1` 逐位相同的随机流，是刻意设计，不是灯表参与成像）。
+  灯表的声明只影响 `neeAtX1 = 1` 的可选路径。
+- **默认配置实测**（`veach-ajar`、512 帧、帧 400..511、`RESTIR_GI2_TERM_STATS=1`）：`direct = 2.927626`
+  （纯 emissive）、`reservoir = 1.066857`、**reservoir 份额 26.71%** —— **不是 0**。旧文档里
+  "`veach-ajar` 上 reservoir 恒为 0" 只在 `neeAtX1 = 1` + 规则 1 时成立（那是 pre-Phase-A 的默认）。
+- **直接光由谁提供**：**BSDF 采样**（默认），x1 的 NEE **只在手动开启 `neeAtX1 = 1` 时**提供。
 
-> **历史对照（pre-Phase-A）**：`neeAtX1 = 1` 时是 "x1 NEE 直接光 + 规则 1"（Phase C / Phase D / M6a 的默认）。
-> M6a 曾把 x2 普通面改成 `evalNEE(x2)`（1 次弹射间接光），Phase A 已回退；更早 Phase C 的
-> "151.78 → 97.96，35.46%" 那组只作历史对照。
+### 四象限：`neeAtX1` × `zeroDeclaredEmitterHit`
 
-**进一步加 MIS 的前置条件（Phase 2，未做）**：现在的三条路径定义域互斥，所以不需要 MIS。
-若要再让 **BSDF 采样也覆盖已声明的灯**（从而必须在 x1 NEE / x2 NEE 之间分摊权重），
-**必须先修掉 spatial 复用那条偏差** —— `multilight` 的 BSDF-only 配置下，加上第一个邻居就把 reservoir 项压到
-**−22.7%**（k=0 14.31 → k=1 10.60 → k=2 10.33 → k=3 10.40），而 k=2/3 只在 1–2% 内徘徊
-⇒ 机制在"存在任一邻居"这条分支（canonical 的 `m_c·weightSum` 缩放 + 邻居 `w_j`/`pHatLeft`/`J` 配对），与邻居数量无关。
-否则 MIS 的组合权重会建立在一个偏低的分支上，验证时只会得到假的"MIS 写错了"信号。
-定位入口：`k=1` 下 dump `(m_c, m_j, P_j^cur, P_j^←, W_j, J)` 逐像素对账，**不需要造新场景**。
+| `neeAtX1` | `zeroDeclaredEmitterHit` | 直接光来自 | x2 命中已声明面光 | 说明 |
+|---|---|---|---|---|
+| **0（默认）** | 任意 | BSDF 采样 | 取材质 `emissive` | 规则 1 被 `neeAtX1 != 0` 短路 ⇒ `zeroDeclaredEmitterHit` **无意义**；发货配置 |
+| 1 | 1 | x1 NEE | `0`（避免与 NEE 重复计数） | pre-Phase-A 行为，四条规则全开 |
+| 1 | 0 | x1 NEE | 取材质 `emissive` | 故意双算（诊断用）：同一积分被 NEE 与 BSDF 各估一次，直接光项约等于两份相加（**本 build 未实测**），图会明显偏亮 |
+
+> **历史对照（保留决策链）**：`neeAtX1 = 1` 是 Phase C / M6a 的默认；M6a 曾把 x2 普通面改成 `evalNEE(x2)`
+> （一次弹射的间接光），Phase A 已回退；更早 Phase C 的 "151.78 → 97.96，35.46%" 只作历史对照
+> （那是 `neeAtX1 = 1` + 规则 4 = 0 的形态）。
+
+**进一步加 MIS（Phase 2，未做）的前置条件**：若要让 BSDF 采样与 NEE 同时覆盖同一束光并在两者之间分摊权重，
+必须先处理 spatial 复用的 **k 依赖**（见「已知限制」第 6 条：k=1 +5.2%、k=3 +13.6%）。
+在 k 偏差还在时做 MIS，验证只会得到假的"MIS 写错了"信号。
 
 ## 怎么跑
 
@@ -59,7 +68,7 @@ BSDF 采样命中发光体（规则 2）估计；规则 1 与 x1 的 NEE 一起�
 `RESTIR_GI2_TERM_STATS`（1 = shadeMain 逐像素写 `(direct, reservoir)` 统计量，CPU 每帧汇总成一行
 `term stats`；纯测量开关，默认 0 = 不写、图与不开时逐字节相同）。
 
-## Phase B：光源来源 = 场景 XML `<light>`
+## 早期 Phase B：光源来源 = 场景 XML `<light>`
 
 `evalNEE()`（`shaders/ReSTIR_GI2_common.slang`）不再读任何"自发光实例/面光源 buffer"，而是遍历
 `SceneInfo.lights[0 .. min(numLights, LIGHT_COUNT))` —— 和 PathTracing 同一份灯表、同一个几何约定
@@ -74,7 +83,7 @@ BSDF 采样命中发光体（规则 2）估计；规则 1 与 x1 的 NEE 一起�
 - **`Area` 两种采样**（B3）：XML `<SphericalRectangleSample value="true">` → 立体角采样（pdf = `1/S`，单面 `cos_l > 0`）；
   否则均匀面积采样（pdf = `1/area`）。见 `sampleSphericalRectangle()`。
 - **删除**：`AreaLight_ReSTIR_GI2` 结构体、`areaLightsBuffer`（创建/上传/描述符/动态刷新）、push constant 的
-  `areaLightCount`（槽位 16 改成 `areaSampler`，push constant 仍 96 B）。光源直方图的桶下标改成 SceneInfo 灯下标。
+  `areaLightCount`（槽位 16 改成 `areaSampler`；push constant 当时仍 96 B，后续 Phase D/A/C 加到 112 B，布局见 `ReSTIR_GI2Shaderio.h`）。光源直方图的桶下标改成 SceneInfo 灯下标。
 
 ## Phase A：默认 = 纯 BSDF 采样的直接光（`neeAtX1 = 0`）
 
@@ -92,8 +101,9 @@ BSDF 采样命中发光体（规则 2）估计；规则 1 与 x1 的 NEE 一起�
   `edge1/edge2` 解出的 `(u,v) ∈ [0,1]±1e-4`；只判 `LightType::Area`；循环上界 `min(numLights, LIGHT_COUNT)`。
 - `ReSTIR_GI2_temporal.slang`：上一帧样本 `radiance == 0` 时直接跳过 J_t 与可见性射线（权重本来就是 0，
   与 J_t 取什么值无关）。注意这会让这些像素的 J_t 停在 1、`J_t <= 0` 计数下降，**不是 Jacobian 坏了**。
-- **结果（512 帧，必读）**：`veach-ajar` 默认配置 reservoir 份额 **0 → 23.64%**（direct = 2.927626，纯 emissive；
-  reservoir = 0.906398）。收敛口径（`mode=0` + `maxFrames=1` + `ACCUMULATE=1`，512 帧）vs PT `maxDepth=1`
+- **结果（512 帧，必读）**：`veach-ajar` 默认配置 reservoir 份额 **0 → 23.64%**（Phase A 时测得，当时 canonical 还是均匀半球；
+  Phase B/C 之后同一口径为 **26.71%**，见边界段。direct = 2.927626，纯 emissive；Phase A 的 reservoir = 0.906398）。
+  收敛口径（`mode=0` + `maxFrames=1` + `ACCUMULATE=1`，512 帧）vs PT `maxDepth=1`
   （`useNEE=true`，512 样本）：**块中位数 0.9894（−1.06%，PASS ±3%）**、meanLum 99.4234 vs 105.6198（0.9413）、
   mean signed relLumDiff −6.48%、斜率 0.9641、r = 0.9354。回退路径（`neeAtX1 = 1`）同口径：块中位数
   **1.000000（0.00%）**、meanLum 105.0910 vs 105.6198（0.9950）、mean signed −0.68%、斜率 0.9943、r = 0.9925。
@@ -158,8 +168,9 @@ float sourcePdf = getPdf(payload.material, wi, payload.hitNormal, payload.outgoi
 - **mode-1 收敛对照**（`mode=1` + `maxFrames=1` + `ACCUMULATE=1`，512 帧）：
   `spatialNeighbors=0` 时与 mode 0 **逐像素相同**（确认配置本身没问题）；`k=3` 时比 mode 0
   **块中位数 1.110（+11%）**、meanLum 112.25 vs 96.25。即**空间复用那一步在 cos-target 下偏亮 ~11%**。
-  Phase 0 的 k 剂量-反应曾显示同一位置的偏差方向相反、幅度 −26%（对 reservoir 项）⇒ 它是 **p̂ 相关的偏差**，
-  不是 Phase C 写错；**待确认**，见下。
+  Phase 0 的 k 剂量-反应曾显示同一位置的偏差方向相反、幅度 −26%（对 reservoir 项，**时间复用开**）；
+  Phase C 补测的 no-cos 对照（RESTIR_GI2_PHAT_NO_COS=1，跑完已删除）与含 cos 版只差 0.04–0.1 个百分点
+  ⇒ 它是 **与 p̂ 是否含 cos 无关**的、spatial 合并自身的偏差（见「已知限制」第 6 条），不是 Phase C 写错。
 - 不变量不变：`max|Σm−1| = 3.030e-08`、`|W·p̂−Σw|/Σw = 1.365e-07`；`256→512` 漂移 −0.16%。
 
 **k 一致性实测**（mode=1 + maxFrames=1 + ACCUMULATE=1，512 帧，veach-ajar 默认）：
@@ -180,7 +191,8 @@ float sourcePdf = getPdf(payload.material, wi, payload.hitNormal, payload.outgoi
 ## 冻结基线
 
 `veach-ajar`、1280×720、`J_t=1`、`k=3`、`SPATIAL_VISIBILITY=1`、`ACCUMULATE=0`、`maxFrames=512`、
-**不设任何 env**、`SAVE_FRAME=1,2,3,7,31,32`：
+
+**最终基线 = 下面 Phase C 的 6 个 SHA**（当前默认配置：`neeAtX1 = 0`、BSDF 采样、p̂ 含 cos）。更下面的 Phase B / Phase A / M6a / pre-M6a 块只作历史对照，不要引用为当前基线。
 
 **Phase C 重取的 6 个 SHA（p̂ 加入接收点余弦之后）**：
 
@@ -256,12 +268,14 @@ f32 F7A591E75FEED8F802309DDBE7D9B2A77E24B0A847C7AB5F57C40F3F8FC7C33F
 
 ### 两个口径各自回答不同的问题（不要混用）
 
-| 口径 | 配置 | 参照物 | 回答的问题 | 实测 |
+| 口径 | 配置 | 参照物 | 回答的问题 | 实测（当前默认） |
 |---|---|---|---|---|
-| **正确性** | `mode=0` + `maxFrames=1` + `ACCUMULATE=1`，512 帧，`DIRECT_ONLY=1` | **PT `maxDepth=1`**（有真值） | 估计量对不对 | **mean 0.50%**、块中位数 1.0006、分位数 0.990/0.999/0.994、斜率 0.9938 ⇒ 全图一致、无结构性偏差 |
-| **回归哨兵** | 默认配置 + `DIRECT_ONLY=1`，`SAVE_FRAME=511` | **上一阶段同配置的实测值**（无真值） | 发货配置的画风有没有漂 | 7.26%、块中位数 0.966（含「1 spp + 8 bit tonemap 凹映射」的系统性成分；3 seed σ=0.033% 证明是稳定偏移，不是噪声） |
+| **正确性** | `mode=0` + `maxFrames=1` + `ACCUMULATE=1`，512 帧 | **PT `maxDepth=1`**（有真值） | 估计量对不对 | 块中位数 0.9701、mean 0.9113（见「精度」；线性域与 Phase A 只差 +0.036%） |
+| **回归哨兵** | 默认配置，`SAVE_FRAME` 固定 | **上一阶段的 6 SHA**（无真值） | 发货配置的画风有没有漂 | 见「冻结基线」 |
 
-要点：**「1 spp + 8bit tonemap 的均值」不能判估计量对错**；判估计量必须用收敛口径或线性 HDR（dump 的 `lr lg lb`）。
+要点：**「1 spp + 8bit tonemap 的均值」不能判估计量对错**；判估计量必须用收敛口径（`mode=0` +
+`ACCUMULATE`，≥512 帧）或线性 HDR（dump 的 `lr lg lb` / `TERM_STATS` 的 `direct/reservoir` 列）。
+
 
 **PT 参考图的 provenance**：参考图（`maxDepth=1` / `useNEE=true` / 编译 `pathTracingNEEShaders.slang` / 512 帧 / `veach-ajar`，灯 `emissive 100` = 材质 `emissive 100`）已用**修复后的 build 重渲**，
 数值与修复前**逐位一致**（`meanLum` 231.717 / 166.003）——这同时证明 **PT 是确定性的**，以及
@@ -270,13 +284,20 @@ f32 F7A591E75FEED8F802309DDBE7D9B2A77E24B0A847C7AB5F57C40F3F8FC7C33F
 
 ## 精度
 
-**直接光正确性（仍然有效）**：`mode=0` + `maxFrames=1` + `ACCUMULATE=1`、512 帧、`DIRECT_ONLY=1`
-vs PT `maxDepth=1`：**mean 0.50%**、块比值中位数 1.0006、分位数 0.990/0.999/0.994、斜率 0.9938。
-（`x1` 的 NEE 在 Phase C 里没动，这个数继续适用。）
+**直接光正确性（当前默认：BSDF 采样 + p̂ 含 cos）**：`mode=0` + `maxFrames=1` + `ACCUMULATE=1`、512 帧、
+`veach-ajar` 默认 vs PT `maxDepth=1`：块比值中位数 **0.9701（−2.99%）**、meanLum 96.2514/105.6198 = 0.9113、
+mean signed relLumDiff −13.41%、斜率 0.9744、r = 0.9048（Phase B 测得；Phase C 的 mode 0 图与它逐像素相同）。
+这 −3% / −13% 主要来自 BSDF 采样在掠射灯位上的高方差经 8-bit tonemap 凹映射，不是线性域的系统偏差
+（线性 HDR 总均值与 Phase A 的差异只有 +0.036%）。
+
+**可选 NEE 路径（`neeAtX1 = 1`）**：同口径 vs PT `maxDepth=1` 块中位数 **1.000000**、
+meanLum 105.0910/105.6198 = 0.9950、mean signed −0.68%、斜率 0.9943、r = 0.9925
+（Phase A 测得；之后没有改动这条路径）。
 
 **~~完整 GI 口径~~（pre-Phase-C，不再适用）**：曾记录「相对 PT(`maxDepth=2`) 块中位数偏低 2.1%、
 按平均亮度计偏低 5.47% ± 0.04%」。Phase C 之后估计器**不再包含漫反射互反射**，
 与 `maxDepth=2` 的 PT 已不是同一族估计量，**这两个数字作废，不要引用**。
+
 
 ## 已知限制
 
@@ -288,12 +309,20 @@ vs PT `maxDepth=1`：**mean 0.50%**、块比值中位数 1.0006、分位数 0.99
    Phase C 之后第一次出现非零：`restir_gi2_multilight` + `RESTIR_GI2_CAMERA_PAN=104` + `SAVE_FRAME=7`
    → `J_t <= 0: 21 [empty 0, back side 21, …]`（21/230400 = 0.009%，因为未声明的发光板是真实几何、
    从背面看得到）。数量仍很小，双面材质 / 折射路径的场景还没覆盖。
-5. **多光源路径只做过自洽**：Phase B 之后 NEE 的灯表 = 场景 XML `<light>`，所以 `resources/restir_gi2_multilight`
-   只有 1 盏灯；Phase C 起另外 8 块发光板的作用是"不在光列表里的发光体"，由 BSDF 采样（规则 2）看见，
-   于是它成为**唯一能测出非零 reservoir 项**的场景（7.67% @ frame 31）。多灯覆盖仍用
-   `veach-ajar-dynamic`（direction + area，2 灯）与 `veach-bidir`（2 面光）：直方图 max/min = 1.000，
+5. **多光源路径只做过自洽**：NEE 的灯表 = 场景 XML `<light>`，所以 `resources/restir_gi2_multilight`
+   只有 1 盏灯；其余 8 块发光板是"不在光列表里的发光体"，由 BSDF 采样（规则 2）看见。
+   在 `neeAtX1 = 1` 的旧默认下，它曾是**唯一能测出非零 reservoir 项**的场景（7.67% @ frame 31）；
+   **Phase A 起默认 `neeAtX1 = 0`，`veach-ajar` 也有 26.71% 的 reservoir 份额**，这条限制只对旧配置成立。
+   多灯覆盖仍用 `veach-ajar-dynamic`（direction + area，2 灯）与 `veach-bidir`（2 面光）：直方图 max/min = 1.000，
    `<lightMask>` 生效（只允许 1 盏时直方图为 `[0 N]`）。仍未做多灯 PT 绝对对照
    （`NEE_MAX_SAMPLE_NUM=1` 使 PT 只采 `lights[0]`，灯集无法对齐）。
+6. **k 影响收敛值（spatial 复用的固有偏差）**：`mode=1` + `maxFrames=1` + `ACCUMULATE=1`、512 帧、
+   `veach-ajar` 默认下，k=1 **+5.2%**、k=3 **+13.6%**（tonemapped 块中位数，k=0 为基准；
+   线性 reservoir 项 **+12.2% / +29.1%**）。**与 p̂ 是否含 cos 无关**（无 cos 版 +12.2% / +29.2%，
+   差 0.04–0.1 个百分点）⇒ 来源为 **Eq 38 的 defensive pairwise 降偏启发式**；若需严格无偏需换 Talbot 正确形式。
+   另注：Phase 0（**时间复用开**、p̂ 不含 cos）在 reservoir 项上是 **偏低 −23%** —— 符号随配置翻转，
+   引用时必须注明口径（是否开时间复用、是否 accumulate）。
+
 
 ## 参考
 
