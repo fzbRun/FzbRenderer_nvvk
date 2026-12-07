@@ -5,10 +5,12 @@
 // FinalizeGIResampling).
 //
 // initialMain: primary ray -> x1, one NEE sample at x1 (direct light), one uniform hemisphere
-//              BSDF sample -> x2, and *no* NEE at x2 (Phase C): the radiance baked into the reservoir
-//              is 0 when x2 is on a declared light or on an ordinary surface, the material emissive
-//              when x2 is on an emissive body that is not in the light list, and RayMiss() for a
-//              miss.  Plus the canonical reservoir (M = 1, weightSum = w_c, W = 1 / p_omega).  Reads
+//              BSDF sample -> x2, and one NEE sample at x2 (M6a, 1-bounce indirect light).  The
+//              radiance baked into the reservoir depends on where x2 landed, in four disjoint cases:
+//              0 when x2 is on a declared light, the material emissive when x2 is on an emissive body
+//              that is not in the light list, RayMiss() for a miss, and evalNEE(x2) for an ordinary
+//              surface.  The three estimators have disjoint domains, so they simply add (no MIS).
+//              Plus the canonical reservoir (M = 1, weightSum = w_c, W = 1 / p_omega).  Reads
 //              H (only for the M1 accumulate carry), writes W (this frame's canonical candidate).
 // temporalMain: the temporal merge of M2 with the reprojected reservoir of the previous frame, in
 //              place on W: reads W[this pixel] + H[reprojected / neighbour pixels], writes
@@ -614,20 +616,19 @@ bool sampleSphericalRectangle(float3 hitPos, float3 corner, float3 edge1, float3
 }
 
 //----------------------------------------------------------------------------------------------
-// Phase C: is the second bounce hit x2 on one of the *declared* area lights (the NEE light list)?
+// Is the second bounce hit x2 on one of the *declared* area lights (the NEE light list)?
 //
-// Why the question exists: Phase C removed evalNEE() at x2, so what the BSDF sample finds at x2 has
-// to be classified into three mutually exclusive cases, and this predicate is the boundary between
-// the first two:
+// Why the question exists: the reservoir bakes exactly one radiance estimate per path, so what the
+// BSDF sample finds at x2 has to be classified into mutually exclusive cases, and this predicate is
+// the boundary between the first two (M6a keeps the Phase C rule set, it only fills in case 4):
 //   * x2 on a declared area light (this function) -> radiance = 0.  The path "this emitter -> x1 ->
 //     eye" is exactly what the NEE at x1 already estimated (the BSDF sample and the light sample
 //     cover the same transport), so adding it again would count that light twice.
 //   * x2 on an emissive body that is NOT in the light list -> radiance = material emissive.  The NEE
 //     sampling domain does not contain such a body at all, so the BSDF sample is the only estimator
 //     that can see it: the two domains are complementary, nothing is counted twice.
-//   * x2 on an ordinary surface -> radiance = 0 as well, but for the opposite reason: evaluating the
-//     light at x2 would need a second NEE (and a MIS weight against the BSDF sample); without MIS we
-//     simply do not estimate it.
+//   * x2 on an ordinary surface -> evalNEE(x2) (M6a): the 1-bounce indirect light.  x1's NEE is
+//     direct light, this one is one bounce deeper, so the two are disjoint and add without MIS.
 //
 // Why not pathTracingCommon.slang's isPosInLight(): it loops `i < NEE_MAX_SAMPLE_NUM` (= 1), so it
 // would only ever test lights[0] and silently miss lights[1..].  This renderer's NEE list is

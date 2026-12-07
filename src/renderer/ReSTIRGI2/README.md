@@ -9,15 +9,24 @@ ReSTIR GI（Generalized Resampled Importance Sampling 的 GI 特化）：每像�
 
 ## 当前实现的边界（先读这段）
 
-**本渲染器当前实现的是直接光**：`x1` 的 NEE（场景 XML 的 `<light>`）+ BSDF 命中"灯表外的发光体"。
-**不含漫反射互反射**：`camera → x1 → x2(漫反射) → light` 这条路径被有意省略，在 `veach-ajar` 上占 **35.46%** 的能量
-（该场景 151.78 → 97.96，比值 0.6454；证据：Phase C 默认配置的 f31 与 `RESTIR_GI2_DIRECT_ONLY=1` **逐字节相同**）。
+**本渲染器包含直接光 + 1 次弹射的间接光**；不含 2 次以上的互反射。
+三条路径按定义域互斥划分（见下文的规则 1/2/3/4），**不使用 MIS**：x1 的 NEE = 直接光、x2 的 NEE = 1 次弹射间接光、
+x2 命中"灯表外的发光体" = BSDF 补 NEE 采样域之外的发光体。
+
+> **历史对照（pre-M6a）**：Phase C 曾把规则 4（普通面）置 0，即不含 1 次弹射间接光；`camera → x1 → x2(漫反射) → light`
+> 那条路径在 `veach-ajar` 上占 **35.46%** 的能量（151.78 → 97.96，比值 0.6454；证据：Phase C 默认配置的 f31 与
+> `RESTIR_GI2_DIRECT_ONLY=1` 逐字节相同）。M6a 已恢复该路径，那组数字只作历史对照。
 
 `isPosOnNeeLightList` 用于**避免与 NEE 重复计数**：两者定义域互补——灯表内归 NEE（x2 落在灯表上 → radiance 0），
 灯表外归 BSDF（x2 落在未声明的发光体上 → 取该材质 `emissive`）。
 
-**加回 GI 的路径**：让 `x2` 恢复 NEE，并在 `x1` NEE 与 `x2` NEE 之间引入 MIS（同一束光被两条路径覆盖时按权重分摊）；
-`isPosOnNeeLightList` 与 `TERM_STATS` 可直接复用。
+**进一步加 MIS 的前置条件（Phase 2，未做）**：现在的三条路径定义域互斥，所以不需要 MIS。
+若要再让 **BSDF 采样也覆盖已声明的灯**（从而必须在 x1 NEE / x2 NEE 之间分摊权重），
+**必须先修掉 spatial 复用那条偏差** —— `multilight` 的 BSDF-only 配置下，加上第一个邻居就把 reservoir 项压到
+**−22.7%**（k=0 14.31 → k=1 10.60 → k=2 10.33 → k=3 10.40），而 k=2/3 只在 1–2% 内徘徊
+⇒ 机制在"存在任一邻居"这条分支（canonical 的 `m_c·weightSum` 缩放 + 邻居 `w_j`/`pHatLeft`/`J` 配对），与邻居数量无关。
+否则 MIS 的组合权重会建立在一个偏低的分支上，验证时只会得到假的"MIS 写错了"信号。
+定位入口：`k=1` 下 dump `(m_c, m_j, P_j^cur, P_j^←, W_j, J)` 逐像素对账，**不需要造新场景**。
 
 ## 怎么跑
 
@@ -61,50 +70,53 @@ ReSTIR GI（Generalized Resampled Importance Sampling 的 GI 特化）：每像�
 - **删除**：`AreaLight_ReSTIR_GI2` 结构体、`areaLightsBuffer`（创建/上传/描述符/动态刷新）、push constant 的
   `areaLightCount`（槽位 16 改成 `areaSampler`，push constant 仍 96 B）。光源直方图的桶下标改成 SceneInfo 灯下标。
 
-## Phase C：x2 的 radiance 规则（不再对第二个击中点做 NEE）
+## M6a：x2 的 radiance 规则（x2 的 NEE 回归，不引入 MIS）
 
-`initialMain` 里 x2 的 outgoing radiance 不再调用 `evalNEE`（全文件唯一调用点变成 `ReSTIR_GI2_initial.slang:79`
-的 x1 NEE）。四条互斥规则（`isPosOnNeeLightList()`，`ReSTIR_GI2_common.slang`）：
+`initialMain` 里 x2 的 outgoing radiance 在 `evalNEE` / `material.emissive` / `RayMiss` 之间按四条互斥规则决定
+（`isPosOnNeeLightList()`，`ReSTIR_GI2_common.slang`）：
 
 | 条件 | radiance | 理由 |
 |---|---|---|
 | x2 在 NEE 光列表的某盏 `Area` 光源上 | `0` | 该传输（灯 → x1 → 眼）已被 x1 的 NEE 估过，再算就是重复计数 |
 | x2 不在光列表、但材质 emissive 亮度 > 0 | `material.emissive` | NEE 的采样域里没有这块发光体，BSDF 采样是唯一能看见它的估计量（定义域互补） |
 | 光线打空 | `RayMiss(wi)` | 环境，解析 NEE 永远采不到 |
-| 其余（普通漫反射面） | `0` | 在 x2 做第二次 NEE 需要与 BSDF 采样之间的 MIS；没有 MIS 就不估这一项 |
+| 其余（普通面） | **`evalNEE(x2)`**（M6a） | 1 次弹射的间接光；x1 NEE（直接光）与它传输互斥，直接相加，不需要 MIS |
 
 - `isPosOnNeeLightList()` 自己实现（不复用 `pathTracingCommon.slang` 的 `isPosInLight`：后者循环上界是
   `NEE_MAX_SAMPLE_NUM`(=1)，只判 `lights[0]`）。判定 = 平面距离 `|dot(x2-pos, direction)| < 1e-3` 且
   `edge1/edge2` 解出的 `(u,v) ∈ [0,1]±1e-4`；只判 `LightType::Area`；循环上界 `min(numLights, LIGHT_COUNT)`。
 - `ReSTIR_GI2_temporal.slang`：上一帧样本 `radiance == 0` 时直接跳过 J_t 与可见性射线（权重本来就是 0，
   与 J_t 取什么值无关）。注意这会让这些像素的 J_t 停在 1、`J_t <= 0` 计数下降，**不是 Jacobian 坏了**。
-- **后果（必读）**：`veach-ajar` 里唯一的发光体就是那盏已声明的 `<light>`、背景全黑，所以整个 reservoir 项
-  = 0，图 = `emissive + NEE(x1)`，`meanLum` 比 Phase B 低约 35%（97.96 vs 151.78，比值 0.645）。
-  这不是重复计数没消掉，而是规则 4 的直接后果；可复现证据：Phase C 默认配置与
-  `RESTIR_GI2_DIRECT_ONLY=1` 的快照**逐字节相同**（`756A8013…`）。要看"非零 reservoir"，用
-  `resources/restir_gi2_multilight`（9 块发光板，只有 1 条 `<light>`）：reservoir 占 7.67%（frame 31），
-  `meanLum` 227.25（Phase B 218.60，+3.95%）。
-- 与 `LIGHT_COUNT`/`NEE_MAX_SAMPLE_NUM`/`shiftJacobian`/空间复用 J 的用法、x1 NEE 与 BSDF 之间的 MIS
-  全部无关（没有引入 MIS，靠"定义域互补"避免重复计数）。
+- **结果（必读）**：`veach-ajar` 的 `meanLum` 回到 **150.68**（512 帧；Phase B 的 151.78 → 0.993×，M6a 没有
+  x2 的 BSDF/灯采样 MIS，0.7% 的差属预期）。`restir_gi2_multilight` 的 reservoir 份额从 pre-M6a 的 **3.92%**
+  升到 **8.70%**，而 `direct` 项完全不变（43.332479）。
+- 收敛口径（`mode=0` + `maxFrames=1` + `ACCUMULATE=1`，512 帧）vs PT `maxDepth=2`（`useNEE=true`，512 帧）：
+  块中位数比值 **1.000**、mean relLumDiff **−0.74%**、斜率 0.997、r = 0.974。
+- 不引入 MIS 的理由：x1 NEE（直接）、x2 NEE（1 次弹射间接）、x2 命中灯表外发光体（BSDF）三者的传输
+  **定义域互斥**，各自在自己区域里是唯一估计量；x2 落在灯表内仍返回 0（那条传输归 x1 NEE）。
+- 与 `LIGHT_COUNT`/`NEE_MAX_SAMPLE_NUM`/`shiftJacobian`/空间复用 J 的用法无关。
 
 ## 冻结基线
 
 `veach-ajar`、1280×720、`J_t=1`、`k=3`、`SPATIAL_VISIBILITY=1`、`ACCUMULATE=0`、`maxFrames=512`、
 **不设任何 env**、`SAVE_FRAME=1,2,3,7,31,32`：
 
-**Phase C 重取的 6 个 SHA（x2 radiance 规则改完之后）**：
+**M6a 重取的 6 个 SHA（x2 NEE 回归之后）**：
 
 ```
-f1  762E714D9D1855C21048C15F4B16708CC84BD8C4877979897B1B36503AAFA1C3
-f2  578B8C373CAC466B1194B95353E61E6E12283A7C4CEAAC94CFDE364E28AA379F
-f3  664768D191034400C45112B2543C9D25C0F8922A9F8D7B94D4CF4F1407934224
-f7  B3429588E1A10DD25899E12023E36C41B824F1CA3B6AC9805FFF7E29EC85DBAF
-f31 756A8013A317C8BB82DD2A161834F302AA12A1ED576AC08F945D1A361D806392
-f32 65B514EE045BB641124B03991AA8C24EC7917699ADEB2D656E05E956EF8DE23E
+f1  8B76B5DA9C621D610CD932EF28BECB229BA01E06C50DD6D1279EE1414CBF8D9F
+f2  23F06415D86FC9F1FDBDB5EDBCC3084D9FC4AC5B8613AB5730D6B4B2AC18F4F5
+f3  1E84812012E459771FAA1286257DBA594DC06662209A255545BB59C39DC87A46
+f7  86B78A577F561C30BC9A5302E26D3C66BAE99AEEBDD20322E09C2BA273EE9A18
+f31 D888368BBADBF2ADEC40B14FEA5BCE60CAAAB11634A3013500CF1A26BB192E13
+f32 F7A591E75FEED8F802309DDBE7D9B2A77E24B0A847C7AB5F57C40F3F8FC7C33F
 ```
 
-`meanLum` = 97.9758 / 97.9846 / 97.9825 / 98.0219 / 97.9600 / 98.0183。
-**Phase B 的 6 个 SHA（`f1 EF6E02B9…` 那组，meanLum 138.35 / 146.71 / …）自 Phase C 起作废**。
+`meanLum` = 138.3488 / 146.7116 / 151.1482 / 154.6101 / 151.7762 / 151.7325。
+（f31 的 151.7762 与 Phase B 的 151.776196 一致到小数点后 4 位 ⇒ M6a 复现了 Phase B 的估计器。）
+
+**pre-M6a 的 Phase C 6 个 SHA（`f1 762E714D…` 那组，meanLum 97.9758 / … / 98.0183）自 M6a 起作废，只作历史对照**。
+**Phase B 的 6 个 SHA（`f1 EF6E02B9…`）更早已作废**。
 两次独立 run 的 6 帧逐字节相同（确定性）。
 
 任何代码改动后必须重录这 6 个 SHA。参数面板/`M_cap`/多光源改动已确认不改变默认成像。
@@ -164,6 +176,13 @@ vs PT `maxDepth=1`：**mean 0.50%**、块比值中位数 1.0006、分位数 0.99
 按 `instanceRef` 逐个匹配，断言 `<light>.emissive × <light>.intensity == <material>.emissive`，
 并打印「功率 / 材质 emissive / 比值」。**注意**：该断言只保证"灯与材质一致"，
 **不保证场景没有被整体缩放**——PT 参考图必须记录 provenance（useNEE、实际编译的 shader、灯/材质数值、帧数）。
+
+**`PT_SAVE_FRAME=511` 才是"512 个样本"**（帧号 0..511）。写 `512` 会变成 **513 个样本**，参考图差 +3e-6；
+写 `255` 是 256 个样本。复现任何 PT 参考图之前先确认这一位，否则"同一张参考"其实不是同一张。
+（与"灯功率必须等于材质 emissive"并列，都属于**参考图自身的口径**。）
+
+**比较两个渲染器的数值时必须同帧**：`meanLum` 逐帧会波动（`veach-ajar` 默认配置 f31 vs f511 差 **0.7%**），
+所以"回到某个历史值"的判据要么固定帧号，要么用 ≥512 帧的累积/平均口径。
 
 **Phase B 之后这条护栏的含义变了**：NEE 的辐射度**只**取 `light.color * light.intensity`，材质 emissive 不再进入
 估计量。所以上面那个等式不再是"必须成立"，而只是"场景作者把两者调成同一数值"的**历史约定**：对不上时
