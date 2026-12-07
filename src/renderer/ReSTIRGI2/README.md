@@ -136,12 +136,59 @@ float sourcePdf = getPdf(payload.material, wi, payload.hitNormal, payload.outgoi
 - **风险（已写进 shader 注释）**：`BSDF_SAMPLE` 与 `getPdf` 是两套实现，六种材质任一不一致就会让 `f/pdf`
   有偏；验收 1（收敛值不变）就是它的门。
 
+## Phase C：`p̂` 加入接收点余弦（四处统一走 `giTargetFunction`）
+
+`p̂ = lum(L_o · f_s · cos_r)`，即样本的**被积函数 f**。cos 由 `giTargetFunction(radiance, bsdf, cosAtReceiver)`
+统一求值（`cos <= 0 ⇒ p̂ = 0 ⇒ w = 0`），四个消费者都读同一个字段：
+
+1. 候选权重 `w_i = m_i · p̂(Y_i) · W_i · |J|`（`spatialMain` 的 `weight`、`temporalMain` 的 `weightPrev`）
+2. 最终除法 `W = weightSum / p̂(Y)`（`FinalizeGIResampling` 读 `reservoir.pHat`）
+3. MIS 目标 `P_j^cur`（`candidate.pHatCur` / `pHatCurPrev`）
+4. 拉回 `p̂_{←j} = stored.pHat / J_j`（存下来的已含**邻居接收点**的 cos）
+
+`f` 未变（本来就含 cos）；`p̂ = 0` 的候选仍计 `M`（既有路径）。
+
+**结果**：
+
+- **收敛值**：mode 0 的估计量是 `f / p_source`，**与 p̂ 无关** ⇒ 与 Phase B 的收敛图**逐像素相同**
+  （块中位数 1.000000、meanLum 96.2514 = 96.2514、线性 HDR 总均值 4.070865 = 4.070865）。
+  这个门对 Phase C 是**空门**，真正有意义的门是下面的 mode-1 对照。
+- **噪声**（4 seed @512，mode 1 默认）：跨 seed `var 275.14 → 96.13`、`sqrt 16.59 → 9.80`（**−41%**）——
+  把 p̂ 换成真正的被积函数带来的收益。
+- **mode-1 收敛对照**（`mode=1` + `maxFrames=1` + `ACCUMULATE=1`，512 帧）：
+  `spatialNeighbors=0` 时与 mode 0 **逐像素相同**（确认配置本身没问题）；`k=3` 时比 mode 0
+  **块中位数 1.110（+11%）**、meanLum 112.25 vs 96.25。即**空间复用那一步在 cos-target 下偏亮 ~11%**。
+  Phase 0 的 k 剂量-反应曾显示同一位置的偏差方向相反、幅度 −26%（对 reservoir 项）⇒ 它是 **p̂ 相关的偏差**，
+  不是 Phase C 写错；**待确认**，见下。
+- 不变量不变：`max|Σm−1| = 3.030e-08`、`|W·p̂−Σw|/Σw = 1.365e-07`；`256→512` 漂移 −0.16%。
+
+> **待确认（重要）**：RIS 理论里 p̂ 只影响方差、不影响偏差，前提是 `P_j^←` 是"p̂ 在**目标接收点**上的值"。
+> 代码里它是 `stored.pHat / J_j`（只做测度换算，不重新求值）；p̂ 里加入 cos 后，`p̂_s/J` 与目标接收点的
+> `p̂_t = L·bsdf_t·cos_t` 之间多了一个 cos 比例，空间合并的权重因此不再严格无偏（实测 +11%）。
+> 这条与 Phase 0 的"k=1 就亏到底"是同一个位置，建议下一轮单独查（"重新求值" vs "只除以 J" 的取舍）。
+
 ## 冻结基线
 
 `veach-ajar`、1280×720、`J_t=1`、`k=3`、`SPATIAL_VISIBILITY=1`、`ACCUMULATE=0`、`maxFrames=512`、
 **不设任何 env**、`SAVE_FRAME=1,2,3,7,31,32`：
 
-**Phase B 重取的 6 个 SHA（canonical 改为 BSDF 采样之后）**：
+**Phase C 重取的 6 个 SHA（p̂ 加入接收点余弦之后）**：
+
+```
+f1  C26BF60239E4D5D6A8BB6ADF131F95FA0CA301B347CB0E7A9BB309A8E3AA8B8E
+f2  CD803F48FD6FC8576B10355FD3A1B1D7E2CDE6959A0419E8EBB4853263AEA963
+f3  FF7F6CD8303977D6769E23DABD1371223A6A386CCA26E57F105D924D5C31E6A6
+f7  7D3504EE669BC138B51533431BD52CA6D51CAEE2FD4DE79599FF5C564F331F71
+f31 9F99B1A6EBFB5A43DBF45AD496E14DDFE19A7AE472A2E4BCF5B4A2C9D012859B
+f32 F61C0CF9F0CB1516B8788D40909487CF4AFA1680CE78CBB0715D8FCAFAB2B0DE
+```
+
+`meanLum` = 19.3953 / 36.0468 / 63.3415 / 154.0655 / 149.3328 / 148.2287（6 帧仍在 burn-in 内，只作确定性门；
+512 帧稳态 `meanLum` = 103.2263，256 帧 103.3960，漂移 −0.16%）。
+
+**pre-Phase-C 的 Phase B 6 个 SHA（`f1 FCBD7D06…` 那组，meanLum 19.3886 / … / 144.1110）自 Phase C 起作废**：
+
+**Phase B 重取的 6 个 SHA（canonical 改为 BSDF 采样之后，pre-Phase-C）**：
 
 ```
 f1  FCBD7D0641F14A56CDB08C20AC85CDB2CF0E48025DEA551081782AFBCCD91559

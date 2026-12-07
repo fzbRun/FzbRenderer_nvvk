@@ -222,9 +222,9 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     const float3 bsdfPrev = getBSDF(materialCur, wiPrev, hitNormal,
                                                     outgoing, TBNCur, true);  // isExt, as in initialMain
                     fPrev = bsdfPrev * cosAtReceiverPrev * previousSample.radiance;
-                    pHatCurPrev = luminance(previousSample.radiance * bsdfPrev);
-                    if (!isfinite(pHatCurPrev) || pHatCurPrev < 0.0f)
-                        pHatCurPrev = 0.0f;
+                    // Phase C: the target carries the *current receiver's* cosine, via the same helper
+                    // as the canonical / spatial targets.
+                    pHatCurPrev = giTargetFunction(previousSample.radiance, bsdfPrev, cosAtReceiverPrev);
                 }
             }
 

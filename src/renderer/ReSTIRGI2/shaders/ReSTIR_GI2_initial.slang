@@ -179,12 +179,13 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
             }
 
             // f(z) and p_hat(z) share this single BSDF evaluation (SPEC 2.2, V11, V12).
-            // f carries <cos> and L_o; p_hat does not carry <cos>.
+            // Phase C: p_hat is the integrand, i.e. it now carries the receiver cosine too, and both go
+            // through giTargetFunction() so every consumer of the target agrees (never re-derive it by
+            // hand anywhere else).
             pixelData.f = bsdf * cosAtReceiver * radiance;
-            pHat = luminance(radiance * bsdf);
-            if (!isfinite(pHat)) pHat = 0.0f;  // never let a non finite target reach weightSum / W
+            pHat = giTargetFunction(radiance, bsdf, cosAtReceiver);
 
-            // Canonical candidate.  Its input UCW is the analytic 1/p_omega (SPEC V20) and it is
+            // Canonical candidate.  Its input UCW is 1 / sourcePdf (Phase B: the BSDF density; SPEC V20) and it is
             // the first candidate to enter the reservoir (V3).
             GIReservoir canonicalSample;
             canonicalSample.position = samplePos;

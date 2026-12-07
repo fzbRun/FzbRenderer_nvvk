@@ -247,7 +247,9 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                             // (SPEC 2.2 / V11 / V12), exactly like the canonical candidate's.
                             const float3 bsdf = getBSDF(materialCur, wi, normalCur, pixelData.outgoing,
                                                         TBNCur, true /* isExt: always true here */);
-                            candidate.pHatCur = luminance(candidate.reservoir.radiance * bsdf);
+                            // Phase C: the MIS target carries the receiver cosine (the same helper as
+                            // the canonical / temporal targets); f stays bsdf * cos * L_o.
+                            candidate.pHatCur = giTargetFunction(candidate.reservoir.radiance, bsdf, cosAtReceiver);
                             candidate.f = bsdf * cosAtReceiver * candidate.reservoir.radiance;
                             candidate.pHatLeft = candidate.reservoir.pHat / jacobian;   // p_hat_{<-j}
                             candidate.jacobian = jacobian;

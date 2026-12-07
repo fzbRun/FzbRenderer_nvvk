@@ -97,8 +97,21 @@ void storePixelData(uint pixelIndex, PixelData_ReSTIR_GI2 pixelData)
     pixelDataBuffers[pushConst.outputBufferIndex][pixelIndex] = pixelData;
 }
 
-// SPEC 1: p_hat = lum(L_o * f_s); used for w_c, for the W denominator and (from M1 on) for the MIS.
-// luminance() itself comes from nvshaders/functions.h.slang (Rec.709 weights).
+// SPEC 1 / SPEC 2.2 (Phase C): p_hat = lum(L_o * f_s * cos_r), i.e. the *integrand* f of the sample.
+// The receiver cosine is part of the target from Phase C on: a direction that lands behind the receiver
+// has no target, p_hat = 0, and therefore weight 0.  luminance() itself comes from
+// nvshaders/functions.h.slang (Rec.709 weights).
+//
+// This is the *only* place a target is evaluated.  The four consumers -- the candidate weight
+// w_i = m_i * p_hat(Y_i) * W_i * |J_i|, the final division W = weightSum / p_hat(Y), the MIS target
+// P_j^cur, and the pulled-back p_hat_{<-j} = stored.pHat / J_j -- all read this same field, so they
+// cannot disagree about the cosine.  `cosAtReceiver` must be the geometric cosine at the receiver the
+// target is evaluated at (a stored p_hat already carries its own receiver's cosine).
+float giTargetFunction(float3 radiance, float3 bsdf, float cosAtReceiver) {
+    if (!(cosAtReceiver > 0.0f)) return 0.0f;   // behind the receiver: no target, hence no weight
+    const float target = luminance(radiance * bsdf * cosAtReceiver);
+    return (isfinite(target) && target > 0.0f) ? target : 0.0f;
+}
 
 //----------------------------------------------------------------------------------------------
 // Reservoir semantics (SPEC section 3).  These three functions are the only places that write
