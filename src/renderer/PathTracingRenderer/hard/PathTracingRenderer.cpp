@@ -7,7 +7,11 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <common/Shader/Shader.h>
 #include <cstdlib>
+#include <cstring>
+#include <cstdio>
+#include <fstream>
 #include <nvutils/file_operations.hpp>
+#include <nvvk/helpers.hpp>
 
 FzbRenderer::PathTracingRenderer::PathTracingRenderer(pugi::xml_node& rendererNode) {
 	ptContext.setContextInfo();
@@ -35,6 +39,10 @@ FzbRenderer::PathTracingRenderer::PathTracingRenderer(pugi::xml_node& rendererNo
 		value = std::clamp(std::atoi(text), minimum, maximum);
 	};
 	readEnvInt("PT_SAVE_FRAME", saveFrame, -1, MAX_FRAME);
+	// PT_SAVE_LINEAR (dump only): any non empty value other than "0" switches the linear HDR text
+	// dump on.  Same "empty is ignored" rule so exporting the variable as "" cannot change a run.
+	if (const char* text = std::getenv("PT_SAVE_LINEAR"))
+		saveLinear = (text[0] != '\0') && (std::strcmp(text, "0") != 0);
 }
 //-----------------------------------------创造光追管线----------------------------------------------------------
 /*
@@ -476,6 +484,79 @@ void FzbRenderer::PathTracingRenderer::preRender() {
 		std::filesystem::path path = std::filesystem::path(nvutils::getExecutablePath()).replace_filename("pt_reference.png");
 		Application::app->saveImageToFile(gBuffers.getColorImage(eImgTonemapped), gBuffers.getSize(), path.string());
 		LOGI("PathTracing: wrote %s\n", path.string().c_str());
+
+		// PT_SAVE_LINEAR (dump only): eImgRendered is the ray shader's RGBA32F untonemapped running
+		// average, and the energy comparison has to happen in linear HDR.  A .hdr goes through stbi's
+		// RGBE, which truncates ~0.2%, so the image is converted to a linear tiled RGBA32F image and
+		// written as float text instead.  Row 0 of the file is row 0 of the image (no flip); the
+		// offline reader walks layout.rowPitch exactly like nvvk::saveImageToFile does.
+		if (saveLinear)
+		{
+			const VkExtent2D       linearSize     = gBuffers.getSize();
+			const VkDevice         device         = Application::app->getDevice();
+			const VkPhysicalDevice physicalDevice = Application::app->getPhysicalDevice();
+
+			VkCommandBuffer cmd            = Application::app->createTempCmdBuffer();
+			VkImage         dstImage       = VK_NULL_HANDLE;
+			VkDeviceMemory  dstImageMemory = VK_NULL_HANDLE;
+			const VkResult  linearResult   = nvvk::imageToLinear(cmd, device, physicalDevice,
+                                                               gBuffers.getColorImage(eImgRendered), linearSize,
+                                                               dstImage, dstImageMemory,
+                                                               VK_FORMAT_R32G32B32A32_SFLOAT);
+			Application::app->submitAndWaitTempCmdBuffer(cmd);
+
+			if (linearResult != VK_SUCCESS || dstImage == VK_NULL_HANDLE || dstImageMemory == VK_NULL_HANDLE)
+			{
+				LOGE("PathTracing: PT_SAVE_LINEAR readback failed (VkResult %d)\n", int(linearResult));
+			}
+			else
+			{
+				VkImageSubresource  subResource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+				VkSubresourceLayout layout{};
+				vkGetImageSubresourceLayout(device, dstImage, &subResource, &layout);
+				const char* data = nullptr;
+				if (vkMapMemory(device, dstImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data) != VK_SUCCESS || data == nullptr)
+				{
+					LOGE("PathTracing: PT_SAVE_LINEAR vkMapMemory failed\n");
+				}
+				else
+				{
+					data += layout.offset;
+					std::filesystem::path linearPath =
+						std::filesystem::path(nvutils::getExecutablePath()).replace_filename("pt_linear.txt");
+					std::ofstream linearFile(linearPath, std::ios::binary);
+					if (!linearFile.is_open())
+					{
+						LOGE("PathTracing: could not open %s\n", linearPath.string().c_str());
+					}
+					else
+					{
+						char linearLine[128];
+						linearFile << linearSize.width << ' ' << linearSize.height << '\n';
+						for (uint32_t y = 0; y < linearSize.height; ++y)
+						{
+							const float* row = reinterpret_cast<const float*>(data + size_t(y) * layout.rowPitch);
+							for (uint32_t x = 0; x < linearSize.width; ++x)
+							{
+								const float* pixel = row + size_t(x) * 4;
+								std::snprintf(linearLine, sizeof(linearLine), "%u %u %.9g %.9g %.9g\n", x, y,
+								              pixel[0], pixel[1], pixel[2]);
+								linearFile << linearLine;
+							}
+						}
+						linearFile.close();
+						LOGI("PathTracing: wrote %s (%dx%d, frameIndex=%d, maxFrameCount=%d)\n",
+						     linearPath.string().c_str(), linearSize.width, linearSize.height,
+						     pushValues.frameIndex, pushValues.maxFrameCount);
+					}
+					vkUnmapMemory(device, dstImageMemory);
+				}
+			}
+			if (dstImageMemory != VK_NULL_HANDLE)
+				vkFreeMemory(device, dstImageMemory, nullptr);
+			if (dstImage != VK_NULL_HANDLE)
+				vkDestroyImage(device, dstImage, nullptr);
+		}
 		saveFrame = -1;
 	}
 }

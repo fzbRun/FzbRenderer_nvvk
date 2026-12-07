@@ -47,6 +47,11 @@ public:
 	// -1 (the default) means the hook is entirely inactive.
 	int saveFrame = -1;
 
+	// PT_SAVE_LINEAR (dump only): when true, the same hook additionally writes the ray shader's
+	// untonemapped RGBA32F running average to pt_linear.txt as float text.  Default false, so the
+	// default PT output is byte for byte unchanged.
+	bool saveLinear = false;
+
 	PathTracingContext ptContext;
 
 	VkPipeline rtPipeline{};

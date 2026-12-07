@@ -264,6 +264,9 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         }
         debugPixel.wCanonical = 0.0f;
         debugPixel.sumWj = 0.0f;
+        // Step 2 attribution columns (dump only): p_source_j / M_j of the three candidate slots.
+        debugPixel.candPsrc = float4(0.0f);
+        debugPixel.candM = float4(0.0f);
         // Bucketing columns (appended after the 17 original ones): x1 material index, the canonical
         // direction's cosine at x1, and the camera distance of x1.  matIdx = -1 means "no surface"
         // (miss); cosX1 = 0 means "no canonical direction" (light surface / degenerate BSDF sample).

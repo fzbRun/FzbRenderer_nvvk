@@ -128,8 +128,9 @@ CHECK_STRUCT_ALIGNMENT(PixelData_ReSTIR_GI2)
 //   any point = pos + u * edge1 + v * edge2, u/v in [0,1], area = |cross(edge1, edge2)|.
 
 // SPEC appendix A2: per pixel debug readback (text dump, never a PNG).  It was 64 B / 17 columns;
-// the bucketing columns grow it to 80 B / 20 columns, and the Phase E per-candidate columns to
-// 160 B / 40 columns (the first 17 and the next 3 are byte for byte what they always were).
+// the bucketing columns grow it to 80 B / 20 columns, the Phase E per-candidate columns to
+// 160 B / 40 columns and the Step 2 attribution columns to 192 B / 46 columns (the first 17, the next
+// 3 and the next 40 are byte for byte what they always were).
 // The first four floats are the M1 layout (unchanged, so existing dump parsers keep working); the
 // next four M2 floats are the temporal MIS self check, the next three are the SPEC 3.6 linear HDR
 // color (the shaded estimate *before* the tonemapper, which is what the energy bias test needs:
@@ -182,6 +183,13 @@ struct DebugPixel_ReSTIR_GI2 {
 	// p_hat_cur.  Written by spatialMain only when the dump is on.
 	float wCanonical;            // 152  w_c = m_c * weightSum_t (the canonical candidate's weight)
 	float sumWj;                 // 156  sum_j w_j over the merged neighbours
+	// Step 2 attribution (dump only, never read back into a weight): per candidate slot i < 3,
+	//   candPsrc[i] = p_source_j of the neighbour (its own sourcePdf, carried through the tile w)
+	//   candM[i]    = M_j of the neighbour reservoir (the confidence *entering* this merge)
+	// so the offline check can test W_j * p_source_j == 1 (exact while M_j == 1) and correlate
+	// rho_j = p_source_c / p_source_j with m_j.  x/y/z = slot 0/1/2, w is always 0.
+	float4 candPsrc;             // 160
+	float4 candM;                // 176
 };
 CHECK_STRUCT_ALIGNMENT(DebugPixel_ReSTIR_GI2)
 
@@ -336,7 +344,7 @@ static_assert(offsetof(PixelData_ReSTIR_GI2, accum) == 144, "PixelData.accum");
 static_assert(offsetof(PixelData_ReSTIR_GI2, sampleCount) == 156, "PixelData.sampleCount");
 static_assert(offsetof(PixelData_ReSTIR_GI2, texCoords) == 160, "PixelData.texCoords");
 
-static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 160, "DebugPixel_ReSTIR_GI2 sizeof changed");
+static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 192, "DebugPixel_ReSTIR_GI2 sizeof changed");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, p_source) == 4, "DebugPixel.p_source");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, M) == 8, "DebugPixel.M");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, pHat) == 12, "DebugPixel.pHat");
@@ -358,6 +366,8 @@ static_assert(offsetof(DebugPixel_ReSTIR_GI2, candA) == 80, "DebugPixel.candA");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, candB) == 128, "DebugPixel.candB");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, wCanonical) == 152, "DebugPixel.wCanonical");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, sumWj) == 156, "DebugPixel.sumWj");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, candPsrc) == 160, "DebugPixel.candPsrc");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, candM) == 176, "DebugPixel.candM");
 
 static_assert(sizeof(CreateGBufferPushConstant_ReSTIR_GI2) == 144, "GBuffer push constant sizeof changed");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_lastFrame) == 64, "GBuffer pc.tansfromMatrix_lastFrame");

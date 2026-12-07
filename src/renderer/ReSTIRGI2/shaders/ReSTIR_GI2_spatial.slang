@@ -24,7 +24,7 @@ struct SpatialNeighborTile {
     float4 samplePosPad;    // xyz = x2
     float4 sampleNormalPad; // xyz = n2
     float4 radianceAndW;    // xyz = L_o(x2, -wi),   w = W
-    float4 mPHatEnvPad;     // x = M, y = pHat, z = isEnvironment
+    float4 mPHatEnvPad;     // x = M, y = pHat, z = isEnvironment, w = sourcePdf (dump only)
     uint4  rngStateAgePad;  // x = RNGState, y = age
 };
 groupshared SpatialNeighborTile spatialSharedTile[ReSTIR_GI2_GroupSize][ReSTIR_GI2_GroupSize];
@@ -39,6 +39,7 @@ struct SpatialCandidate {
     float       pHatLeft;   // P_j^<-  = p_hat_j(x_j) / J_j, the candidate's own target mapped here
     float       jacobian;   // J_j, multiplied in w_j and divided in pHatLeft (the only two places)
     float       misWeight;  // m_j of the defensive pairwise MIS
+    float       pSource;    // neighbour's sourcePdf (tile w); dump only, never read by the merge
 };
 
 // Two int8 offsets are packed per 32 bit word, see ReSTIR_GI2::createNeighborOffsets: bits 0..7 are
@@ -70,8 +71,11 @@ SpatialNeighborTile getNeighborTile(int2 pixel, int2 groupMin, float3 cameraPosi
     tile.samplePosPad    = float4(source.reservoir.position, 0.0f);
     tile.sampleNormalPad = float4(source.reservoir.normal, 0.0f);
     tile.radianceAndW    = float4(source.reservoir.radiance, source.reservoir.W);
+    // w carries the neighbour's sourcePdf through the tile so the per candidate dump can report
+    // p_source_j next to W_j (Step 2: W_j * p_source_j == 1 with M == 1).  Dump only -- nothing in the
+    // merge reads this component.
     tile.mPHatEnvPad     = float4(source.reservoir.M, source.reservoir.pHat,
-                                  float(source.reservoir.isEnvironment), 0.0f);
+                                  float(source.reservoir.isEnvironment), source.sourcePdf);
     tile.rngStateAgePad  = uint4(source.reservoir.RNGState, source.reservoir.age, 0u, 0u);
     return tile;
 }
@@ -113,7 +117,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         tile.sampleNormalPad = float4(pixelData.reservoir.normal, 0.0f);
         tile.radianceAndW    = float4(pixelData.reservoir.radiance, pixelData.reservoir.W);
         tile.mPHatEnvPad     = float4(pixelData.reservoir.M, pixelData.reservoir.pHat,
-                                      float(pixelData.reservoir.isEnvironment), 0.0f);
+                                      float(pixelData.reservoir.isEnvironment), pixelData.sourcePdf);
         tile.rngStateAgePad  = uint4(pixelData.reservoir.RNGState, pixelData.reservoir.age, 0u, 0u);
         spatialSharedTile[groupThreadIndex.y][groupThreadIndex.x] = tile;
     }
@@ -199,6 +203,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
 
         SpatialCandidate candidate;
         candidate.reservoir  = tileToReservoir(neighbor);
+        candidate.pSource    = neighbor.mPHatEnvPad.w;
         candidate.f          = float3(0.0f);
         candidate.pHatCur    = 0.0f;
         candidate.pHatLeft   = 0.0f;
@@ -365,17 +370,26 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         // Phase E: per candidate columns (W_j, J_j, p_hat_cur, p_hat_<-j, m_j, visibility) and the
         // spatial summary w_c / sum_j w_j.  An unused slot keeps J = 0 (impossible for a valid
         // candidate); visibility = 1 iff the candidate passed the validity chain.
+        // Step 2 dump only: candPsrc / candM carry p_source_j and M_j of the same slots (x/y/z = slot
+        // 0/1/2, w unused).  Neither value is read by the merge above, so this block cannot change a
+        // weight, a sample or the RNG stream.
+        float candPsrc[ReSTIR_GI2_DumpCandidateCount] = {0.0f, 0.0f, 0.0f};
+        float candM[ReSTIR_GI2_DumpCandidateCount] = {0.0f, 0.0f, 0.0f};
         for (int i = 0; i < ReSTIR_GI2_DumpCandidateCount; ++i) {
             if (i < mergedCount) {
                 debugPixel.candA[i] = float4(candidates[i].reservoir.W, candidates[i].jacobian,
                                              candidates[i].pHatCur, candidates[i].pHatLeft);
                 debugPixel.candB[i] = float2(candidates[i].misWeight,
                                              (candidates[i].jacobian > 0.0f) ? 1.0f : 0.0f);
+                candPsrc[i] = candidates[i].pSource;
+                candM[i]   = candidates[i].reservoir.M;
             } else {
                 debugPixel.candA[i] = float4(0.0f, 0.0f, 0.0f, 0.0f);
                 debugPixel.candB[i] = float2(0.0f, 0.0f);
             }
         }
+        debugPixel.candPsrc = float4(candPsrc[0], candPsrc[1], candPsrc[2], 0.0f);
+        debugPixel.candM    = float4(candM[0], candM[1], candM[2], 0.0f);
         debugPixel.wCanonical = canonicalWeightSum;
         debugPixel.sumWj = sumWj;
         debugBuffer[pixelIndex] = debugPixel;
