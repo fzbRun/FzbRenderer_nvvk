@@ -221,7 +221,13 @@ struct ReSTIR_GI2Constant {
 	// neighbours one pixel merges per frame; spatialRadius is the pixel radius the offset table was
 	// generated with (informational here, the table itself is pre-scaled on the CPU side);
 	// spatialVisibility != 0 traces the x_v -> x_2 shadow ray required by SPEC V19 / A4.
-	int        spatialNeighbors  = 3;   // 48
+	//
+	// DEFAULT 0 (correctness first): the defensive pairwise MIS has a known k-dependent bias
+	// (k=1 +5.2%, k=3 +13.6% tonemapped block median, linear reservoir term +12.2% / +29.1%, and
+	// +10.7% on the converged image at k=3), so a non-zero default would contaminate every later
+	// comparison.  k > 0 is opt in and must be reported together with that known bias.  The cost of
+	// k = 0 is only noise (cross seed sqrt(var) 16.75 vs 9.80 on veach-ajar).
+	int        spatialNeighbors  = 0;   // 48
 	int        spatialRadius     = 20;  // 52
 	int        spatialVisibility = 1;   // 56
 	// M5a zero copy ping pong: which element of the two element PixelData descriptor array this pass

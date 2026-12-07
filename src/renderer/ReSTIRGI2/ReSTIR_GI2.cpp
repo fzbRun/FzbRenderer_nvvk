@@ -230,7 +230,9 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	// many neighbour reservoirs one pixel merges per frame; spatialRadius is the pixel radius of the
 	// offset table (it is baked into the table at init, so a change needs a restart);
 	// spatialVisibility != 0 traces the x_v -> x_2 shadow ray (SPEC V19 / A4).
-	pushConstant.spatialNeighbors  = readXmlInt(block, "spatialNeighbors", 3, 0, ReSTIR_GI2_MaxSpatialNeighbors);
+	// Default 0: correctness first (see the note on the push constant default in ReSTIR_GI2Shaderio.h
+	// and "已知限制" #6 in README.md -- every k > 0 carries the known k-dependent bias).
+	pushConstant.spatialNeighbors  = readXmlInt(block, "spatialNeighbors", 0, 0, ReSTIR_GI2_MaxSpatialNeighbors);
 	pushConstant.spatialRadius     = readXmlInt(block, "spatialRadius", 20, 1, 127);
 	pushConstant.spatialVisibility = readXmlInt(block, "spatialVisibility", 1, 0, 1);
 

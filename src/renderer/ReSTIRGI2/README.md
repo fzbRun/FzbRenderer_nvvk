@@ -49,12 +49,18 @@ canonical 方向由共享的 `BSDF_SAMPLE` 采样、`getPdf` 给出立体角密�
     <neeAtX1 value="0"/>          <!-- 默认：纯 BSDF 采样的直接光；1 = 回到 x1 NEE（pre-Phase-A） -->
     <zeroDeclaredEmitterHit value="1"/>  <!-- 只在 neeAtX1=1 时有效 -->
     <spp value="1"/> <maxFrames value="512"/> <mode value="1"/>
-    <spatialNeighbors value="3"/> <spatialRadius value="20"/> <spatialVisibility value="1"/>
+    <spatialNeighbors value="0"/> <spatialRadius value="20"/> <spatialVisibility value="1"/>
     <temporalJacobian value="1"/> <mCap value="20"/> <accumulate value="0"/>
 </renderer>
 ```
 
 构建：`cmake --build build --config Release --target FzbRenderer_nvvk`（增量；改 `.slang` 后删同名 `.spv`）。
+
+**默认 `spatialNeighbors = 0`（正确性优先）**：k > 0 的 spatial 复用带着已知的 k 依赖偏差
+（4096 帧收敛：`k0/PT = 0.9921`、`k3/PT = 1.1073` ⇒ **`k3/k0 = +11.6%`**；线性域 B4–B9 近似常数 **~1.5×**），
+默认值会污染后续所有对比，所以默认关掉。代价只是噪声：跨 seed `sqrt(var)` 约 **16.75 vs 9.80**。
+**要用 k > 0 时必须同时报告这条已知偏差**。下一个里程碑 = **Talbot MIS**，验收：
+`k = 0/1/2/3` @4096 收敛值两两一致（块中位数 1.00 ± 2%）。
 
 **自动化/实验用的环境变量**（优先级：env > xml > 内置默认）
 `RESTIR_GI2_SAVE_FRAME`（支持逗号列表，如 `1,2,3,7,31,32` → `restir_gi2_snapshot_f<N>.png`）、
@@ -198,9 +204,25 @@ float sourcePdf = getPdf(payload.material, wi, payload.hitNormal, payload.outgoi
 
 ## 冻结基线
 
-`veach-ajar`、1280×720、`J_t=1`、`k=3`、`SPATIAL_VISIBILITY=1`、`ACCUMULATE=0`、`maxFrames=512`、
+`veach-ajar`、1280×720、`J_t=1`、`k=0`（默认）、`SPATIAL_VISIBILITY=1`、`ACCUMULATE=0`、`maxFrames=512`、
 
-**最终基线 = 下面 Phase C 的 6 个 SHA**（当前默认配置：`neeAtX1 = 0`、BSDF 采样、p̂ 含 cos）。更下面的 Phase B / Phase A / M6a / pre-M6a 块只作历史对照，不要引用为当前基线。
+**最终基线 = 下面的 Phase F（`k = 0` 默认）6 个 SHA**（当前默认配置：`neeAtX1 = 0`、BSDF 采样、
+p̂ 含 cos、`spatialNeighbors = 0`）。更下面的 Phase C / Phase B / Phase A / M6a / pre-M6a 块只作历史对照，
+不要引用为当前基线。
+
+**Phase F 重取的 6 个 SHA（默认 `spatialNeighbors = 0`，正确性优先）**：
+
+```
+f1  6D8193947467685867F386F357CBE400E1633AC3B0DD284FC1F8F8C8D9514AFC
+f2  2DC036C8A04D32BEFA74C14717E647B3BCF84156316A4F71F346F69724EB18FB
+f3  9B4DAA48B28DBFC2B3EBB77AAC70D3B505F8D2F09D22AD3E469065C5D38009A4
+f7  2E2581C01798E853D2B36A366D331D3EA7E8C5A3D521BFCF48FF234D204BBE1F
+f31 C3BA0735E8FDD959E425F07A4BFC1DF227F39EDD6E20BFBD2317C0FA1B69A395
+f32 069A0D631F49CA10733F593B63668FE0F1D4E34E0FE3650A024E2835E492DA0A
+```
+
+`meanLum` = 12.6174 / 15.6246 / 17.9157 / 24.6357 / 48.4126 / 49.1548（6 帧都在 burn-in 内，只作确定性门；
+连跑两次逐字节一致）。**pre-Phase-F 的 Phase C 6 个 SHA（`f1 C26BF602…` 那组）自本阶段起作废**：
 
 **Phase C 重取的 6 个 SHA（p̂ 加入接收点余弦之后）**：
 
@@ -293,11 +315,10 @@ f32 F7A591E75FEED8F802309DDBE7D9B2A77E24B0A847C7AB5F57C40F3F8FC7C33F
 ## 精度
 
 **直接光正确性（当前默认：BSDF 采样 + p̂ 含 cos）**：`mode=0` + `maxFrames=1` + `ACCUMULATE=1`、512 帧、
-**口径警告（2026-12-07 复核）**：下面的 0.9701 是 **`mode=0`（不经 reservoir 的 `f/p_source`）** 收敛口径，
-**不是默认配置**。默认配置（`mode=1`、`k=3`）在**收敛口径**（`mode=1`+`maxFrames=1`+`ACCUMULATE=1`、512 帧）下是
-**块中位数 1.0678（+6.8%）**；`k=0` 是 **0.9170（−8.3%）**、`k=1` 是 **1.0043（+0.4%）**。
-即 **k 对收敛值的影响是 +16.4%（k=0 → k=3）**，默认值落在"偏亮"一侧；`mode=0` 的 0.9701 只说明
-"不经复用的估计量"本身对 PT 低 ~3%。
+**口径警告（2026-12-07 复核）**：下面的 0.9701 是 **`mode=0`（不经 reservoir 的 `f/p_source`）** 收敛口径。
+**当前默认（`mode=1`、`spatialNeighbors = 0`，4096 帧）**：`meanLum` 104.7883 / PT 105.6198 = **0.9921**；
+`k=3` 是 **1.1073** ⇒ `k3/k0 = +11.6%`。512 帧口径下 `k=0` 块中位数 0.9170、`k=1` 1.0043、`k=3` 1.0678
+⇒ k 对收敛值的影响约 +16.4%（512 帧）/ +11.6%（4096 帧）。
 
 `mode=0` vs PT `maxDepth=1`：块比值中位数 **0.9701（−2.99%）**、meanLum 96.2514/105.6198 = 0.9113、
 mean signed relLumDiff −13.41%、斜率 0.9744、r = 0.9048（Phase B 测得；Phase C 的 mode 0 图与它逐像素相同）。
@@ -330,7 +351,8 @@ meanLum 105.0910/105.6198 = 0.9950、mean signed −0.68%、斜率 0.9943、r = 
    多灯覆盖仍用 `veach-ajar-dynamic`（direction + area，2 灯）与 `veach-bidir`（2 面光）：直方图 max/min = 1.000，
    `<lightMask>` 生效（只允许 1 盏时直方图为 `[0 N]`）。仍未做多灯 PT 绝对对照
    （`NEE_MAX_SAMPLE_NUM=1` 使 PT 只采 `lights[0]`，灯集无法对齐）。
-6. **k 影响收敛值（spatial 复用的真实偏差，机制未定位）**：`mode=1` + `maxFrames=1` + `ACCUMULATE=1`、
+6. **k 影响收敛值（spatial 复用的真实偏差，机制未定位）**。**默认已改为 `k = 0`**（Phase F，正确性优先），
+   下面的数字描述的是显式开启 `k > 0` 时的已知偏差：`mode=1` + `maxFrames=1` + `ACCUMULATE=1`、
    `veach-ajar` 默认、**4096 帧**下：`k0/PT = 0.9921`、`k3/PT = 1.1073` ⇒ **`k3/k0 = 1.116（+11.6%）**。
    512 帧时是 1.166（+16.6%）—— 帧数上去只缩了 5 个百分点，**所以这是真实偏差、不是收敛假象**。
    按材质（4096 帧）：`LightBSDF`（直接可见的发光板）**1.0000**、`DiffuseBSDF` 1.1158、`FloorBSDF`(roughConductor) 1.1111、
