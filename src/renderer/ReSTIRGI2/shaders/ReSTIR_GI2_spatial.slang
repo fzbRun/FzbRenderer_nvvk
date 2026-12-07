@@ -348,7 +348,9 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // accumulated, and the temporal merge of the next frame must keep seeing that confidence.  M and
     // weightSum therefore accumulate over the very same candidate set {canonical, each merged
     // neighbour} (SPEC 3.2 / V2).
-    reservoir.weightSum = misWeightCur * pixelData.reservoir.weightSum;
+    const float canonicalWeightSum = misWeightCur * pixelData.reservoir.weightSum;   // = w_c
+    float sumWj = 0.0f;   // Phase E dump only (sum_j w_j)
+    reservoir.weightSum = canonicalWeightSum;
     float3 integrandSelected = pixelData.f;   // f(Y_c) until a neighbour replaces it
     bool selectedNeighbour = false;           // statistics only (the record layout below)
 
@@ -361,6 +363,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         // The candidate's p_hat must be the one at *this* receiver, because it becomes the denominator
         // of FinalizeGIResampling() if the candidate is selected (SPEC 3.3).
         candidate.pHat = candidates[i].pHatCur;
+        if (pushConst.debugDump != 0)
+            sumWj += weight;   // Phase E dump only; a uniform branch, no effect on the merge
         if (CombineGIReservoirs(reservoir, candidate, weight, randomSeed)) {
             integrandSelected = candidates[i].f;   // V12: f(z) has to belong to the selected sample
             selectedNeighbour = true;              // statistics only
@@ -383,6 +387,22 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         debugPixel.misWeightSpatial = misWeightCur;
         debugPixel.spatialCandidates = C;
         debugPixel.spatialMisSum = misSum;
+        // Phase E: per candidate columns (W_j, J_j, p_hat_cur, p_hat_<-j, m_j, visibility) and the
+        // spatial summary w_c / sum_j w_j.  An unused slot keeps J = 0 (impossible for a valid
+        // candidate); visibility = 1 iff the candidate passed the validity chain.
+        for (int i = 0; i < ReSTIR_GI2_DumpCandidateCount; ++i) {
+            if (i < mergedCount) {
+                debugPixel.candA[i] = float4(candidates[i].reservoir.W, candidates[i].jacobian,
+                                             candidates[i].pHatCur, candidates[i].pHatLeft);
+                debugPixel.candB[i] = float2(candidates[i].misWeight,
+                                             (candidates[i].jacobian > 0.0f) ? 1.0f : 0.0f);
+            } else {
+                debugPixel.candA[i] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                debugPixel.candB[i] = float2(0.0f, 0.0f);
+            }
+        }
+        debugPixel.wCanonical = canonicalWeightSum;
+        debugPixel.sumWj = sumWj;
         debugBuffer[pixelIndex] = debugPixel;
     }
 

@@ -287,6 +287,15 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	// the random stream; it only makes spatialMain store its m_j / rejection bookkeeping.
 	misStats = readXmlInt(block, "misStats", 0, 0, 1);
 	readEnvInt("RESTIR_GI2_MIS_STATS", misStats, 0, 1);
+	// Phase E (measurement only): 1 = the dump's lr/lg/lb columns carry the accumulated (converged)
+	// linear color instead of the single frame value.  It changes the debug readback only.
+	{
+		int dumpAccum = 0;
+		readEnvInt("RESTIR_GI2_DUMP_ACCUM", dumpAccum, 0, 1);
+		pushConstant.dumpAccum = dumpAccum;
+		if (dumpAccum != 0)
+			LOGI("ReSTIR_GI2: dump lr/lg/lb = accumulated (converged) linear color (RESTIR_GI2_DUMP_ACCUM=1)\n");
+	}
 
 	// Phase B / B3: area light sampler self check.  Source priority: env RESTIR_GI2_AREA_SAMPLER >
 	// xml <areaSampler> > 0.  0 = follow each light's XML <SphericalRectangleSample> attribute,
@@ -334,6 +343,10 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	}
 
 	readEnvInt("RESTIR_GI2_DEBUG_DUMP", debugDumpUser, 0, 1);
+	// Phase E (measurement only): write the dump file on a <saveFrame> even when <debugDump> is off.
+	// The shader debug writes are already armed for that single frame by `statsArm`, so a 4096 frame
+	// convergence run pays the debug cost on the dumped frame instead of every frame.
+	readEnvInt("RESTIR_GI2_DUMP_AT_SAVE", debugDumpAtSave, 0, 1);
 	readEnvInt("RESTIR_GI2_ACCUMULATE", pushConstant.accumulate, 0, 1);
 	readEnvInt("RESTIR_GI2_TEMPORAL_JACOBIAN", pushConstant.temporalJacobian, 0, 1);
 	readEnvInt("RESTIR_GI2_CAMERA_PAN", cameraPanPixels, 0, 4096);
@@ -965,8 +978,10 @@ void ReSTIR_GI2::preRender() {
 					savedFrame);
 			}
 			// M4 follow-up: the dump file depends on the *user* setting only, never on the per frame
-			// arming that exists for the J_t statistics (see preRender()).
-			if (debugDumpUser != 0)
+			// arming that exists for the J_t statistics (see preRender()).  Phase E adds the explicit
+			// RESTIR_GI2_DUMP_AT_SAVE opt in, which uses exactly that per frame arming so a long run
+			// pays the debug cost on the dumped frame only; default 0 keeps the old rule.
+			if (debugDumpUser != 0 || debugDumpAtSave != 0)
 				writeDebugDump(savedFrame, tag);
 			// M5b: light selection histogram.  Read on every saved frame (independent of <debugDump>),
 			// because "are all N lights really being sampled" is exactly what a save frame is for.
@@ -2359,21 +2374,26 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 
 	// Only a strided grid of pixels is dumped (~900 lines at the default stride 32, 25% of the image
 	// at stride 2, every pixel at stride 1), never a subsample of the image data itself.
-	// Columns: x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
+	// Columns (40): x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
 	//          m_c_spatial C sumM_j weightSum matIdx cosX1 depthX1
+	//          c0W c0J c0Pcur c0Pleft c0M c0Vis  c1W c1J c1Pcur c1Pleft c1M c1Vis
+	//          c2W c2J c2Pcur c2Pleft c2M c2Vis  w_c sumWj
 	//   (the first six are the M1 layout, m_prev/m_c/pHatCurPrev/J_t are the M2 temporal MIS self
 	//    check, lr/lg/lb are the SPEC 3.6 linear HDR radiance that the unbiased energy test has to
-	//    use instead of the tonemapped 8-bit image, the next four are the M3 spatial merge:
+	//    use instead of the tonemapped 8-bit image -- with RESTIR_GI2_DUMP_ACCUM=1 these three hold
+	//    the accumulated/converged color instead -- the next four are the M3 spatial merge:
 	//    m_c = 1 - sum m_j, C = 1 + k candidate count, sum m_j, and the final sum_i w_i which must
 	//    satisfy W * pHat == weightSum exactly, SPEC 1 / 3.1).
-	//    The last THREE columns are appended (the original 17 are unchanged, so old parsers that read
-	//    by index keep working): matIdx = x1 material index (-1 = no surface / miss), cosX1 =
-	//    dot(wi_canonical, n1) (0 = no canonical direction), depthX1 = |x1 - cameraPosition| in m
-	//    (0 = no surface).  DEBUG_DUMP = 0 means none of them is ever written.)
+	//    matIdx/cosX1/depthX1 (Phase D) = x1 material index (-1 = no surface), dot(wi_canonical, n1)
+	//    (0 = no canonical direction), |x1 - cameraPosition| in m.
+	//    The last 20 columns are Phase E: three per-candidate slots (W_j, J_j, p_hat_cur, p_hat_<-j,
+	//    m_j, visibility; an unused slot has J = 0) followed by w_c = m_c * weightSum_t and
+	//    sum_j w_j.  p_hat_sel is not duplicated: column 5 (pHat) already is it.
+	//    DEBUG_DUMP = 0 means none of the appended columns is ever written.)
 	const uint32_t gridStep = uint32_t(std::clamp(debugDumpStride, 1, 64));
 	const uint32_t gridWidth = (extent.width + gridStep - 1) / gridStep;
 	const uint32_t gridHeight = (extent.height + gridStep - 1) / gridStep;
-	char line[512];
+	char line[1024];   // 40 columns, Phase E
 	uint32_t gridPointCount = 0;
 	// Statistics for the temporal MIS self check (SPEC 4.2): on a static scene every pixel that did
 	// merge a temporal candidate must report m_prev == c / (1 + c), i.e. 20/21 once c = min(M,20) = 20.
@@ -2417,13 +2437,21 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			candidateCountMax = std::max(candidateCountMax, debugPixel.spatialCandidates);
 			std::snprintf(line, sizeof(line),
 				"%u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
-				"%.9g %.9g %.9g\n",
+				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
+				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
 				x, y, debugPixel.W, debugPixel.p_source, debugPixel.M, debugPixel.pHat,
 				debugPixel.misWeightPrev, debugPixel.misWeightCur, debugPixel.pHatCurPrev,
 				debugPixel.jacobianTemporal, debugPixel.linearColor.x, debugPixel.linearColor.y,
 				debugPixel.linearColor.z, debugPixel.misWeightSpatial, debugPixel.spatialCandidates,
 				debugPixel.spatialMisSum, debugPixel.weightSum, debugPixel.matIdx, debugPixel.cosX1,
-				debugPixel.depthX1);
+				debugPixel.depthX1,
+				debugPixel.candA[0].x, debugPixel.candA[0].y, debugPixel.candA[0].z, debugPixel.candA[0].w,
+				debugPixel.candB[0].x, debugPixel.candB[0].y,
+				debugPixel.candA[1].x, debugPixel.candA[1].y, debugPixel.candA[1].z, debugPixel.candA[1].w,
+				debugPixel.candB[1].x, debugPixel.candB[1].y,
+				debugPixel.candA[2].x, debugPixel.candA[2].y, debugPixel.candA[2].z, debugPixel.candA[2].w,
+				debugPixel.candB[2].x, debugPixel.candB[2].y,
+				debugPixel.wCanonical, debugPixel.sumWj);
 			file << line;
 			++gridPointCount;
 		}

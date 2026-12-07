@@ -20,6 +20,8 @@ NAMESPACE_SHADERIO_BEGIN()
 // Hard cap on <spatialNeighbors>: the spatial pass keeps its gathered candidates in a fixed size
 // array, so the xml value is clamped to this on the C++ side and again in the shader.
 #define ReSTIR_GI2_MaxSpatialNeighbors 8
+// Phase E: number of per-candidate dump slots (the dump analysis uses k <= 3).
+#define ReSTIR_GI2_DumpCandidateCount 3
 
 // ---------------------------------------------------------------------------------------------
 // set 0 bindings.
@@ -126,8 +128,8 @@ CHECK_STRUCT_ALIGNMENT(PixelData_ReSTIR_GI2)
 //   any point = pos + u * edge1 + v * edge2, u/v in [0,1], area = |cross(edge1, edge2)|.
 
 // SPEC appendix A2: per pixel debug readback (text dump, never a PNG).  It was 64 B / 17 columns;
-// the bucketing columns appended at the end grow it to 80 B / 20 columns (the first 17 are
-// byte for byte what they always were).
+// the bucketing columns grow it to 80 B / 20 columns, and the Phase E per-candidate columns to
+// 160 B / 40 columns (the first 17 and the next 3 are byte for byte what they always were).
 // The first four floats are the M1 layout (unchanged, so existing dump parsers keep working); the
 // next four M2 floats are the temporal MIS self check, the next three are the SPEC 3.6 linear HDR
 // color (the shaded estimate *before* the tonemapper, which is what the energy bias test needs:
@@ -166,6 +168,20 @@ struct DebugPixel_ReSTIR_GI2 {
 	float cosX1;                 // 68  dot(wi_canonical, n1); 0 when there is no canonical direction
 	float depthX1;               // 72  |x1 - cameraPosition| in metres; 0 when there is no surface
 	float padding0;              // 76  keeps sizeof a multiple of 8 (CHECK_STRUCT_ALIGNMENT)
+	// Phase E: per candidate spatial dump (diagnostic only, written by spatialMain inside its
+	// `debugDump != 0` block).  Slot i:
+	//   candA[i] = (W_j, J_j, p_hat_cur, p_hat_<-j)
+	//   candB[i] = (m_j, visibility)   visibility = 1 iff the candidate passed the validity chain
+	//                                     (J > 0 && cos > 0 && visible)
+	// An unused slot keeps J = 0, which no valid candidate can have (a real zero-weight candidate
+	// still has J > 0), so "empty" and "zero weight" are distinguishable offline.
+	float4 candA[ReSTIR_GI2_DumpCandidateCount];   //  80
+	float2 candB[ReSTIR_GI2_DumpCandidateCount];   // 128
+	// Spatial summary (Phase E): w_c = m_c * weightSum_t and sum_j w_j.  p_hat_sel is NOT duplicated:
+	// it is the existing column 5 (`pHat`), which spatialMain refreshes to the selected sample's
+	// p_hat_cur.  Written by spatialMain only when the dump is on.
+	float wCanonical;            // 152  w_c = m_c * weightSum_t (the canonical candidate's weight)
+	float sumWj;                 // 156  sum_j w_j over the merged neighbours
 };
 CHECK_STRUCT_ALIGNMENT(DebugPixel_ReSTIR_GI2)
 
@@ -279,6 +295,10 @@ struct ReSTIR_GI2Constant {
 	// on it.  It occupies the slot that used to be the tail padding of the 104 B block, so the block
 	// grows to 112 B and no existing offset moves.
 	int        misStats          = 0;   // 104 (was tail padding)
+	// Phase E (measurement only): 1 = the dump's lr/lg/lb columns carry the *accumulated*
+	// (converged) linear color instead of the single frame value (env RESTIR_GI2_DUMP_ACCUM,
+	// default 0).  It only changes the debug readback, never the shaded image or the random stream.
+	int        dumpAccum         = 0;   // 108 (was tail padding)
 };
 CHECK_STRUCT_ALIGNMENT(ReSTIR_GI2Constant)
 
@@ -310,7 +330,7 @@ static_assert(offsetof(PixelData_ReSTIR_GI2, accum) == 144, "PixelData.accum");
 static_assert(offsetof(PixelData_ReSTIR_GI2, sampleCount) == 156, "PixelData.sampleCount");
 static_assert(offsetof(PixelData_ReSTIR_GI2, texCoords) == 160, "PixelData.texCoords");
 
-static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 80, "DebugPixel_ReSTIR_GI2 sizeof changed");
+static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 160, "DebugPixel_ReSTIR_GI2 sizeof changed");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, p_source) == 4, "DebugPixel.p_source");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, M) == 8, "DebugPixel.M");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, pHat) == 12, "DebugPixel.pHat");
@@ -328,6 +348,10 @@ static_assert(offsetof(DebugPixel_ReSTIR_GI2, matIdx) == 64, "DebugPixel.matIdx"
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, cosX1) == 68, "DebugPixel.cosX1");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, depthX1) == 72, "DebugPixel.depthX1");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, padding0) == 76, "DebugPixel.padding0");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, candA) == 80, "DebugPixel.candA");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, candB) == 128, "DebugPixel.candB");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, wCanonical) == 152, "DebugPixel.wCanonical");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, sumWj) == 156, "DebugPixel.sumWj");
 
 static_assert(sizeof(CreateGBufferPushConstant_ReSTIR_GI2) == 144, "GBuffer push constant sizeof changed");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_lastFrame) == 64, "GBuffer pc.tansfromMatrix_lastFrame");
@@ -357,6 +381,7 @@ static_assert(offsetof(ReSTIR_GI2Constant, lightMask) == 92, "pc.lightMask");
 static_assert(offsetof(ReSTIR_GI2Constant, neeAtX1) == 96, "pc.neeAtX1");
 static_assert(offsetof(ReSTIR_GI2Constant, zeroDeclaredEmitterHit) == 100, "pc.zeroDeclaredEmitterHit");
 static_assert(offsetof(ReSTIR_GI2Constant, misStats) == 104, "pc.misStats");
+static_assert(offsetof(ReSTIR_GI2Constant, dumpAccum) == 108, "pc.dumpAccum");
 #endif
 
 NAMESPACE_SHADERIO_END()

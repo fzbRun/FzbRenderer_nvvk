@@ -55,7 +55,18 @@ void shadeMain(uint2 threadIndex : SV_DispatchThreadID) {
     // estimate; the read-modify-write keeps the reservoir columns that initialMain wrote.
     if (pushConst.debugDump != 0) {
         DebugPixel_ReSTIR_GI2 debugPixel = debugBuffer[pixelIndex];
-        debugPixel.linearColor = any(isnan(result)) || any(isinf(result)) ? float3(0.0f) : result;
+        // Phase E: RESTIR_GI2_DUMP_ACCUM = 1 turns the three linear columns into the *accumulated*
+        // (converged) color.  This mirrors exactly what the accumulate block below computes -- same
+        // NaN guard, same sampleCount -- without touching it or the shaded image.
+        float3 debugColor = result;
+        if (pushConst.dumpAccum != 0 && pushConst.accumulate != 0) {
+            float3 accumulator = result;
+            if (any(isnan(accumulator)) || any(isinf(accumulator)))
+                accumulator = float3(0.0f);
+            debugColor = (pixelData.accum + accumulator) / float(pixelData.sampleCount + 1u);
+        }
+        debugPixel.linearColor =
+            any(isnan(debugColor)) || any(isinf(debugColor)) ? float3(0.0f) : debugColor;
         debugBuffer[pixelIndex] = debugPixel;
     }
 

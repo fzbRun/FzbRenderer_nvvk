@@ -58,10 +58,15 @@ canonical 方向由共享的 `BSDF_SAMPLE` 采样、`getPdf` 给出立体角密�
 
 **自动化/实验用的环境变量**（优先级：env > xml > 内置默认）
 `RESTIR_GI2_SAVE_FRAME`（支持逗号列表，如 `1,2,3,7,31,32` → `restir_gi2_snapshot_f<N>.png`）、
-`RESTIR_GI2_DEBUG_DUMP` + `RESTIR_GI2_DEBUG_DUMP_STRIDE`（dump **20 列**文本：原来的 17 列
-`x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb m_c_spatial C sumM_j weightSum` 顺序与含义不变，
-末尾追加 `matIdx`（x1 材质索引，-1 = 无表面）、`cosX1`（canonical 方向在 x1 的余弦，0 = 无候选）、
-`depthX1`（x1 的相机距离，m）；`lr lg lb` 是线性色）、
+`RESTIR_GI2_DEBUG_DUMP` + `RESTIR_GI2_DEBUG_DUMP_STRIDE`（dump **40 列**文本：原来的 17 列
+`x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb m_c_spatial C sumM_j weightSum` 顺序与含义不变；
+第 18–20 列是 `matIdx`（x1 材质索引，-1 = 无表面）、`cosX1`（canonical 方向在 x1 的余弦，0 = 无候选）、
+`depthX1`（x1 的相机距离，m）；第 21–38 列是 3 个候选槽 × `(W_j, J_j, p̂_cur, p̂_←, m_j, visibility)`
+（空槽 `J = 0`，`visibility = 1` 表示通过有效性链）；第 39–40 列是 `w_c = m_c·weightSum_t` 与 `Σw_j`
+（`weightSum = w_c + Σw_j`，实测 1.4e-7）；`lr lg lb` 是线性色）、
+`RESTIR_GI2_DUMP_ACCUM`（1 = dump 的 `lr/lg/lb` 改为**累积（收敛）线性色**，默认 0）、
+`RESTIR_GI2_DUMP_AT_SAVE`（1 = 只在 `<saveFrame>` 上写 dump 文件，默认 0；长收敛 run 用它避免每帧的
+debug 读回开销——`DEBUG_DUMP=1` 每帧写 debug buffer，实测 4096 帧会从 ~67 fps 掉到 ~2.4 fps）、
 `RESTIR_GI2_MCAP`、`RESTIR_GI2_TEMPORAL_JACOBIAN`、`RESTIR_GI2_SPATIAL_NEIGHBORS`、`RESTIR_GI2_SPATIAL_VISIBILITY`、
 `RESTIR_GI2_SEED_BASE`、`RESTIR_GI2_CAMERA_PAN` + `RESTIR_GI2_CAMERA_PAN_FRAMES`（脚本化相机平移，测试用）、
 `RESTIR_GI2_DIRECT_ONLY` + `RESTIR_GI2_LIGHT_MASK`（调试：跳过 GI 项 / 只让指定位的灯参与 NEE）、

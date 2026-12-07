@@ -311,6 +311,11 @@ private:
 	// the J_t statistics need the debug buffer of the saved frame even when no dump file is wanted.
 	// Keeping them apart is what stops the per frame arming from creating a dump file (M4 review item 4).
 	int  debugDumpUser = 0;
+// Phase E (measurement only): 1 = write the dump file on a <saveFrame> even when <debugDump> is
+// off.  The shader side is already armed for that one frame by the existing per frame statsArm,
+// so a long convergence run (4096 frames) pays the debug cost on the dumped frame only.  Default 0
+// keeps every existing behaviour (env RESTIR_GI2_DUMP_AT_SAVE).
+int  debugDumpAtSave = 0;
 
 	// Set by requestReset() (UI edit, camera change, a dynamic scene closing the temporal window) and
 	// consumed once in preRender(); see the comment there.
