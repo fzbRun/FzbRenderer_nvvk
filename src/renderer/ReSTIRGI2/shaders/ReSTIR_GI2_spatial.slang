@@ -332,6 +332,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // Streaming merge: the canonical candidate goes in FIRST (SPEC V3 / old ReSTIRGI D3), the k
     // neighbours follow.  weightSum, W and M are written only through Make/Combine/Finalize.
     //------------------------------------------------------------------------------------------
+    // H test (dump only): the canonical's pHat before the merge (pixelData.reservoir is overwritten by the merge at the end).
+    const float pHatCanonical = pixelData.reservoir.pHat;
     GIReservoir reservoir = pixelData.reservoir;
     // w_c = m_c * p_hat(Y_c) * W_c * J_c with J_c = 1 (identity shift).  W_c here is the *temporal*
     // result, and FinalizeGIResampling() made it exactly W_c = weightSum_t / p_hat(Y_c), so
@@ -408,6 +410,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         debugPixel.candM    = float4(candM[0], candM[1], candM[2], 0.0f);
         debugPixel.wCanonical = canonicalWeightSum;
         debugPixel.sumWj = sumWj;
+        // H test (dump only, never read back into a weight): the canonical's pHat before the merge.
+        debugPixel.canonical = float4(pHatCanonical, 0.0f, 0.0f, 0.0f);
         debugBuffer[pixelIndex] = debugPixel;
     }
 

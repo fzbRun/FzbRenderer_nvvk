@@ -194,6 +194,10 @@ struct DebugPixel_ReSTIR_GI2 {
 	// canonical sample this pixel shaded, so an analytic fixture can be evaluated at the actual
 	// geometry instead of a camera reprojection.  xyz = x1, w = 0.
 	float4 hitPosX1;             // 192
+	// Step 1 (H test, dump only, never read back into a weight): the canonical's pHat *before* the
+	// spatial merge, so an offline check can condition on "the canonical can produce y"
+	// (pHatCanonical > 0).  x = pHatCanonical, yzw = 0.
+	float4 canonical;            // 208
 };
 CHECK_STRUCT_ALIGNMENT(DebugPixel_ReSTIR_GI2)
 
@@ -357,7 +361,7 @@ static_assert(offsetof(PixelData_ReSTIR_GI2, accum) == 144, "PixelData.accum");
 static_assert(offsetof(PixelData_ReSTIR_GI2, sampleCount) == 156, "PixelData.sampleCount");
 static_assert(offsetof(PixelData_ReSTIR_GI2, texCoords) == 160, "PixelData.texCoords");
 
-static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 208, "DebugPixel_ReSTIR_GI2 sizeof changed");
+static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 224, "DebugPixel_ReSTIR_GI2 sizeof changed");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, p_source) == 4, "DebugPixel.p_source");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, M) == 8, "DebugPixel.M");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, pHat) == 12, "DebugPixel.pHat");
@@ -382,6 +386,7 @@ static_assert(offsetof(DebugPixel_ReSTIR_GI2, sumWj) == 156, "DebugPixel.sumWj")
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, candPsrc) == 160, "DebugPixel.candPsrc");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, candM) == 176, "DebugPixel.candM");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, hitPosX1) == 192, "DebugPixel.hitPosX1");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, canonical) == 208, "DebugPixel.canonical");
 
 static_assert(sizeof(CreateGBufferPushConstant_ReSTIR_GI2) == 144, "GBuffer push constant sizeof changed");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_lastFrame) == 64, "GBuffer pc.tansfromMatrix_lastFrame");

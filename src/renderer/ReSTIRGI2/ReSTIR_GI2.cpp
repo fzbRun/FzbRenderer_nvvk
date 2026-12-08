@@ -2418,10 +2418,10 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 
 	// Only a strided grid of pixels is dumped (~900 lines at the default stride 32, 25% of the image
 	// at stride 2, every pixel at stride 1), never a subsample of the image data itself.
-	// Columns (49): x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
+	// Columns (50): x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
 	//          m_c_spatial C sumM_j weightSum matIdx cosX1 depthX1
 	//          c0W c0J c0Pcur c0Pleft c0M c0Vis  c1W c1J c1Pcur c1Pleft c1M c1Vis
-	//          c2W c2J c2Pcur c2Pleft c2M c2Vis  w_c sumWj
+	//          c2W c2J c2Pcur c2Pleft c2M c2Vis  w_c sumWj  pHatCanonical
 	//          c0Psrc c1Psrc c2Psrc c0M_j c1M_j c2M_j  c0x1x c0x1y c0x1z
 	//   (the first six are the M1 layout, m_prev/m_c/pHatCurPrev/J_t are the M2 temporal MIS self
 	//    check, lr/lg/lb are the SPEC 3.6 linear HDR radiance that the unbiased energy test has to
@@ -2444,7 +2444,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 	const uint32_t gridStep = uint32_t(std::clamp(debugDumpStride, 1, 64));
 	const uint32_t gridWidth = (extent.width + gridStep - 1) / gridStep;
 	const uint32_t gridHeight = (extent.height + gridStep - 1) / gridStep;
-	char line[2048];   // 49 columns, Phase E + Step 2 attribution + anchor x1
+	char line[2048];   // 50 columns, Phase E + Step 2 attribution + anchor x1 + canonical pHat
 	uint32_t gridPointCount = 0;
 	// Statistics for the temporal MIS self check (SPEC 4.2): on a static scene every pixel that did
 	// merge a temporal candidate must report m_prev == c / (1 + c), i.e. 20/21 once c = min(M,20) = 20.
@@ -2489,7 +2489,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			std::snprintf(line, sizeof(line),
 				"%u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
 				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
-				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
 				x, y, debugPixel.W, debugPixel.p_source, debugPixel.M, debugPixel.pHat,
 				debugPixel.misWeightPrev, debugPixel.misWeightCur, debugPixel.pHatCurPrev,
 				debugPixel.jacobianTemporal, debugPixel.linearColor.x, debugPixel.linearColor.y,
@@ -2505,7 +2505,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 				debugPixel.wCanonical, debugPixel.sumWj,
 				debugPixel.candPsrc.x, debugPixel.candPsrc.y, debugPixel.candPsrc.z,
 				debugPixel.candM.x, debugPixel.candM.y, debugPixel.candM.z,
-				debugPixel.hitPosX1.x, debugPixel.hitPosX1.y, debugPixel.hitPosX1.z);
+				debugPixel.hitPosX1.x, debugPixel.hitPosX1.y, debugPixel.hitPosX1.z, debugPixel.canonical.x);
 			file << line;
 			++gridPointCount;
 		}
