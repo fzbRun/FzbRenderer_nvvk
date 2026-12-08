@@ -1292,6 +1292,7 @@ void ReSTIR_GI2::createNeighborOffsets() {
 	std::vector<uint8_t> offsets(2 * kOffsetCount);
 
 	uint32_t written = 0;
+	uint32_t skippedSelf = 0;
 	uint32_t index = 0;
 	// Hard stop so a degenerate radius (or an unexpected numerical pathology) can never loop forever.
 	const uint32_t kMaxIterations = 64 * kOffsetCount;
@@ -1308,6 +1309,9 @@ void ReSTIR_GI2::createNeighborOffsets() {
 
 		const int dx = std::clamp(int(std::lround(x * radius)), -127, 127);
 		const int dy = std::clamp(int(std::lround(y * radius)), -127, 127);
+		// "邻居"必须是别的像素：圆盘含圆心，R2 的第一项就是 (0,0)；半径很小时邻近点也会四舍五入到
+		// (0,0)。跳过它，继续取序列的下一个点，直到凑满 kOffsetCount 个非自身偏移。
+		if (dx == 0 && dy == 0) { ++skippedSelf; continue; }
 		offsets[2 * written + 0] = uint8_t(int8_t(dx));
 		offsets[2 * written + 1] = uint8_t(int8_t(dy));
 		++written;
@@ -1323,6 +1327,13 @@ void ReSTIR_GI2::createNeighborOffsets() {
 			offsets[2 * written + 1] = 0;
 		}
 	}
+
+	std::vector<uint16_t> distinctKeys;
+	distinctKeys.reserve(kOffsetCount);
+	for (uint32_t i = 0; i < kOffsetCount; ++i)
+		distinctKeys.push_back(uint16_t(uint8_t(offsets[2 * i + 0]) | (uint16_t(uint8_t(offsets[2 * i + 1])) << 8)));
+	std::sort(distinctKeys.begin(), distinctKeys.end());
+	const uint32_t distinctPositions = uint32_t(std::unique(distinctKeys.begin(), distinctKeys.end()) - distinctKeys.begin());
 
 	std::vector<uint32_t> words(kOffsetCount / 2, 0u);
 	for (uint32_t i = 0; i < kOffsetCount / 2; ++i) {
@@ -1349,9 +1360,10 @@ void ReSTIR_GI2::createNeighborOffsets() {
 		maxAbsY = std::max(maxAbsY, std::abs(int(int8_t(offsets[2 * i + 1]))));
 	}
 	LOGI("ReSTIR_GI2: neighbour offset table = %u offsets (R2 + disk clip), radius %d px, "
-		"int8 pairs in %u words (%llu B), |dx| <= %d, |dy| <= %d\n",
+		"int8 pairs in %u words (%llu B), |dx| <= %d, |dy| <= %d, skipped self (0,0) = %u, distinct positions = %u\n",
 		kOffsetCount, pushConstant.spatialRadius, (unsigned)words.size(),
-		(unsigned long long)neighborOffsetBuffer.buffer.bufferSize, maxAbsX, maxAbsY);
+		(unsigned long long)neighborOffsetBuffer.buffer.bufferSize, maxAbsX, maxAbsY,
+		skippedSelf, distinctPositions);
 }
 void ReSTIR_GI2::createSourceData() {
 	Feature::createGBuffer(true, true, (uint32_t)GBuffers_ReSTIR_GI2::eImgTonemapped);
