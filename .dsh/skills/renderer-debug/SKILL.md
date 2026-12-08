@@ -16,8 +16,9 @@ whenToUse: 用户说画面不对、结果和参考不符、崩了、没效果、
 
 ## 1. 先排除假因（本仓库最常见的四种）
 
-1. **陈旧 shader 缓存**：`.spv` 比 `.slang` 新就直接用缓存。改了 shader 先删同名 `.spv`。
-2. **shader 编译失败但静默**：画面上看不出来，必须搜日志里的 `[SlangCompile]`、`Error compiling`。
+1. **shader 根本没重编**：先看 stderr（`2>` 重定向到文件）里有没有 `[SlangCompile] <你的 shader 路径>`。
+   注意：现行渲染器（含 ReSTIRGI2）走 `compileSlangShader(path, {})`，**每次从源码编译、不读不写 `.spv`**，所以"删 `.spv`"对它们**无效**；只有显式用带缓存重载的渲染器才需要管 `.spv`（见 `AGENTS.md` 的 Shader 管线）。
+2. **shader 编译失败但静默**：画面上看不出来，必须搜 **stderr** 里的 `Error compiling`（它不进 `log_*.txt`）。
 3. **配置没生效**：xml 改了但 exe 找不到源目录（`TARGET_EXE_TO_SOURCE_DIRECTORY`），或 xml 里的 `type` 不是你以为的那个渲染器。
 4. **在改未提交代码**：没有 git 基线时，"改回去"这事不可靠。
 
@@ -39,7 +40,7 @@ whenToUse: 用户说画面不对、结果和参考不符、崩了、没效果、
 - 漏光/黑块：barrier 缺失、descriptor 未更新、BVH/八叉树包围盒算错。
 - 闪烁：累积缓冲未清空、相机矩阵与抖动不一致。
 - 崩溃：validation layer 消息优先于一切；Aftermath 默认关闭，需要时再开。
-- 改了没效果：`.spv` 缓存、shader 编译失败、改错渲染器。
+- 改了没效果：stderr 里没有该 shader 的 `[SlangCompile]`、`Error compiling` 静默失败、改错渲染器/xml 没生效。
 
 ## 4. 收尾
 

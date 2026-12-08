@@ -14,16 +14,48 @@
 
 ---
 
+## 0.0 状态声明（2026-12-08 修订，先读这一节）
+
+**GI 那一轮已经做完了。** 代码在 `src/renderer/ReSTIRGI2/`，注册名 `ReSTIR_GI2`，已入库并通过验证（`README.md` 里有当前状态、冻结基线、已知限制）。本文的 M0–M5 与附录 A 的判据是**那一轮跑出来的**，因此：
+
+- 文中所有标着"实测 PASS / 0.9701 / SHA256 …"的数值都是 **GI 的历史基线**，**不是 PT 的准入标准**，照抄会误判。
+- §0 的"目录结构 / 只有一个 `.slang`"、§6.2 M0 的"注册四处还没做"、§7 的里程碑划分，都按 **GI 那一轮的状态**写的；做 PT 前请看下面的替换表。
+
+**下一轮（ReSTIR PT）沿用同一套流程，但替换这四处：**
+
+| 项 | 本文（GI 那一轮） | 做 PT 时改成 |
+|---|---|---|
+| 目标目录 | 新建 `src/renderer/ReSTIRGI2/` | `src/renderer/ReSTIRPT/`（**已存在**，里面只有 `资料/`，代码直接放进去） |
+| 类型名 | `ReSTIR_GI2`（已注册） | `ReSTIR_PT`（`RendererTypeMap` 里**尚未占用**，四处注册仍要自己做） |
+| shader | 单文件 `ReSTIR_GI2.slang` 两入口 | 分 pass 多文件（照 GI2 的 5 个文件：`common / initial / temporal / spatial / shade`） |
+| 里程碑 | M0–M5（骨架→蓄水池→时间→空间→Jacobian→性能） | M0 骨架+GBuffer → M1 canonical 路径 + `f·W` → M2 temporal(Talbot) → M3 spatial(防pairs) → M4 hybrid shift + J → M5 shade/离线均值 → M6 性能 |
+| 参考基线 | GI2 的 README 数字 | **PT 没有现成基线**，第一步就得自己建（见 §8.3 修订） |
+
+**已经失效、别再照做的**（下面各节已就地改正，这里列清单便于检索）：
+
+| 原条目 | 现在的事实 |
+|---|---|
+| "改 shader 先删 `.spv`" | GI2/PT 走 `compileSlangShader(path, {})`，**每次从源码编译、不读不写 `.spv`**；删了没有任何效果。带 mtime 缓存的那个重载目前没有调用点 |
+| 日志 `_bin/Release/log_FzbRenderer_nvvk.txt` | 该文件当前**不存在**（程序启动才创建）；且 `logger.hpp:160` `m_fileFlush=false`，`Stop-Process -Force` 时尾部可能没落盘。**别把"日志里没 Error"当判据** |
+| 参考图 `reference.png` | PT 的钩子存的是 **`pt_reference.png`**，触发用 `<saveFrame>` 或 env `PT_SAVE_FRAME`；`<maxFrames>` **不从 xml 解析** |
+| `frameIndex == saveFrame` | 现行 GI2/PT 都是 **`== saveFrame + 1`**（LPV 那套 `==` 已过时） |
+| `build/logs/restir_gi2/SPEC.md` | 目录已在收尾时删除（且 `build/` 被 gitignore）。**每轮必须重建交接物目录**，别引用不存在的文件 |
+| 附录 A 的判据 | 全部依赖 `RESTIR_GI2_DEBUG_DUMP=1`（dump 默认关），且只在 saveFrame 帧写。**没有这一步，所有不变量判据都拿不到数** |
+
+---
+
 ## 0 一分钟上手
 
 **你要做的事**：在 `FzbRenderer_nvvk` 里实现 **ReSTIR GI**（ReSTIR PT 留到下一轮）。做法是组织 1 个 orchestrator（你自己）+ 4 个 worker agent，按 6 个里程碑推进。
+
+> 本节写于 **GI 那一轮**。如果你是在读它做 PT，先看 §0.0 的状态声明与替换表——流程和角色完全通用，**只有目录名、类型名、shader 文件划分、里程碑命名要换**。
 
 **你现在只需要记住这五条**：
 
 1. **任意时刻只有一个 agent 写代码**（coder），其余都是只读。这是硬规则，不是建议。
 2. **每个里程碑结束必须过一次"机器判定"**（编译 / 出图 / 日志 / 像素差），不通过不进下一个。
 3. **C++ 与 Slang 的共享结构体是唯一真相**，两边必须同时改；改完必须重新编译并出图，否则一定漂移。
-4. **改 shader 先删 `.spv`**；编译失败不会中断程序，只会静默用旧/空 module。
+4. **改 shader 就要看 stderr 的 `[SlangCompile]` 与 `Error compiling`**；编译失败不会中断程序，只会静默用空 module（现行 GI2/PT 每次从源码编译，不经过 `.spv` 缓存，所以"删 `.spv`"对它们无效——见 §0.0）。
 5. **不碰 GBK 文件**（`Renderer.cpp` 除外，且只改 4 行 ASCII）。
 
 **执行顺序**：
@@ -40,14 +72,20 @@ Phase 4  收尾        → 你（orchestrator）做 diff 集成评审
 **目标代码位置**（本手册的默认假设，见 §11.1 的替代方案）：
 
 ```
-src/renderer/ReSTIRGI2/            ← 新建，全 UTF-8
-    ReSTIR_GI2.h / .cpp
-    ReSTIR_GI2Shaderio.h
-    shaders/ReSTIR_GI2.slang
-    shaders/createGBuffers.slang
+src/renderer/ReSTIRGI2/            ← 已建成（全 UTF-8），这就是 GI 那一轮的产物
+    ReSTIR_GI2.h / .cpp            ← 类定义 + 主机侧（管线、描述符、env 解析、dump 读回）
+    ReSTIR_GI2Shaderio.h           ← C++/Slang 共享结构体 + 30 余行 static_assert
+    shaders/ReSTIR_GI2_common.slang    ← 共用函数（BSDF、光源采样、Jacobian、MIS）
+    shaders/ReSTIR_GI2_initial.slang   ← Pass 1 初始候选
+    shaders/ReSTIR_GI2_temporal.slang  ← Pass 2 时间复用
+    shaders/ReSTIR_GI2_spatial.slang   ← Pass 3 空间复用
+    shaders/ReSTIR_GI2_shade.slang     ← Pass 4 着色
+    shaders/createGBuffers.slang       ← 只写速度的光栅 pass
 ```
 
-注册类型名 `ReSTIR_GI2`。**现有 `src/renderer/ReSTIRGI/` 保持不动**，用作同场景 A/B 对照——**但只在 `ReSTIR_Test_Scene` 上有效**：现有实现把 9×9 面光与墙面 AABB 硬编码在代码里（工程指南附录 D1），换场景它渲的是错的东西，不能当基线。
+> **注意**：不是本文原版的"一个 `.slang`、两个 entry point"。GI 实施过程中拆成了 5 个 pass 文件（每个一个入口），因为单文件里 pass 的 push constant 复用太容易出错。PT 照这个分法。
+
+注册类型名 `ReSTIR_GI2`（**已完成**：`Renderer.cpp:13/:32/:50/:71` + `rendererInfo.xml:6/:69-86`）。**现有 `src/renderer/ReSTIRGI/` 保持不动**，用作同场景 A/B 对照——**但只在 `ReSTIR_Test_Scene` 上有效**：现有实现把 9×9 面光与墙面 AABB 硬编码在代码里（工程指南附录 D1），换场景它渲的是错的东西，不能当基线。
 
 ---
 
@@ -232,12 +270,12 @@ J 的公式、分子分母各是哪个接收点、正反向约定、无效判定
 - 已完成：M0 ✅ M1 ✅
 - 本轮目标：接上 temporal reuse pass
 - 已存在的文件与职责（一句话/个）：
-  - ReSTIR_GI2Shaderio.h：GIReservoir + PixelData + 绑定枚举
-  - ReSTIR_GI2.slang：入口 initialMain / temporalMain / spatialMain / shadeMain（目前只有前两个）
+  - ReSTIR_GI2Shaderio.h：GIReservoir + PixelData + 绑定枚举 + static_assert 偏移表
+  - shaders/ReSTIR_GI2_common.slang / _initial / _temporal / _spatial / _shade：每个文件一个入口
   - ...
 - 关键决策（不要推翻）：
-  - reservoir 打包后 32 B，走 structured buffer
-  - 光列表用 areaLightsBuffer，数量在 push constant 里
+  - reservoir 走 structured buffer，`static_assert` 钉死偏移（本仓库是 scalar layout，不是 std430）
+  - 光源列表走 `SceneInfo.lights[]`（`areaLightsBuffer` 已删除，见工程指南修订记录）
 - 已知问题 / 待确认：
   - ...
 - 下一轮不要做：不要动 shade 的 tone mapping；不要改 xml 参数名
@@ -412,7 +450,7 @@ FAIL
 ## 项目
 C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk —— Vulkan + Slang 渲染器（nvpro_core2）。
 构建：cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release --target FzbRenderer_nvvk
-产物：_bin/Release/FzbRenderer_nvvk.exe    日志：_bin/Release/log_FzbRenderer_nvvk.txt
+产物：_bin/Release/FzbRenderer_nvvk.exe    日志：_bin/Release/log_FzbRenderer_nvvk.txt（**程序启动后才创建**；被强杀时尾部可能未落盘）
 
 ## 必读
 1. build\logs\restir_gi2\SPEC.md        ← 理论契约，必须严格遵守
@@ -432,7 +470,7 @@ C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk —— Vulkan + Slang 渲染器（nv
 ## 输出纪律（必须遵守）
 1. 最小 diff；不要顺手重构、不要改命名、不要动其它渲染器。
 2. **C++ 与 Slang 共享结构体必须同一轮改完**，并在汇报里列出改了哪些字段、两边是否一致。
-3. 改完 .slang 必须删除同名 .spv。
+3. 改完 .slang 不需要删 `.spv`（现行 GI2/PT 走 `compileSlangShader(path, {})`，每次从源码编译）；但**必须**把 stderr 重定向到文件，确认里面没有 `Error compiling`——编译失败不中断程序，只会静默用空 module。
 4. 自测增量构建，失败自己修最多 3 轮；仍失败就停下报告，不要改架构。
 5. 绝不整文件重写 GBK 文件；`src/renderer/Renderer.cpp` 只允许插入 4 行 ASCII。
 6. 不碰：src/renderer/ReSTIRGI/**、src/main.cpp、src/common/**、third_party/**、其它 renderer 目录。
@@ -455,15 +493,15 @@ C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk —— Vulkan + Slang 渲染器（nv
 
 ## 固定流程
 1. 构建：cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release --target FzbRenderer_nvvk
-2. 若本轮改过 .slang：删除对应 .spv（与 .slang 同目录同名）
+2. 启动 exe 时**把 stderr 重定向到文件**（`2> build\logs\stderr.txt`）——`[SlangCompile]` 与 `Error compiling` 只走 stderr，不进 `log_*.txt`
 3. 删除旧的快照文件，避免读到旧图
 4. 设环境变量 RESTIR_GI2_SAVE_FRAME=<帧号，通常 30>，
    启动 _bin\Release\FzbRenderer_nvvk.exe，
    轮询等待快照 png 出现（最多 90 秒），然后 Stop-Process 杀掉进程
-5. 读日志 _bin\Release\log_FzbRenderer_nvvk.txt：
+5. 读日志 `_bin\Release\log_FzbRenderer_nvvk.txt`（**跑过一次之后才存在**）+ 上一步的 stderr 文件：
    grep `Error compiling`、`VUID`、`ERROR`；任何一条命中即为 FAIL
-   （`[SlangCompile]` 是正常编译进度行、且走 stderr 不进日志文件，不算 FAIL；
-     要确认它，需启动 exe 时把 stderr 重定向到文件）
+   （日志是 `m_fileFlush=false` 的缓冲写，Stop-Process 可能丢尾部——**以 stderr 为准**，
+     或改用 `CloseMainWindow()` 让它自己退出）
 6. 检查快照：存在、尺寸 = `rendererInfo\rendererInfo.xml` 的 `<resolution>`（当前 1280×720）、平均亮度 > 0.02（非纯黑）
 7. <M1 起> 与参考图比较：用 PowerShell + System.Drawing 计算平均绝对差与相对亮度比
 8. <M2 起> 收敛测试：按 §8.4 对 N = 16/32/64/128/256 各跑一次（每轮重启 exe、用 `RESTIR_GI2_SAVE_FRAME` 指定帧），看 MSE 是否单调下降
@@ -539,16 +577,16 @@ C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk —— Vulkan + Slang 渲染器（nv
 
 **目标**：一个最小可跑的 ReSTIR GI 渲染器——光栅速度 pass + 初始 GI 样本 pass + 着色 pass，光源从场景自动收集。此时**还没有任何复用**，数学上等价于"每帧 1 spp 的 NEE 直接光"，用来验证管线与数据流。
 
-**做什么**（全部在 `src/renderer/ReSTIRGI2/`）：
-1. `ReSTIR_GI2Shaderio.h`：`GIReservoir`（per SPEC §3）、`PixelData_ReSTIR_GI2`、`ReSTIR_GI2Constant`（≤256 B）、绑定枚举。
+**做什么**（全部在 `src/renderer/ReSTIRGI2/`；做 PT 时换成 `src/renderer/ReSTIRPT/`）：
+1. `ReSTIR_GI2Shaderio.h`：`GIReservoir`（per SPEC §3）、`PixelData_ReSTIR_GI2`、`ReSTIR_GI2Constant`（≤256 B）、绑定枚举，以及**逐字段 `static_assert(offsetof)`**（scalar layout，不是 std430）。
 2. `ReSTIR_GI2.h/.cpp`：继承 `PathTracingRenderer`，实现 `init/clean/uiRender/resize/preRender/render/createDescriptorSetLayout/createPipelineLayout/compileAndCreateShaders/createSourceData`。
-   - `createSourceData()`：**从场景自动收集发光实例**构建 `areaLightsBuffer`（不要硬编码 9×9，见工程指南 §5.1）；建 `pixelDataBuffer` / `pixelDataBuffer_lastFrame`。
-   - 描述符：set0 = 贴图 / 输出图 / `areaLights` / `pixelData` / `velocityImage` / `pixelData_lastFrame`；set1 = `eTlas_PT`（照 `ReSTIR_GI.cpp:311-366`）。
+   - `createSourceData()`：**从场景自动收集发光实例并写进 `SceneInfo.lights[]`**（不要硬编码 9×9，见工程指南 §5.1）。⚠️ **不要再建 `areaLightsBuffer`**：GI2 已把它删掉（`ReSTIR_GI2.cpp:501` 注释明写 "no areaLightsBuffer any more (the NEE light list lives in SceneInfo.lights[])"），灯表统一走 `SceneInfo.lights[]`。另外建 `pixelDataBuffer` / `pixelDataBuffer_lastFrame`。
+   - 描述符：set0 = 贴图 / 输出图 / `pixelData` / `velocityImage` / `pixelData_lastFrame`；set1 = `eTlas_PT`（照 `ReSTIR_GI2.cpp` 的现行写法，**不要照抄 `ReSTIR_GI.cpp:311-366`**——那份还带着 `eAreaLights`）。
 3. `shaders/createGBuffers.slang`：光栅速度（照抄现有实现）。
-4. `shaders/ReSTIR_GI2.slang`：两个入口 `initialMain`（主光线 + BSDF 采样 + 第二跳 NEE → 建 reservoir）与 `shadeMain`（`out = emissive + radiance * W`）。
-5. **快照钩子**：`<saveFrame value="-1"/>` + 环境变量 `RESTIR_GI2_SAVE_FRAME` 覆盖，在指定帧 `vkDeviceWaitIdle` + `saveImageToFile`（照 `LPV.cpp:117-129, 289-296`）。
+4. `shaders/ReSTIR_GI2_initial.slang` + `_shade.slang`：`initialMain`（主光线 + BSDF 采样 + 第二跳 NEE → 建 reservoir）与 `shadeMain`（`out = emissive + radiance * W`）。**分文件，不要学原版的"单文件多入口"**。
+5. **快照钩子**：`<saveFrame value="-1"/>` + 环境变量 `RESTIR_GI2_SAVE_FRAME` 覆盖，在指定帧 `vkDeviceWaitIdle` + `saveImageToFile`（照 `ReSTIR_GI2.cpp` 的实现，**不要照 `LPV.cpp`**——LPV 用 `frameIndex == saveFrame`，GI2/PT 用 `frameIndex == saveFrame + 1`，差一帧）。
 6. **`useReservoir` 开关**（M0 就要有）：`<mode>` 参数，`0 = 直接 NEE 着色（不经 reservoir）`、`1 = 经 reservoir 着色`。两条路径用**同一个样本、同一个随机种子**，这样判据 4 才有可比的 baseline。这个开关之后一直保留，作为**工程指南 §11.1** 所述的 A/B 手段。
-7. 注册：`Renderer.cpp` 4 行（include / enum / map / switch）+ `rendererInfo.xml` 一个 `<ReSTIR_GI2>` 块（`spp` / `maxFrames` / `mode` / `saveFrame`；`spatialReuseRadius` 等空间复用参数留到 M3 再加）。
+7. 注册：`Renderer.cpp` 4 行（include `:12-13` 区 / enum `:19` 区 / map `:39` 区 / switch `:62` 区）+ `rendererInfo.xml` 一个 `<ReSTIR_GI2>` 块（`spp` / `maxFrames` / `mode` / `saveFrame`；`spatialReuseRadius` 等空间复用参数留到 M3 再加）。**GI2 这一套已全部完成**；做 PT 时同样这 4 行，类型名用 `ReSTIR_PT`（尚未占用）。
 
 **不做什么**：不做时间/空间复用、不做 Jacobian、不做 MIS 分族、不碰现有 `ReSTIRGI`、不做发光三角形采样、不加 `spatialReuseRadius` 之类还没用上的参数。
 
@@ -702,11 +740,13 @@ C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk —— Vulkan + Slang 渲染器（nv
 
 ### 8.1 快照机制（M0 就要做）
 
-照 `LPV.cpp` 的范式，在 `preRender()` 或 `render()` 尾部加：
+照 `ReSTIR_GI2.cpp:958-1000` 的范式（**不要照 `LPV.cpp`**，它的帧号语义差一帧），在 `preRender()` 里加：
 
 ```cpp
 // 调试/自动化钩子：在指定帧把 tonemap 后的结果写成 png
-if (saveFrame >= 0 && Application::frameIndex == saveFrame)
+// 注意是 saveFrame + 1：render() 在 frameIndex >= maxFrames 时会提前 return，
+// preRender() 仍会跑，所以用 +1 才能拿到"累积了 saveFrame 帧之后"的那一帧。
+if (saveFrame >= 0 && Application::frameIndex == saveFrame + 1)
 {
     vkDeviceWaitIdle(Application::app->getDevice());
     std::filesystem::path path =
@@ -718,6 +758,8 @@ if (saveFrame >= 0 && Application::frameIndex == saveFrame)
     saveFrame = -1;
 }
 ```
+
+> 现行 GI2 还支持**逗号列表**（`RESTIR_GI2_SAVE_FRAME="1,31"`），多值时文件名是 `restir_gi2_snapshot_f<N>.png`，单值仍是 `restir_gi2_snapshot.png`（`ReSTIR_GI2.cpp:974`）。做基线比对时用单值，别把多值当"每轮一张"。
 
 配合环境变量覆盖（这样不用改 xml 就能自动化）。**照抄 `LPV.cpp:121-129` 的写法**——它多了两个必要的保护：忽略空字符串（导出空变量时不会静默改设置）、以及 clamp 到合法区间：
 
@@ -755,16 +797,22 @@ if (Test-Path $png) { "SNAPSHOT OK  $png" } else { "SNAPSHOT MISSING（看日志
 由 **orchestrator** 操作，**用完立刻还原**：
 
 1. 备份 `rendererInfo/rendererInfo.xml`（或记下原 `<renderer type>`）。
-2. 改成 `<renderer type="PathTracing">`，设 `spp` 较高（如 64）、`maxFrames` 较大（如 512）。
-3. 用同样的相机与分辨率渲一张，存成 `_bin/Release/reference.png`。
+2. 改成 `<renderer type="PathTracing">`，设 `<spp>` 较高（如 64），并**设 `<saveFrame value="N">`（或 env `PT_SAVE_FRAME=N`）——不设就不会存图**。
+3. 用同样的相机与分辨率渲一张，输出是 **`_bin/Release/pt_reference.png`**（`PathTracingRenderer.cpp:484` 里写死的名字）。
 4. **还原 xml**，并 `git diff` 确认没有残留改动。
+
+⚠️ **两条硬约束，违反就白做**：
+
+- **`<maxFrames>` 对 PT 不生效**。`PathTracingRenderer` 不从 xml 读 `maxFrames`（`PathTracingRenderer.h:44` 默认 2²⁹，cpp 里没有读取），累积窗口由 `saveFrame` 决定。所以"设 maxFrames=512"是空设置。
+- **PT 只 NEE 一盏灯**（`pathTracingCommon.slang:18` `NEE_MAX_SAMPLE_NUM 1`，`lightNum = min(numLights, 1)`）。**多灯场景上的 PT 不是可信参考**（veach-ajar 系列就是多灯）。要么选单灯场景当参考，要么先修那个 `NEE_MAX_SAMPLE_NUM`——但那是改公共 shader，别在 PT 里程碑里顺手做。
+- 想要**线性 HDR** 的参考（能量比对必须用），加 `PT_SAVE_LINEAR`，它写的是 RGBA32F 文本、不是 png（`PathTracingRenderer.cpp:488-499`）。
 
 ### 8.4 收敛测试（判断有没有偏）
 
 ```
 固定相机、固定场景、spp=1、maxFrames=N
 取 N = 16, 32, 64, 128, 256 各一张快照（每轮重启 exe）
-对每张与 reference.png 算 MSE
+对每张与 pt_reference.png 算 MSE
 画 MSE vs N
 ```
 
@@ -797,25 +845,37 @@ function Compare-Img([string]$a, [string]$b, [int]$stride = 4) {
     "meanAbsLumDiff={0:N3}  meanLumA={1:N2}  meanLumB={2:N2}  relLumDiff={3:P2}" -f `
         ($sumAbs/$n), ($sumA/$n), ($sumB/$n), [Math]::Abs(($sumB-$sumA)/[Math]::Max($sumA,0.001))
 }
-Compare-Img "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\reference.png" `
+Compare-Img "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\pt_reference.png" `
             "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\restir_gi2_snapshot.png"
 ```
 
 `relLumDiff` 是"整体亮度相对差"（**已取绝对值**），M0/M1 的 2% 判据用它；`meanAbsLumDiff` 是结构差异，收敛曲线用它。注意 `meanLumA/meanLumB` 是 **0–255 量纲**（`GetPixel` 的返回值），而判据里的"平均亮度 > 0.02"是归一化值，等价于 `meanLum > 5.1`——写报告时统一换算，别把两个量纲混着比。
 
+> **⚠️ 两个前置条件**（2026-12-08 实测）：
+> 1. `Add-Type -AssemblyName System.Drawing` 在 **ConstrainedLanguage** 沙箱下会被拒；DSH 会话若是那种模式，先跑一行确认能加载，否则改用 Python + Pillow（`python -c "from PIL import Image; ..."`），别把整条判据卡在工具上。
+> 2. 两个文件必须都存在。`pt_reference.png` 要先生成（§8.3），`restir_gi2_snapshot.png` 要先跑一次（§8.2）。**别用 `reference.png` 这个名字**——那是上一轮的手写约定，代码里没有。
+
 ### 8.6 日志该 grep 什么
 
 ```powershell
 $log = "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\log_FzbRenderer_nvvk.txt"
-Select-String -LiteralPath $log -Pattern 'Error compiling|\[SlangCompile\]|VUID|ERROR|Warning'
+# 该文件跑过一次才存在；不存在不是"没日志"，是"还没跑"
+Test-Path $log
+$exe  = "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\_bin\Release\FzbRenderer_nvvk.exe"
+# 关键：stderr 必须另存 —— [SlangCompile] / Error compiling 只走 stderr
+& $exe 2> "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build\logs\stderr.txt"
+Select-String -LiteralPath "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build\logs\stderr.txt" -Pattern 'Error compiling|\[SlangCompile\]'
+Select-String -LiteralPath $log -Pattern 'VUID|ERROR'
 ```
 
 | 关键字 | 含义 | 处理 |
 |---|---|---|
-| `Error compiling` | Slang 编译失败 | **必须修**，否则程序用的是旧/空 module |
-| `[SlangCompile]` | 编译进度行（走 **stderr**，`Shader.cpp` 里是 `std::cerr`，**不在** `log_*.txt`） | 要确认目标 shader 被编译，需把 stderr 重定向到文件；日志里可改看 `FzbRenderer::compileSlangShader` 计时行 |
+| `Error compiling` | Slang 编译失败（**在 stderr**，不在日志文件） | **必须修**，否则程序用的是空 module（渲染黑/花） |
+| `[SlangCompile]` | 编译进度行（`Shader.cpp:10` 的 `std::cerr`，**不在** `log_*.txt`） | 用它确认目标 shader 真的被编译、以及编译时间 |
 | `VUID` | 校验层报错 | 多半是描述符/屏障问题，必须修 |
 | `ERROR` | 运行时错误 | 逐条看 |
+
+> **不要**把"日志文件里没有 Error"当判据：`logger.hpp:160` 是 `m_fileFlush=false`，`Stop-Process -Force` 会丢尾部缓冲。要么以 stderr 为准，要么让它自己退出（`CloseMainWindow()`）。
 
 ---
 
@@ -829,14 +889,27 @@ cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release
 
 **不要用 Rebuild Solution**（全量 + CUDA，极慢）。工程已设 `DisableFastUpToDateCheck`，Build 就是增量。
 
-### 9.2 删 shader 缓存（改完 `.slang` 必做）
+### 9.2 shader 缓存（这一节原来说错了，2026-12-08 重写）
+
+`Shader.cpp` 有**两个**重载：
+
+| 重载 | 行为 |
+|---|---|
+| `compileSlangShader(path, std::span<const uint32_t>)`（`Shader.cpp:8-32`） | 直接编译源码，**不读不写 `.spv`** |
+| `compileSlangShader(path&, std::vector<uint32_t>&)`（`Shader.cpp:33-70`） | 有 `.spv` 缓存，按 **mtime** 失效 |
+
+**现行渲染器（含 ReSTIRGI2）全部走第一个**（`ReSTIR_GI2.cpp:1578/1601/1616/1630/1643` 都是 `compileSlangShader(src, {})`），所以：
+
+- **改完 `.slang` 不需要删 `.spv`**，删了也没有任何效果；每次启动都会重新编译（代价是启动慢几百毫秒）。
+- 第二个重载目前在渲染器里**没有调用点**，只在将来有人显式用时才需要关心 mtime。
+- 判断"我的 shader 到底跑没跑"的正确方法是看 **stderr 里的 `[SlangCompile] <路径>`**，而不是看 `.spv` 时间戳。
 
 ```powershell
-Get-ChildItem -Path "C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\src\renderer\ReSTIRGI2\shaders" -Filter *.spv |
-    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; "deleted $($_.Name)" }
+# 只有当你在某个渲染器里显式用了第二个重载时，才需要这条
+Get-ChildItem -Path "...\shaders" -Filter *.spv | Remove-Item -Force
 ```
 
-缓存按 **mtime** 失效（`.spv` 比 `.slang` 新就直接用），所以不删就可能跑旧代码。
+> 这条错误原本被写进"常见症状 → 首查项"（§9.5），会把排障方向整体带偏：**改 shader 没效果**的首查项应该是 stderr 里有没有 `Error compiling`，不是 `.spv`。
 
 ### 9.3 读写 GBK 文件
 
@@ -860,12 +933,14 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 
 | 症状 | 首查 |
 |---|---|
-| 改了 shader 没效果 | `.spv` 没删 / stderr 里没有该 shader 的 `[SlangCompile]` 行（日志里可看 `compileSlangShader` 计时行） |
-| 参数怎么调都没反应 | C++ 与 Slang 结构体字段没同步 |
-| 画面随机乱闪 | 结构体偏移错位（`float3` 后紧跟 `float`） |
+| 改了 shader 没效果 | **stderr 里有没有该 shader 的 `[SlangCompile]` 行**；有 `Error compiling` 就是没编过（程序会用空 module）。⚠️ 不是 `.spv`——现行渲染器不走缓存，见 §9.2 |
+| 参数怎么调都没反应 | C++ 与 Slang 结构体字段没同步（或按 std430 补了 padding，本仓库是 scalar layout） |
+| 画面随机乱闪 | 结构体偏移错位——先看 `static_assert(offsetof)` 有没有 |
 | 上一帧数据偶尔读到 | 漏 `nvvk::cmdMemoryBarrier(cmd, COMPUTE, COMPUTE)` |
-| 全黑 | `p̂ = 0` 全被跳过 / 光源列表为空 / 输出图未绑定 |
+| 全黑 | `p̂ = 0` 全被跳过 / 光源列表为空（`SceneInfo.lights[]` 没填）/ 输出图未绑定 |
 | 编译报奇怪的语法错 | GBK 文件被 UTF-8 写坏 |
+| 快照没出现 | `<saveFrame>` / env 没设（默认 -1，不存图）；或帧号差一（要 `saveFrame + 1`） |
+| 日志文件不存在 | 还没跑过；跑一次才有。且强杀可能丢尾部，用 stderr 兜底 |
 
 ---
 
@@ -899,7 +974,7 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 
 1. `STATUS.md` 终稿：M0–M5 全部 ✅，列出已知问题与未做的事。
 2. `git diff --stat` 的干净评审（orchestrator 亲自看一遍完整 diff）。
-3. 一组对照图：`reference.png`（PT）、`M5_final.png`、以及 M1/M2/M3/M5 各一张，方便回看每一步的收益。
+3. 一组对照图：`pt_reference.png`（PT）、`M5_final.png`、以及 M1/M2/M3/M5 各一张，方便回看每一步的收益。
 4. 一段"给 ReSTIR PT 阶段的交接"：哪些基础设施已就绪（G-buffer、光列表、reservoir 打包、快照钩子、验证脚本），PT 阶段可以直接复用哪些文件。
 
 ### 11.3 交接给 ReSTIR PT 的最小清单
@@ -917,8 +992,14 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 
 ## 附录 A 验收判据总表
 
-> 本附录 = **2026-12-06 重标定版**（原表已合并）。权威条文同时存在于 `build/logs/restir_gi2/SPEC.md` 附录 G（该目录不入库），两者内容一致；**以本附录为准**。
-> 表中「§x」「G.x」这类引用指 `build/logs/restir_gi2/SPEC.md` 的节号 / 小节号；「SPEC 附录 A1」指该文件的 A1 条（Jacobian 方向的裁定）。
+> 本附录 = **2026-12-06 重标定版**（原表已合并）；**2026-12-08 加了三处修订**，见文末「附录 D 修订记录」。
+>
+> **⚠️ 这张表是 GI 那一轮的实测记录，不是 PT 的准入标准。** 表中「实测」列的所有 PASS 与数值都是 GI2 在特定 build、特定场景上跑出来的历史基线；做 PT 时：
+> - **判据形式（不变量 / 回归 / 观察）可以照搬**，这是这一轮最值钱的产物；
+> - **「实测」列的数值不能照搬**，PT 要自己重新测、重新冻结；
+> - 所有「不变量」判据都**依赖 dump**：必须先 `RESTIR_GI2_DEBUG_DUMP=1`（或 xml `<debugDump value="1">`），且只在 saveFrame 帧写。没有这一步，`W`/`M`/`p̂`/`Σm` 这些列一个都读不到。
+>
+> 原本这里写着"权威条文同时存在于 `build/logs/restir_gi2/SPEC.md` 附录 G"——**那个目录已在 GI 收尾时删除**（且 `build/` 被 gitignore），相关引用已悬空。**本轮以本附录为准；下一轮必须重建自己的 SPEC.md**，否则 verifier/reviewer 没有对照物。
 
 ### A.0 三条通用规则（整表适用）
 
@@ -940,7 +1021,7 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 | 不变量 | `mode0` vs `mode1` 同帧逐像素等价（同种子） | 相对差 $<10^{-5}$ | PASS |
 | 不变量 | `M=1` 帧上 $\lvert W\cdot p_{source}-1\rvert$ | $<10^{-3}$ | PASS |
 | 不变量 | `M ≡ 1` | 整数相等 | PASS |
-| 不变量 | `areaLightCount ≥ 1` | ≥1 | PASS |
+| 不变量 | `areaLightCount ≥ 1` | ≥1 | PASS（注意：日志打印的是 `min(场景灯数, LIGHT_COUNT)`，`ReSTIR_GI2.cpp:1392` 有 clamp；灯表现在走 `SceneInfo.lights[]`） |
 | 不变量 | 快照 1280×720 且非纯黑 | 尺寸 + 非零 | PASS |
 | 观察 | `relLumDiff`（vs 上一阶段参考） | — | **7.2e-8** |
 
@@ -953,7 +1034,7 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 | 不变量 | 无 NaN/Inf | 全像素全字段 | PASS |
 | 回归 | 单帧亮度不劣于 M0 | $\lvert\mathrm{relLumDiff}\rvert<2\%$ | PASS |
 | 收敛 | MSE 随帧数**单调下降**（本阶段无复用，成立） | 单调 | PASS |
-| 观察 | vs PT 的 `meanAbsLumDiff` | — | **6.25** |
+| 观察 | vs PT 的 `meanAbsLumDiff` | — | **6.25**（⚠️ 只对**单灯**场景有意义：PT 的 `NEE_MAX_SAMPLE_NUM=1` 只采 `lights[0]`，多灯场景的参考本身是错的，见 §8.3） |
 
 ### A.3 M2 —— 时间复用
 
@@ -1046,16 +1127,53 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 |---|---|
 | 理论文档 | `src\renderer\ReSTIRPT\资料\ReSTIR_PT_资料整理.md` |
 | 工程文档 | `src\renderer\ReSTIRPT\资料\ReSTIR_工程落地指南.md` |
+| 移位映射专论 | `src\renderer\ReSTIRPT\资料\移位映射与雅可比行列式.md` |
+| GI2 现状与已知偏差 | `src\renderer\ReSTIRPT\资料\ReSTIR_GI2_spatial偏差_分析与现状.md` |
 | 本手册 | `src\renderer\ReSTIRPT\资料\ReSTIR_GI_多Agent实施手册.md` |
-| 参考实现（只读） | `src\renderer\ReSTIRGI\` |
-| 目标代码 | `src\renderer\ReSTIRGI2\`（待建） |
+| 参考实现（只读，**有 D1–D6 缺陷**） | `src\renderer\ReSTIRGI\` |
+| **目标代码（GI 那一轮的成品）** | `src\renderer\ReSTIRGI2\`（已建成；PT 抄它的骨架） |
 | 渲染器注册 | `src\renderer\Renderer.cpp`（GBK，4 行）、`rendererInfo\rendererInfo.xml` |
-| 共享 BSDF 工具 | `src\feature\PathTracing\shaders\pathTracingCommon.slang`（GBK） |
+| 共享 BSDF 工具 | `src\feature\PathTracing\shaders\pathTracingCommon.slang`（GBK，只 NEE 1 盏灯） |
 | 共享结构体 | `src\common\Shader\shaderStructType.h` |
-| 交接物目录 | `build\logs\restir_gi2\` |
+| 交接物目录（**每轮必须重建**） | `build\logs\<本轮>\`（GI 的 `restir_gi2\` 已删除；`build/` 被 gitignore） |
 | 可执行文件 | `_bin\Release\FzbRenderer_nvvk.exe` |
-| 日志 | `_bin\Release\log_FzbRenderer_nvvk.txt` |
-| 论文原文抽取 | `build\logs\restirpt_digest\doc13.txt`（ReSTIR GI 2021） |
-| 论文页图（需要时） | `build\logs\restirpt_digest\pages\`（400+ 张已渲染，含 `notes/`、`welcome/`、`zoom/` 子目录） |
+| 日志 | `_bin\Release\log_FzbRenderer_nvvk.txt`（跑过一次才存在，可能丢尾部） |
+| **stderr（真正的排错入口）** | 自己重定向，如 `build\logs\stderr.txt`；`[SlangCompile]` / `Error compiling` 只在这里 |
+| 快照（GI2 / PT 自己的） | `_bin\Release\restir_gi2_snapshot.png` / `restir_gi2_snapshot_f<N>.png` |
+| 参考图（PathTracing 写的） | `_bin\Release\pt_reference.png` |
+| dump 开关 | env `RESTIR_GI2_DEBUG_DUMP=1`（xml `<debugDump value="1">`），只在 saveFrame 帧写；列序见 `ReSTIR_GI2.cpp:2421-2425` |
+| 论文原文抽取 | `build\logs\restirpt_digest\doc01–doc13.txt`（**已存在，别再重新抽**） |
+| 论文页图（需要时） | `build\logs\restirpt_digest\pages\`（400+ 张已渲染，含 `notes/` 子目录） |
+
+---
+
+## 附录 D 修订记录
+
+**2026-12-08 复核**：把本文所有"照做会不会失败"的断言逐条对代码/仓库状态跑了一遍。改的是下面 12 处，**其中 6 处会直接让人走错路**（前 3 处最严重）。
+
+| # | 位置 | 原文 | 现在的事实 | 已改为 |
+|---|---|---|---|---|
+| 1 | §0 第 4 条、§6.2 输出纪律、§8.1 流程、§9.2、§9.5 | "改完 `.slang` 必须删同名 `.spv`""没删 `.spv` 是改 shader 没效果的首查项" | 现行渲染器（含 GI2/PT）全部走 `compileSlangShader(path, {})`（`Shader.cpp:8-32`），**不读不写 `.spv`**；带缓存的重载无调用点。删了没效果 | 改成"看 stderr 的 `[SlangCompile]` / `Error compiling`"；§9.2 重写 |
+| 2 | §8.1 快照代码、§8.5 首查表 | `frameIndex == saveFrame`（抄 LPV） | GI2/PT 是 **`== saveFrame + 1`**（`ReSTIR_GI2.cpp:967`、`PathTracingRenderer.cpp:481`） | 改代码片段并写明为什么要 +1 |
+| 3 | §8.3 参考图 | "存成 `_bin/Release/reference.png`" | PT 写死 **`pt_reference.png`**（`PathTracingRenderer.cpp:484`）；要设 `<saveFrame>` / `PT_SAVE_FRAME` 才存；`<maxFrames>` 不从 xml 读 | 改文件名、补触发条件、补"只 NEE 一盏灯"的硬约束 |
+| 4 | §8.6、§6.2、§6.3 日志路径 | `Select-String _bin\Release\log_FzbRenderer_nvvk.txt` | 该文件**当前不存在**（启动后才建）；`logger.hpp:160` `m_fileFlush=false`，强杀可能丢尾部 | 补 stderr 重定向；警告"日志没 Error"不可靠 |
+| 5 | 附录 A 前言 | "权威条文同时存在于 `build/logs/restir_gi2/SPEC.md`" | 该目录**已删除**，且 `build/` 被 gitignore | 标明引用悬空，要求每轮重建 SPEC |
+| 6 | 附录 A 全表 | 未提 dump | 所有不变量判据都依赖 `RESTIR_GI2_DEBUG_DUMP=1`，dump 默认关、只在 saveFrame 帧写 | 前言加"没有 dump 一个数也读不到" |
+| 7 | §0 目标代码位置、§6.2 M0、附录 B 模板 | 单文件 `shaders/ReSTIR_GI2.slang`（两入口） | 实际是 **5 个 pass 文件**（common/initial/temporal/spatial/shade）+ createGBuffers | 改文件清单 |
+| 8 | §6.2 M0 第 2 条、§4.3 STATUS 模板 | "构建 `areaLightsBuffer`""set0 含 `areaLights`" | GI2 已删除该 SSBO（`ReSTIR_GI2.cpp:501`），灯表走 `SceneInfo.lights[]` | 改描述符与数据结构 |
+| 9 | §6.2 M0 第 7 条、§5.3 | "注册 4 行（还没做）" | GI2 已注册（`Renderer.cpp:13/:32/:50/:71`、`rendererInfo.xml:6/:69-86`）；`ReSTIR_PT` 名字仍空闲 | 标明"GI 已完成，PT 仍需这 4 行" |
+| 10 | §0 / §7 / 附录 A | "实现 ReSTIR GI，M0–M5" | GI 已完成并入库；手册的 M0–M5 与"实测 PASS"是历史基线 | 加 §0.0 状态声明 + PT 替换表；附录 A 前言标明历史基线 |
+| 11 | 附录 A.1/A.2 | `areaLightCount`、`vs PT 的 meanAbsLumDiff` 直接可判 | 日志打印的是 clamp 到 `LIGHT_COUNT` 的灯数；PT 只采 `lights[0]`，多灯场景参考本身是错的 | 各加一条括注 |
+| 12 | §8.5 像素比对脚本 | 直接用 `System.Drawing` | 在 ConstrainedLanguage 沙箱下 `Add-Type` 会被拒 | 加"先探一行，不行改用 Pillow"的提示 |
+
+**顺带确认、可以放心照做的**（都实测过）：
+
+- 构建命令：`cmake` 在 PATH；`build/` 已配置；根 `CMakeLists.txt:23-24` 带 `CONFIGURE_DEPENDS`，**新增 `.cpp` 不需要手动 reconfigure**。
+- §8.2 的"启动 → 轮询 PNG → `Stop-Process`"流程仍然有效（`RESTIR_GI2_SAVE_FRAME` 在构造函数里读，跑满 `maxFrames` 后进程**不退出**，所以必须自己杀）。
+- 快照尺寸 = `rendererInfo.xml` 的 `<resolution>`（当前 1280×720）；"平均亮度 > 0.02" 等价于 `meanLum > 5.1`（0–255 量纲）。
+- **没有 headless**：`src/main.cpp:12-14` 那条参数注册仍是注释。
+- 附录 D 的 GBK 判断正确：`ReSTIR_GI.cpp` 是 GBK；`ReSTIR_GI.h` / `ReSTIR_GIShaderio.h` / `shaders/*.slang` 是 UTF-8。
+- 已跟踪的 `*.spv` 只有 7 个（`sky_simple`、`tonemapper`、FLIP×3、`rasterVoxelization`、`deferredShaders`），与本次无关，**不要顺手删**。
+- 论文原文抽取 `build\logs\restirpt_digest\doc01–doc13.txt` 与 `pages\` 都还在，**别再重新抽一遍**（那一步花了好几轮）。
 
 

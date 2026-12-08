@@ -141,13 +141,15 @@ virtual void updateDataPerFrame(VkCommandBuffer cmd);
 ### 2.2 注册一个新渲染器（四处 + xml）
 
 ```cpp
-// src/renderer/Renderer.cpp
-#include "ReSTIRPT/ReSTIR_PT.h"                                  // :12 附近，与现有 include 并列
-enum FzbRendererType { ..., FZB_RENDERER_RESTIR_PT };            // :30 附近
-{ "ReSTIR_PT", FZB_RENDERER_RESTIR_PT },                         // :47 附近，RendererTypeMap
-case FZB_RENDERER_RESTIR_PT:                                     // :67 附近
+// src/renderer/Renderer.cpp   （2026-12-08 实测行号）
+#include "ReSTIRPT/ReSTIR_PT.h"                                  // :12-13 附近（现有 ReSTIRGI :12、ReSTIRGI2 :13）
+enum FzbRendererType { ..., FZB_RENDERER_RESTIR_PT };            // enum 块 :19 起（成员在 :22-:37）
+{ "ReSTIR_PT", FZB_RENDERER_RESTIR_PT },                         // RendererTypeMap :39 起（"ReSTIR_GI" :49 / "ReSTIR_GI2" :50 之后）
+case FZB_RENDERER_RESTIR_PT:                                     // switch :62 起（case :70 / :71 之后）
     return std::make_shared<ReSTIR_PT>(createInfo.rendererNode);
 ```
+
+> `ReSTIR_PT` 这个名字目前**没有被占用**（`RendererTypeMap` 里只有 `ReSTIR_GI` 与 `ReSTIR_GI2`），可以直接用。`src/renderer/ReSTIRPT/` 目录已存在，但里面只有 `资料/`，把代码放进去即可（与 `资料/` 共存没问题）。
 
 然后在 `rendererInfo/rendererInfo.xml` 里把 `<renderer type="...">` 改成新类型；参数从构造函数拿到的 `pugi::xml_node& rendererNode` 里读（照抄 `ReSTIR_GI` 的构造函数写法即可）。
 
@@ -202,7 +204,12 @@ bindings.addBinding({ .binding = StaticBindingPoints_ReSTIR_GI::eAreaLights, STO
 
 实际影响：把「每帧不变」的东西（矩阵、场景指针、分辨率）留在 push constant；把**每 pass 变化的量**（读写缓冲索引、本 pass 的随机种子、邻居半径）也用 push constant 没问题，但**参数一多就会撑爆**。撑爆时按 §2.6 的做法把这些量塞进一个小的 uniform buffer。
 
-现有 `ReSTIR_GIConstant` 的**有效字段只占约 40 B**，但里面塞了 5 个 padding 字段（3×`float4x4` + `float4` + `float2`），按成员类型对齐排下来 `sizeof` 已经**超过 256 B**；而 `vkCmdPushConstants2` 的 `.size` 写死 256，超出的尾部字节被**静默截断**——恰好截掉的都是 padding，所以目前无害。**加真实字段前先算一遍 `sizeof`**，否则被截断的就是真数据。
+现有 `ReSTIR_GIConstant` 的**有效字段只占约 40 B**，其余是 216 B 的 padding 字段（3×`float4x4` + `float4` + `float2`），按字段累加**恰好 256 B**（不是"超过"）：6×int 24 + `SceneInfo*` 8 + `uint2` 8 + 3×`mat4` 192 + `float4` 16 + `float2` 8 = 256。`vkCmdPushConstants2` 的 `.size` 也正好写 256，所以目前**没有截断**。
+
+但"正好卡满"这件事本身很危险：加任何真实字段都会越过 256，而超出的部分会被**静默截断**（Vulkan 不报错）。所以：
+
+- 新渲染器的 push constant 结构体**必须加 `static_assert(sizeof(...) <= 256)`**；本仓库 `ReSTIR_GI2Shaderio.h:392` 已经有这一行，照抄。
+- 现有 `ReSTIR_GI2Constant` 是 **136 B**（`ReSTIR_GI2Shaderio.h:391`），还有 ~120 B 余量——PT 第一版够用，不必急着上 UBO。
 
 ### 2.6 C++ 与 Slang 双写共享结构体
 
@@ -210,8 +217,8 @@ bindings.addBinding({ .binding = StaticBindingPoints_ReSTIR_GI::eAreaLights, STO
 
 要点：
 - **加字段必须两边同时改**，否则 Slang 侧偏移错位，症状是"参数怎么调都没反应"或"渲染结果随机乱"。
-- 对齐：Slang 默认 std430。`float3` 后面紧跟 `float` 会被打散，建议**手动补 padding** 或按 4/8/16 字节对齐规则排字段。
-- 现有代码用 `CHECK_STRUCT_ALIGNMENT(X)` 宏（见 [shaderStructType.h](src/common/Shader/shaderStructType.h)）做编译期静态检查——新结构体加上它。
+- 对齐：**本仓库不是 std430**。`Application.cpp:231-234` 给 Slang 编译器强制了 `GLSLForceScalarLayout = 1`，所以 `float3` 就是 12 B / 4 B 对齐，**没有** 16 B 对齐、也没有隐式空洞。**不要按 std430 手动补 padding**——补出来的字节 Slang 侧不存在，C++ 与 Slang 的偏移表会分叉。
+- 现有代码用 `CHECK_STRUCT_ALIGNMENT(X)` 宏（见 [shaderStructType.h](src/common/Shader/shaderStructType.h)）做编译期静态检查——新结构体加上它。更细的逐字段断言看 `ReSTIR_GI2Shaderio.h:335-419`（`static_assert(sizeof(...) == N)` + 每个字段一个 `offsetof`），照抄那个格式。
 
 ### 2.7 GBuffer 与"只写速度"的光栅 pass
 
@@ -243,7 +250,16 @@ out.velocity = float4(input.screenPos_Current - input.screenPos_Last, 0.0f, 1.0f
 
 **光源的硬约束**（这条会决定你的架构）：`SceneInfo` 里是 `Light lights[LIGHT_COUNT]`，而 **`LIGHT_COUNT == 2`**。没有光源列表、没有别名表、没有发光三角形采样。
 
-所以任何"多光源 ReSTIR"都必须**自建光源缓冲**——现有 `ReSTIR_GI` 就是这么做的（`AreaLight_ReSTIR_GI[]` + `areaLightsBuffer`，[ReSTIR_GI.cpp:296-302](src/renderer/ReSTIRGI/ReSTIR_GI.cpp)）。具体做法见 §5.1。
+两条路，**按场景灯数选**：
+
+| 路线 | 做法 | 够用的场合 | 代价 |
+|---|---|---|---|
+| **A. 直接用 `SceneInfo.lights[]`** | `createSourceData()` 把发光实例写进 `SceneInfo.lights[]`，shader 侧 `for (i < numLights)` | **≤ 2 盏解析光**（GI2 走的就是这条：`ReSTIR_GI2.cpp:1392` 把灯数 clamp 到 `LIGHT_COUNT`） | 几乎零成本；但**灯数被 2 卡死** |
+| **B. 自建光源缓冲** | `AreaLight[]` + 别名表 / 发光三角形列表，走独立 SSBO | **任意灯数、任意发光几何**（PT 必须走这条） | 要自己写采样、pdf 记账、描述符 |
+
+GI2 走 A 是因为它只做「1–2 盏解析面光」的 GI；**ReSTIR PT 走 B 是刚需**——路径要能在发光三角形上终止。B 的两种实现见 §5.2。
+
+> 历史注：`src/renderer/ReSTIRGI/` 也走过 B（`AreaLight_ReSTIR_GI[]` + `areaLightsBuffer`），但那是为了绕开 `LIGHT_COUNT`，同时把 9×9 面光硬编码进了代码（D1）。**不要照抄它**，照 §5.2 的方案 A。
 
 ---
 
@@ -337,12 +353,20 @@ struct PTReservoir {
 
 ### 3.4 对齐与双写规则
 
-Slang std430 下，下面几条能省掉 90% 的"数据错位"问题：
+**前提：本仓库是标量布局（scalar layout），不是 std430。** `Application.cpp:231-234` 强制了 `GLSLForceScalarLayout = 1`，效果等价于给所有 buffer/push constant 加 `layout(scalar)`：
 
-1. **`float3` 后面别紧跟 `float`**。`float3 a; float b;` 在 std430 里 `b` 落在 offset 12，但如果下一个是 `float2` 就会跳到 24。要么补 padding，要么把 `b` 换成 `float4` 的第一个分量。
-2. **结构体数组的 stride 会被向上取整到 16 字节**。DI 的 24 B packed 在 structured buffer 里 stride 就是 24，但放进 uniform block 会变 32；GI 的 32 B packed 则本来就对齐。**所以 packed reservoir 一律走 structured buffer，不要走 uniform block**。
-3. 每个新结构体加 `CHECK_STRUCT_ALIGNMENT(X)`。
+- `float3` = **12 B / 4 B 对齐**，`float4` = 16 B，`float2` = 8 B；**没有** vec3 的 16 B 对齐，也没有"后接 float2 就跳到 24"的规则。
+- `float3 a; float b;` 在标量布局里就是 `a@0`、`b@12`，紧接着的下一个 `float2` 在 16。
+- 所以：**不要为了"满足 std430"手动补 padding**。补出来的字节 Slang 侧不存在，偏移表分叉，症状是"参数怎么调都没反应"或"画面随机错位"。
+
+四条规则：
+
+1. **布局以编译期断言为准，不以记忆为准**。每个新结构体在 C++ 侧写 `static_assert(sizeof(X) == N)` 加逐字段 `static_assert(offsetof(X, field) == K)`。现成范本：`ReSTIR_GI2Shaderio.h:335-419`（`GIReservoir` 64 B）与 `:392`（push constant ≤256 B）。现有宏 `CHECK_STRUCT_ALIGNMENT(X)`（[shaderStructType.h](src/common/Shader/shaderStructType.h)）只有 size 检查，不够。
+2. **shader 侧注明布局**。本仓库 `.slang` 里对同一批结构体写了 `ScalarDataLayout`（见 `ReSTIR_GI2Shaderio.h:332` 的注释与 `ReSTIRGI/shaders/ReSTIR_GI.slang:4-8`）。
+3. **packed reservoir 一律走 structured buffer**。不是因为 16 B 取整（标量布局下没有），而是为了 `stride == sizeof` 且能被 `vkCmdUpdateBuffer` 之外的方式按索引访问。
 4. C++ 侧用 `shaderio::` 命名空间，Slang 侧 `#include` 同一个头，**加字段两边同时改**。
+
+> 为什么这里要强调：`AGENTS.md` 的 shader 小节写的是"注意 std430 / vec3 对齐"，那是上一轮遗留的说法，与本仓库现行编译选项不符。**以本节和 `static_assert` 为准。**
 
 ### 3.5 $M$ 的语义（三种身份，别混）
 
@@ -458,6 +482,8 @@ void ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 
 ### 5.1 构建通用区域光列表（替换 D1 的硬编码）
 
+> **先看 §2.8 末尾那张二选一表。** 如果你的场景只有 ≤2 盏解析光，**不需要**这一节——直接把发光实例写进 `SceneInfo.lights[]`（GI2 的做法，`ReSTIR_GI2.cpp:1392`）。这一节和 §5.2 是给"任意灯数 / 发光三角形"用的，PT 属于这一类。
+
 现有写法（[ReSTIR_GI.cpp:198-262](src/renderer/ReSTIRGI/ReSTIR_GI.cpp)）是**在代码里生成** 9×9 面光、写死墙面 AABB 与材质名，只对 `ReSTIR_Test_Scene` 有效。
 
 通用做法：
@@ -507,7 +533,7 @@ struct TriangleLight {
     float  pdfArea;      // 面积测度 pdf（= 面积/总面积）
 };
 ```
-采样：先按别名表选三角形，再在三角形上均匀取点（`sqrt` 变换），最后把面积 pdf 换成立体角 pdf：$p_\omega = p_A \cdot \frac{\|x - y\|^2}{|\cos\theta_y|}$。**这个 $\cos\theta_y$ 与 $\|x-y\|^2$ 的比值，就是光样本复用里"隐式的移位 Jacobian"**——它解释了为什么 DI 复用不需要额外乘 Jacobian（见 §7.2）。
+采样：先按别名表选三角形，再在三角形上均匀取点（`sqrt` 变换），最后把面积 pdf 换成立体角 pdf：$p_\omega = p_A \cdot \frac{\|x - y\|^2}{|\cos\theta_y|}$。注意这个 $\cos\theta_y$ 与 $\|x-y\|^2$ **不是移位 Jacobian，而是面积↔立体角的测度换算**（每次在新的接收点上求 $\hat p$ 都会重算，所以不需要额外修正）；它解释了为什么 DI 复用不需要额外乘 Jacobian（见 §7.1）。
 
 ### 5.3 光源采样 PDF 的记账（最容易错的一处）
 
@@ -592,7 +618,7 @@ hybrid shift 的 `random replay` 要求：**用基路径（base path）在每个
 
 ### 7.2 GI 的 Jacobian：公式与代码
 
-SIByL 的实现（`SIByL:...\gi\include\GIResamplingFunctions.hlsli:209-227`）：
+SIByL 的实现（`SIByL:...\gi\include\GIResamplingFunctions.hlsli:196-228`，`CalculatePartialJacobian` 从 :196 起）：
 
 ```slang
 // 计算接收点看样本点方向的"距离 + 余弦"
@@ -727,10 +753,24 @@ $$m_i(y)=\begin{cases}\dfrac{1}{M}+\dfrac{1}{M}\displaystyle\sum_{j\notin R}\dfr
 $$m_{\text{canon}}(y)=\frac{1}{M}+\frac{1}{M}\sum_{j\notin R}\frac{\hat p(y)}{\hat p(y)+(M-1)\hat p_{\leftarrow j}(y)},\qquad
 m_{\text{reused},i}(y)=\frac{M-1}{M}\cdot\frac{\hat p_{\leftarrow i}(y)}{\hat p(y)+(M-1)\hat p_{\leftarrow i}(y)}$$
 
-**但实时渲染里你通常算不起这个求和**（每个候选都要遍历所有邻居）。工程折中：
+**这个求和是 $O(M)$，实时算得起——必须真的算。** 别被"求和"两个字吓到：canonical 那一条要把 $M-1$ 个候选各算一次（每次只是在一个已知分母上取一个比值，$O(1)$），而每个 reused 候选自己只有一项。总计 $O(M\lvert R\rvert)=O(M)$，不是 $O(M^2)$。GRIS 的实时版本就是 3 个邻居 → 3 项；离线 6 邻居 → 6 项。**§8.1 里"复杂度降到 $O(M\lvert R\rvert)$"说的就是这件事。**
 
-- **只比较"自己 vs 当前候选"**：$m_i = \dfrac{\hat p_{\leftarrow i}(y)}{\hat p(y)+\hat p_{\leftarrow i}(y)}$（两两 balance），这是最常用的近似，代价 $O(1)$；
-- 或者直接用 **canonical 与非 canonical 的 $M$ 比**（现有实现与 SIByL 的 temporal 都这么干）。
+具体写法（$|R|=1$，`C` 是含 canonical 的候选总数，即 $M$）：
+
+```
+p̂        = 当前像素对 y 的目标值
+den_j    = p̂ + (C-1)·p̂_{←j}(y)          // 每个邻居算一次
+m_canon  = 1/C + (1/C) · Σ_j [ p̂ / den_j ]
+m_j      = ((C-1)/C) · p̂_{←j}(y) / den_j
+断言：m_canon + Σ_j m_j == 1
+```
+
+**不要用下面这些"折中"**（它们是偏差源，不是优化）：
+
+- ~~$m_i=\hat p_{\leftarrow i}/(\hat p+\hat p_{\leftarrow i})$~~：这不是 Eq 38 的任何一项。对 $|R|=1$、$M>2$，$\sum_j m_j$ 一般 $>1$，加上 $m_c$ 后单位分解被破坏 → 有偏，而且偏差随邻居数变化（与 §8.4 末尾那条"重复计入"警告同源：都是 $\sum_i m_i\neq1$）。
+- ~~"只比较自己 vs 当前候选"~~：同上。GRIS 的 pairwise 之所以叫 pairwise，是因为它把 $M$ **元**平衡拆成 $M-1$ 个**二元**平衡再按 $1/M$ 加权平均——省掉那个平均就不再是 pairwise MIS。
+
+> 什么时候可以省：如果某一步只有 **2 个**候选（典型是时间复用：自己 + 上一帧），那 Eq 38 和 $m=M_{\text{old}}/(M_{\text{cur}}+M_{\text{old}})$ 恰好等价（GRIS §6.2 的 reservoir merge 就是这么定义的），可以直接用后者。
 
 ### 8.3 现有实现的写法与偏差
 
@@ -751,11 +791,13 @@ float wi = mi * p_hat_x_i * pixelData_x_i.reservoir.W;
 | 场景 | 建议权重 | 理由 |
 |---|---|---|
 | DI 的空间复用 | 两两 balance（$O(1)$）或带 $M$ 的 Talbot | 邻居少、$\hat p$ 便宜 |
-| GI/PT 的**空间**复用 | **defensive pairwise（Eq 38）** | GRIS 的选择，canonical 优先 |
+| GI/PT 的**空间**复用 | **defensive pairwise（Eq 38）**，$|R|=1$，$O(M)$ 真算 | GRIS 的选择，canonical 优先；见 §8.2 的写法 |
 | GI/PT 的**时间**复用 | **generalized Talbot（Eq 36）** | 历史候选与当前候选只有一对，$O(1)$ 可得 |
-| 计算不动的阶段 | 先用 $\frac{M_{\text{old}}}{M_{\text{cur}}+M_{\text{old}}}$ 的两两形式 | 现有 temporal 实现即如此，先跑通 |
+| 只有 2 个候选的 merge | $\frac{M_{\text{old}}}{M_{\text{cur}}+M_{\text{old}}}$ | 与 Eq 38 在 2 元情形下等价；**仅限 2 元**，别推广到 $k$ 个邻居 |
 
-> **不要**在空间复用里把同一个邻居样本既当 canonical 又当 reused 计入两次 —— 那是 §附录 D 里 D3 的同类错误，会导致域重叠区过亮。
+> **不要**在空间复用里把同一个邻居样本既当 canonical 又当 reused 计入两次 —— 那是附录 D 里 D3 的同类错误，会导致域重叠区过亮。
+>
+> **也不要**为了"省"把 Eq 38 化简成 $m_i=\hat p_{\leftarrow i}/(\hat p+\hat p_{\leftarrow i})$：那会让 $\sum_i m_i\neq1$，是上面"重复计入"的 **反面**（漏计/多计混杂），同样破坏单位分解，而且偏差随邻居数变化、很难归因。
 
 ---
 
@@ -858,12 +900,14 @@ RTXDI 在 reservoir 里存了 `packedVisibility` + `spatialDistance` + `age` 三
 
 | 项 | 估算 |
 |---|---|
-| GBuffer（速度 1 张 R32G32F + 深度） | 1080p ≈ 16 MB + 8 MB |
+| GBuffer（速度 1 张 **RGBA32F** + 深度 D32） | 1080p ≈ **33 MB + 8 MB**；GI2 实际开 2 张 color（`createGBuffer(true, true, eImgTonemapped)`，[ReSTIR_GI2.cpp:1369](src/renderer/ReSTIRGI2/ReSTIR_GI2.cpp)）→ **≈ 66 MB**，再加一张 RGBA8 postProcess ≈ 8 MB |
 | `PixelData`（per pixel，含 reservoir） | 若 80 B/像素 → 1080p ≈ 166 MB × 2（双缓冲） |
 | PT reservoir（含路径种子） | 若 96 B/像素 → 1080p ≈ 200 MB × 2 |
 | 三角形光别名表 | 几千条 × 64 B ≈ < 1 MB |
 
 **PT 的显存很容易到 800–900 MB（1080p、双缓冲、路径历史较长时）**——这是【推断】，实现时请实测。
+
+> 口径提醒：`Feature.cpp:29` 把所有 color attachment 一律建成 `VK_FORMAT_R32G32B32A32_SFLOAT`（16 B/像素），**没有** R32G32F 这种紧凑格式。所以任何"1 张速度图 ≈ 16 MB @1080p"的估算都要乘 2。真要省，得自己改 `Feature::createGBuffer` 或另建一张 `R32G32_SFLOAT`——那属于跨渲染器的改动，先别碰。
 
 ---
 
@@ -1019,18 +1063,42 @@ enum class ReSTIR_GI_Mode { ePT = 0, eRIS, eRIS_Spatial_Reuse, eRIS_SpatialTempo
 
 1. **`quad.S` 的物理含义**（[ReSTIR_GI.slang:260](src/renderer/ReSTIRGI/shaders/ReSTIR_GI.slang)）：立体角还是面积？影响整个光源采样 pdf 的量纲。用一个 1×1 面光、距离 1 的场景手算校验。
 2. **速度缓冲由谁写**：`eVelocityImage` 在 `ReSTIR_GI.slang:539` 只被读，写入在光栅 GBuffer pass（`createGBuffers.slang:44-61`）。但 `SVGF`/`TAA` 也各自持有 `velocityImage`（`SVGF.cpp:62-64`、`TAA.cpp:68-70`），**需要确认是否存在共享的 velocity 生产者，还是每个 feature 各写一份**。
-3. **`SV_Target0` 的格式**：`createGBuffers` 的 `colorAttachmentCount` 与格式决定 velocity 的精度（`R16G16_SFLOAT` 够用）。
+3. **`SV_Target0` 的格式**：`Feature::createGBuffer` 目前把所有 color attachment 固定成 `R32G32B32A32_SFLOAT`（[Feature.cpp:29](src/feature/Feature.cpp)），想换成 `R16G16_SFLOAT` 得改这个公共函数（会影响所有渲染器）。Velocity 的精度本身够用，瓶颈在格式不可选。
 4. **`|R|` 的取值**：实时版按 GRIS 取 1；若你要做离线多 canonical，MIS 公式要按 $|R|>1$ 的通用形式写。
 5. **PT 的显存占用**：路径历史长度直接决定每像素字节数，实现后实测。
 6. **`PathTracingRenderer` 的 `preRender()` / `updateDataPerFrame()` 约定**：现有一份是空实现（[ReSTIR_GI.cpp:484](src/renderer/ReSTIRGI/ReSTIR_GI.cpp)），新渲染器需要真的填矩阵与帧号。
-7. **`ptContext` 与 `sbtGenerator` 的使用是否必需**：`ReSTIR_GI` 用了 compute + RayQuery，没有走 SBT；如果你要换成 `TraceRay()` + shader binding table，初始化流程要照 `PathTracingRenderer` 补。
+7. **`ptContext` 与 `sbtGenerator` 的使用是否必需**：`ReSTIR_GI` / `ReSTIR_GI2` 用了 compute + RayQuery，没有走 SBT；如果你要换成 `TraceRay()` + shader binding table，初始化流程要照 `PathTracingRenderer` 补。
 
 ---
 
-## 结语：给下一个会话的三句话
+## 结语：给下一个会话的四句话
 
-1. **先修现有 `ReSTIRGI` 的光源硬编码与几何项错误（D1/D2/D5），再谈新算法**——否则你在一个有偏的基线上调参。
-2. **理论抄文档、数据布局抄 SIByL、API 用法抄 `ReSTIRGI`**，三者不要混用来源。
+1. **不要再去修 `src/renderer/ReSTIRGI/`**。那个目录保留为"旧基线 + 缺陷样本"（附录 D 的 D1–D6 就是它的价值）。GI 的正确实现已经在 `src/renderer/ReSTIRGI2/` 里跑通并通过验证，**PT 从 GI2 的骨架出发**，不要从旧 GI 出发。
+2. **理论抄这套文档、数据布局抄 `ReSTIR_GI2Shaderio.h`、API 用法抄 `ReSTIR_GI2.cpp`**，三者不要混用来源。SIByL 只当"这个功能长什么样"的参考，**别抄它的结构体**（它有 S1–S6 若干缺陷）。
 3. **每加一个 pass 就跑一次收敛测试**；ReSTIR 的 bug 几乎都表现为"看起来还行，但收敛到错的地方"。
+4. **判据必须能落到可机读的输出**（dump 列 / 日志里的自检行）。写不出对应读数的判据，等于没写。
+
+---
+
+## 附录 F 修订记录
+
+**2026-12-08 复核**：把本文所有关于本仓库的断言逐条对代码核了一遍。改的是下面 7 处，**其中前 3 处会直接导致写错代码**。
+
+| # | 位置 | 原文 | 已改为 | 依据 |
+|---|---|---|---|---|
+| 1 | §2.6、§3.4 | "Slang 默认 std430，`float3` 后面紧跟 `float` 会被打散，手动补 padding" | 本仓库强制 `GLSLForceScalarLayout=1`，`float3`=12 B、无隐式 padding，**不要补 padding**；用 `static_assert(offsetof)` 钉住 | `Application.cpp:231-234`；`GIReservoir` 的 `float3` 走 0/12/24 且 `sizeof==64`（`ReSTIR_GI2Shaderio.h:76-95`）；`AreaLight` 5×`float3`=60 B 按 `sizeof` 上传（`ReSTIR_GI.cpp:299`） |
+| 2 | §8.2 | "实时渲染里你通常**算不起**这个求和…工程折中：只比较自己 vs 当前候选" | 求和是 **$O(M)$**，必须真算；给出 $|R|=1$ 的可写形式与单位分解断言；明确禁止那个折中 | Eq 38 的复杂度是 $O(M\lvert R\rvert)$（GRIS 正文），$|R|=1$ 时就是 $O(M)$；折中会让 $\sum_i m_i\neq1$ |
+| 3 | §2.5 | "`ReSTIR_GIConstant` 的 `sizeof` **已经超过 256 B**，尾部被静默截断" | 按字段累加**恰好 256 B**，当前没有截断；但"卡满"很危险，必须加 `static_assert(sizeof<=256)`；GI2 是 136 B，还有 ~120 B 余量 | 24+8+8+192+16+8=256；`REsTIR_GI.cpp:160` 的 `.size=256`；`ReSTIR_GI2Shaderio.h:391-392` |
+| 4 | §10.3 | "GBuffer（速度 1 张 `R32G32F` + 深度）1080p ≈ 16 MB" | 所有 color attachment 都是 `RGBA32F` → 单张 ≈ 33 MB；GI2 实际开 2 张 ≈ 66 MB | `Feature.cpp:29`、`ReSTIR_GI2.cpp:1369` |
+| 5 | §2.2 | `:30 / :47 / :67` | `enum :19`、`RendererTypeMap :39`、`switch :62`，并注明 `ReSTIR_PT` 名字未被占用 | `Renderer.cpp` 实测 |
+| 6 | §5.2 | 把 $\cos/r^2$ 说成"隐式的移位 Jacobian" | 那是面积↔立体角的测度换算，不是移位 Jacobian；与 §7.1 统一 | 概念性错误，与 §7.1 自相矛盾 |
+| 7 | §7.2 | SIByL `GIResamplingFunctions.hlsli:209-227` | `:196-228` | 函数定义从 :196 起（`:205` 的 `saturate` 是原文就有的） |
+
+**顺带确认、不必再查的**（逐条对过代码）：
+
+- 附录 D 的 **D1–D6** 现象与行号全部成立（9×9 硬编码光源、MIS 几何项用 `pixelData_cur.hitPos`、`M=0` 丢弃自身样本、`M_sum` 重复计数、无深度/法线检验、`1/(frameIndex+1)` 双重累加）。
+- SIByL 的 **S1–S6** 成立；`RTXDI_FinalizeResampling` 在 `Engine/Shaders` 下确实没有定义，只被未注释地调用（`restir_di.glsl:1092`）。
+- `LIGHT_COUNT == 2`、DI 24 B / GI 32 B packed、push constant 256、`.spv` mtime 缓存机制、`pathTracingCommon.slang` 的几个行号（131/206/268/834/1029/1400）、`REsTIR_GI.slang:260` 的 `p_nee`、`ReSTIR_GI.slang:458-491` 的 Talbot 写法——全部对得上。
+- 唯一要注意的是 `.spv`：本仓库**现行**渲染器（含 GI2/PT）走的是 `compileSlangShader(path, {})` 这个重载（`Shader.cpp:8-32`），**每次从源码编译、不读不写 `.spv`**；带 mtime 缓存的重载（`Shader.cpp:33-70`）目前没有调用点。所以"改 shader 没效果先删 `.spv`"对这两个渲染器不适用（详见实施手册的修订记录）。
 
 

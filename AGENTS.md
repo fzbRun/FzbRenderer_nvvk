@@ -70,16 +70,18 @@ exe 通过编译期宏 `TARGET_EXE_TO_SOURCE_DIRECTORY` 回到**源码目录**�
 3. `rendererInfo.xml` 里加 `<renderer type="<Name>">` 分支解析参数
 4. CMake 不用改
 
-`RendererTypeMap` 的字符串就是 xml 里 `type` 的合法取值（`Forward` `Deferred` `PathTracing` `PathTracing_soft` `VXPG` `LPV` `VRPG` `VRPG2` `PathTracing_KPCNNDenoising` `ReSTIR_GI` `StochasticLightcuts` `NeuralTextureCompression` `Mesh` `ZhiHuCode`）。
+`RendererTypeMap` 的字符串就是 xml 里 `type` 的合法取值（`Forward` `Deferred` `PathTracing` `PathTracing_soft` `VXPG` `LPV` `VRPG` `VRPG2` `PathTracing_KPCNNDenoising` `ReSTIR_GI` `ReSTIR_GI2` `StochasticLightcuts` `NeuralTextureCompression` `Mesh` `ZhiHuCode`）。
 
 ## Shader 管线（最容易踩的坑）
 
-- **运行时编译**：`src/common/Shader/Shader.cpp` 用 `Application::slangCompiler.compileFile()` 从源码编译，结果缓存成同名 `.spv`（挨着 `.slang`）。
-- 缓存以 **mtime 比较**失效：`.spv` 比 `.slang` 新就直接用缓存。
-  → **改完 shader 没效果 / 行为还是旧的：先删掉对应 `.spv` 再跑。**
-- 编译失败只 `LOGE` 打日志、不中断；程序会继续跑（可能用旧 spv 或空 module）。查问题时**必须看日志里的 `[SlangCompile]` 与 `Error compiling` 行**。
-- C++ 与 Slang 共享结构体：`src/common/Shader/shaderio.h`、`shaderStructType.h` 以及各渲染器的 `*Shaderio.h`（如 `src/renderer/VRPG2/VRPG2Shaderio.h`）。
-  **加字段必须两边同时改**，并注意 std430 / vec3 对齐。
+- **运行时编译**：`src/common/Shader/Shader.cpp` 有**两个**重载，行为不同：
+  - `compileSlangShader(path, std::span<const uint32_t>)`（`Shader.cpp:8-32`）——直接编译源码，**不读不写 `.spv`**。**现行渲染器（含 ReSTIRGI2）都走这个**。
+  - `compileSlangShader(path&, std::vector<uint32_t>&)`（`Shader.cpp:33-70`）——有 `.spv` 缓存，按 mtime 失效。目前**没有调用点**。
+  → **改完 shader 没效果：先看 stderr 里的 `[SlangCompile] <路径>` 与 `Error compiling`**；只有当某渲染器显式用了带缓存的重载时才需要删 `.spv`。
+- 编译失败只 `LOGE` 打日志、不中断；程序会继续跑（用的是**空 module**，表现是黑图/花屏，不是崩溃）。`[SlangCompile]` 与 `Error compiling` 走 **stderr**，**不在** `log_*.txt` 里——排查时请把 stderr 重定向到文件。
+- C++ 与 Slang 共享结构体：`src/common/Shader/shaderio.h`、`shaderStructType.h` 以及各渲染器的 `*Shaderio.h`（如 `src/renderer/ReSTIRGI2/ReSTIR_GI2Shaderio.h`）。
+  **加字段必须两边同时改**。对齐是**标量布局**：`src/common/Application/Application.cpp:231-234` 强制了 `GLSLForceScalarLayout = 1`，所以 `float3` = **12 B / 4 B 对齐**，**不是** std430 的 16 B。
+  → **不要按 std430 手动补 padding**（补出来的字节 Slang 侧不存在，偏移会分叉）；新结构体用 `static_assert(offsetof(...))` 逐字段钉住，范本见 `ReSTIR_GI2Shaderio.h` 的 30 余行断言。
 - `src/common/Shader/nvvk/spv/*.slang.h` 是构建产物（`sky_simple`、`tonemapper`），**不要手改**。
 
 ## 编码坑（重要）
@@ -112,7 +114,7 @@ exe 通过编译期宏 `TARGET_EXE_TO_SOURCE_DIRECTORY` 回到**源码目录**�
 
 - `code-review` —— 只读审查。用户说"检查/审查/有没有 bug"时走这个，**不要直接通读全仓库**。产出：带证据的问题清单。
 - `code-change` —— 实现/修复。先定契约（改什么、怎么算改完、不碰什么），再最小改动 + 构建 + 验证。
-- `renderer-debug` —— 症状驱动定位。先排除假因（`.spv` 缓存、shader 静默失败、xml 未生效），再二分。
+- `renderer-debug` —— 症状驱动定位。先排除假因（shader 没重编、编译静默失败、xml 未生效、改错渲染器），再二分。
 
 三者如何串联、一次会话该给哪些信息，见 `docs/ai-workflow.md`。
 

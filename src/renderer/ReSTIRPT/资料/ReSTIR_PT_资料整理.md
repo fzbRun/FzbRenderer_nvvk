@@ -927,6 +927,8 @@ $$p_Y(Y)=\frac{p_X(X)}{\lvert T'(X)\rvert},\qquad W_Y=W_X\,\lvert T'(X)\rvert$$
 > 所以 Eq. 53 与 Eq. 54 看上去像互为倒数，**实际是「立体角 ↔ PSS」的换算**；「互为倒数」只适用于**同一参数化下的互逆移位**（规则一）。把 Eq. 54 当成 Eq. 53 的倒数，就会在 PSS 下多乘/少乘一次 $p_\omega$，后果**不是噪声，而是系统性的亮暗梯度**（在重连段长度/角度变化剧烈处最明显）。
 >
 > 物理自检方法：取 $x_2$ 处一小块面积 $\mathrm{d}A$，它在 $x_1^q$ 处张开 $\mathrm{d}\omega_q=\lvert\cos\phi_2^q\rvert\mathrm{d}A/\lVert x_1^q-x_2^q\rVert^2$，在 $x_1^r$ 处张开 $\mathrm{d}\omega_r=\lvert\cos\phi_2^r\rvert\mathrm{d}A/\lVert x_1^r-x_2^q\rVert^2$，两者相除即得你该用的比值——**用这个办法确认你的约定，不要靠记公式**。
+>
+> **但这个自检式里的 $\lvert\cos\rvert$ 只用来"比大小"**：真正写进估计器时，余弦**必须带符号**，$\cos\le0$ 直接判 shift 失败、$w=0$。照抄带绝对值的式子会让背面连接被当成合法样本 → **漏光**。口诀是「行列式取绝对值，余弦不取」，详见《移位映射与雅可比行列式》§4.6。
 
 ### 6.3 复用合法性的三个条件
 
@@ -1957,7 +1959,9 @@ $$\left\lvert\frac{\partial\bar u^{y}_{k}}{\partial\bar u^{x}_{k}}\right\rvert=\
 
 $$\left\lvert\frac{\partial T}{\partial\bar u}\right\rvert=\frac{p^y_{k-1}\,G^y_k\,p^y_k}{p^x_{k-1}\,G^x_k\,p^x_k},\qquad G^{\bullet}_k=\frac{\lvert\cos\theta^{\bullet}_k\rvert}{\lVert\mathbf{x}_k-\mathbf{x}^{\bullet}_{k-1}\rVert^2}$$
 
-> ⚠️ **待确认（低风险，但请二次核对）**：这一段在 `doc04` 的 pdftotext 抽取里**严重错行**（用关键字在 `doc04.txt` 里搜不到可用文本），本手册的写法来自对 **Course Notes p.32–33 页图**的两次独立核读（Eq 6.16 与 GRIS Eq. 52–54 均按 300 dpi 放大核对）。若你要对这段写代码，**请打开原 PDF 的 p.32–33（PDF 物理页 39–40）对照页图**，不要相信任何文本抽取结果。
+> ✅ **已与文本对读核对（2026-12-08）**：这一段在 `doc04` 的抽取文本里**是完整的**，Eq 6.15 在 `doc04.txt:3179`、6.16 在 `:3201`、6.17 在 `:3266`、6.18 在 `:3281`，与本手册的写法**逐项一致**（含"$\mathbf{x}_k=\mathbf{y}_k$ 是光顶点时丢掉第二项"那句）。之前"抽取严重错行、搜不到可用文本"的判断是因为用错了关键字（这几页含大量公式，抽出来是纯符号）。
+>
+> 仍然建议对这段写代码时**不要只看公式**：Eq 6.17/6.18 的分子分母各是"新/旧接收点"的量，`doc04` 的抽取把上下标打散，直接读容易把 $y$ 与 $x$ 对调。核对办法见《移位映射》§9.1 的"互逆积必须为 1"。
 
 ### 9.8 MIS 权重选择
 
@@ -2434,7 +2438,7 @@ $$\text{MIS weight of the current sample}=\frac{c_{cur}\hat p_{cur}(X_{cur})}{c_
 **【推断】** 建议先用「正确但大」的版本，跑通再压缩。依据 GRIS Alg. 1（88 B）与 Course Notes Alg. 6 的字段集：
 
 ```cpp
-// ReSTIRPTShaderio.h —— 建议初版（约 96 B，std430，含 padding）
+// ReSTIRPTShaderio.h —— 建议初版（92 B 字段 + 4 B 尾部补齐 = 96 B；本仓库是标量布局，见下）
 struct ReservoirPT {
     float  M;                 // confidence weight（沿用 GRIS/Alg.1 的命名，注释写明不是样本数）
     float  W;                 // unbiased contribution weight
@@ -2448,15 +2452,16 @@ struct ReservoirPT {
     float3 rcWi;              // 指向 base path 下一顶点的方向
     float3 rcRadiance;        // 来自下一顶点的入射辐亮度
     float4 rcCachedValues;    // x: |cosθ^x|, y: |cosθ^y|, z: 光源采样 PDF, w: J
-    uint   _pad;              // 对齐到 16 B
+    uint   _pad;              // 补齐到 8 B 的倍数
 };
 ```
 
-对齐要点（AGENTS.md 已警告过 std430 的 vec3 坑）：
+**对齐：本仓库不是 std430。** `src/common/Application/Application.cpp:231-234` 给 Slang 编译器强制加了 `GLSLForceScalarLayout = 1`，所以：
 
-- `vec3` 在 std430 里按 16 B 对齐，**不要**把它放在两个 float 之间凑「省 4 字节」；
-- 把标量集中到前部、`float3/float4` 集中在后部，可以避免隐式 padding；
-- `float2` 后接 `float3` 会各占 8/16 B，实际每段都可能留空洞——**写完结构体在 C++ 侧 `static_assert(sizeof(...) == N)`**。
+- `float3` 就是 **12 B、4 B 对齐**，**没有** std430 的 16 B 对齐；`float2` 是 8 B、4 B 对齐。上面那个结构体按字段顺序就是 92 B，没有隐式空洞。
+- **不要**为了"满足 std430"手动补 padding。补出来的字节 Slang 侧不存在，会导致 C++ 与 Slang 的偏移表分叉——症状是"参数怎么调都没反应"或"画面随机错位"，极难查。
+- 真正该做的是：shader 侧沿用现有的 `ScalarDataLayout` 写法，C++ 侧用 **`static_assert(offsetof(...) == N)` 逐字段钉死**。本仓库 `ReSTIR_GI2Shaderio.h:335-419` 有 30 多行这样的断言，照抄那个格式。
+- `AGENTS.md` 里"注意 std430 / vec3 对齐"这句话与现行编译选项不符，按本节为准（那里是上一轮遗留的说法）。
 
 **路径历史上限**：资料里**没有**给。**【推断】** 建议把 max path length 作为**采样参数**（path tracer 的 depth 上限，实时 5–11，见 GRIS Fig. 15 的 max length 列），**不要**在 reservoir 里存长度以外的历史。理由：hybrid shift 的设计目标就是「只存一个重连顶点 + 种子」，见 §9.2。
 
@@ -2627,7 +2632,7 @@ struct ReservoirPT {
 | Eq. 46–47 | 亮度复用式；显式均值式 | 离线估计 | p.12 |
 | Eq. 48 | $T(\{\mathbf{x}_0,\dots\})=[\mathbf{y}_0,\dots]$ | 通用移位映射 | p.12 |
 | Eq. 49–51 | 策略分解 / lobe 扩展路径空间 / 扩展积分 | §7.6（shift 设计，lobe 扩展） | p.14 |
-| Eq. 52 | $\lvert\frac{\partial\omega_i^y}{\partial\omega_i^x}\rvert=\lvert\frac{\cos\theta_2^y}{\cos\theta_2^x}\rvert\frac{\lVert\mathbf{x}_{i+1}-\mathbf{x}_i\rVert^2}{\lVert\mathbf{x}_{i+1}-\mathbf{y}_i\rVert^2}$ | **重连（立体角）Jacobian** | p.15 |
+| Eq. 52 | $\frac{\partial\omega_i^y}{\partial\omega_i^x}=\frac{\cos\theta_2^y}{\cos\theta_2^x}\frac{\lVert\mathbf{x}_{i+1}-\mathbf{x}_i\rVert^2}{\lVert\mathbf{x}_{i+1}-\mathbf{y}_i\rVert^2}$（**余弦不带绝对值**，见 §6.2 与《移位映射》§4.6） | **重连（立体角）Jacobian** | p.15 |
 | Eq. 53 | $\lvert\frac{\partial\omega_i^y}{\partial\omega_i^x}\rvert=\frac{p_{\omega_i^x}(\mathbf{x}_{i+1})}{p_{\omega_i^y}(\mathbf{y}_{i+1})}$ | replay（立体角）Jacobian | p.15 |
 | Eq. 54 | $\lvert\frac{\partial\bar u_i^y}{\partial\bar u_i^x}\rvert=\frac{p_{\omega_i^y}(\mathbf{y}_{i+1})}{p_{\omega_i^x}(\mathbf{x}_{i+1})}\lvert\frac{\partial\omega_i^y}{\partial\omega_i^x}\rvert$ | **PSS 下 replay Jacobian** | p.15 |
 | Eq. 55–61 | Thm A.1 / A.2 | 附录 A | p.22–23 |
@@ -2967,3 +2972,24 @@ struct ReservoirPT {
 | I8 | 「超长路径的裁剪」应作为采样参数而非 reservoir 字段 | 由「每像素常数存储」推出 |
 | I9 | ReSTIR PT 的 G-buffer 通道清单 | GRIS 未给清单，按 Alg. 1 反推 |
 | I10 | 「clamp $W$」的取舍 | 资料无任何 $W$ 上限建议 |
+
+---
+
+## 附录 G 修订记录
+
+**2026-12-08 全量复核**：把本文所有公式、参数、页码与 13 份资料重新对读了一遍（文本取自 `build/logs/restirpt_digest/doc01–doc13.txt`，逐条回原文行号）。结论：**公式层面没有抄错**（Eq 7/13/15/17/18/19–22/35/36/37/38/39/52/53/54、Def 4.2/5.2、Course Notes Eq 5.2/5.9/6.6–6.18 与 ReSTIR GI Eq 11 全部一致），改的是下面三处表述：
+
+| # | 位置 | 原文 | 已改为 | 为什么 |
+|---|---|---|---|---|
+| 1 | §6.2 自检式、附录 B 的 Eq. 52 | 余弦上加了绝对值 | 自检式保留 $\lvert\cos\rvert$ 但注明"只用于比大小"；附录 B 的 Eq. 52 去掉余弦的绝对值 | 原文（`doc01` Eq. 52 / `doc04` Eq. 6.15）都**没有**余弦绝对值；带 abs 会把背面连接当合法样本 → 漏光。本仓库 `ReSTIR_GI2_common.slang:305` 用带符号余弦并拒绝 $\cos\le0$ |
+| 2 | §9.7 末尾 | "doc04 抽取严重错行，搜不到可用文本，请对照 PDF 页图（待确认）" | 改为"已与文本对读核对"，并给出 `doc04.txt:3179/3201/3266/3281` 四个位置 | 抽取其实是完整的，之前的判断是关键字选错。Eq 6.15–6.18 与本手册逐项一致 |
+| 3 | §12.1 | "std430，含 padding""`vec3` 按 16 B 对齐""手动补 padding" | 改为"本仓库强制 `GLSLForceScalarLayout=1`（`Application.cpp:231-234`），`float3` = 12 B / 4 B 对齐，**不要补 padding**，用 `static_assert(offsetof)` 钉住" | 按 std430 补出来的 padding 在 Slang 侧不存在，C++/Slang 偏移会分叉。`ReSTIR_GI2Shaderio.h:335-419` 的 30 余行 `static_assert` 是现成范式 |
+
+**顺带确认、不必再怀疑的**（复核时逐条查过，省得下一个会话重复劳动）：
+
+- Eq 36/37/38 三项与 `doc01.txt:1456-1536` 逐字符一致；两式的单位分解 $\sum_im_i=1$ 我独立验过。
+- 补充材料的 $\kappa$ 参数化（S.13/S.14/S.19/S.22/S.23）与 `doc02.txt:371-425` 一致：原文确实先定义 $\kappa=\sum_{i\notin R}\beta_i/\alpha_i=(M-\lvert R\rvert)\beta/\alpha$，再在 $\alpha=M/\lvert R\rvert-1$ 下由"等界"解出 $\kappa=(M-\lvert R\rvert)/M$，两步之间 $\beta\neq1$。$\S8.5$ 的写法是忠实的。
+- 实时/离线参数、阈值（GGX 0.2、距离 1%–5%）、88 B、Fig 6 的 5/12 ms、6–7×、24%–75%、16%，全部在原文（`doc01.txt:2371-2393`、`:2419`、`:2437-2439`、`:2483`、`:3303-3360`）。
+- 目录错位警告正确：`doc12`=ReSTIR 2020（`doc12.txt:1`）、`doc13`=ReSTIR GI 2021（`doc13.txt:7`）。
+- GRIS 节号正确：§4 `:618`、§5★ `:1173`、§6 `:1748`、§7 `:1964`、§8 `:2237`、8.2 `Reservoir Storage` `:2417`。
+- 附录 C 抽样命中：Bistro 1.0079/0.3276/0.2999、Zeroday 0.5332/0.5765、Fig 12 的 0.316@51.7 / 0.297@38.7。
