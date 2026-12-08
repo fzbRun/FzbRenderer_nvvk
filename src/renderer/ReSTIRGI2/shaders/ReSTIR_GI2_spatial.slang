@@ -218,6 +218,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // (J* <= 0, neighbour cosine <= 0, degenerate neighbour -> Y_c distance, non finite quotient).  A
     // rejected term is 0 in the step ③ sum, i.e. "no pulled back target", never a skip.
     int rejCanonical     = 0;
+    int rejCanonicalOccluded = 0;   // statistics only: step ② rejected by visibility alone
 
     for (int i = 0; i < neighborCount; ++i) {
         const uint offsetIndex = (offsetStart + uint(i)) % uint(ReSTIR_GI2_NeighborOffsetCount);
@@ -329,8 +330,16 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                 const float  distSqCanon = dot(toCanonical, toCanonical);
                 if (distSqCanon > 1e-8f) {
                     const float3 wiCanon = toCanonical / sqrt(distSqCanon);
-                    const float  cosAtNeighbor = dot(neighbor.hitNormalMat.xyz, wiCanon);
-                    if (cosAtNeighbor > 0.0f) {
+                    const float cosAtNeighbor = dot(neighbor.hitNormalMat.xyz, wiCanon);
+                    // Round 2 must gate on visibility as well (GRIS "On Visibility"): an occluded
+                    // shift would still keep a positive p_hat_j(T_j^-1(Y_c)), so this candidate
+                    // subtracts its share from m_c while its own w_j is 0 (the `visible` gate of
+                    // round 1) -- the pixel silently loses that share, i.e. it goes darker exactly
+                    // where x1j -> x2c is blocked (creases / contact edges / penumbra).
+                    // Same switch as round 1, so <spatialVisibility value="0"/> still reproduces
+                    // the old (biased) numbers for an A/B.
+                    const bool canonicalVisible = (pushConst.spatialVisibility == 0) || visibleToSample(neighborHitPos, canonicalPos);
+                    if (cosAtNeighbor > 0.0f && canonicalVisible) {
                         // The neighbour's receiver material, rebuilt from its own G-buffer material
                         // index and its own UVs -- the same construction as materialCur above for this
                         // pixel (a separate compute entry point has no CallablePayload to reuse).
@@ -357,8 +366,11 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                         if (isfinite(pLeftCanon) && pLeftCanon > 0.0f)
                             candidate.pHatLeftCanon = pLeftCanon;
                         else
-                            ++rejCanonical;   // non finite / non positive quotient
-                    } else ++rejCanonical;      // neighbour receiver cosine <= 0
+                            ++rejCanonical; // non finite / non positive quotient
+                    } else {                     // cosine <= 0, or the x1j -> x2c segment is occluded
+                        ++rejCanonical;
+                        if (cosAtNeighbor > 0.0f) ++rejCanonicalOccluded;   // cosine passed => it was V
+                    }
                 } else ++rejCanonical;          // degenerate neighbour receiver -> Y_c distance
             } else ++rejCanonical;              // J* rejected (back side / degenerate / non finite)
         }
@@ -548,7 +560,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         debugPixel.pLeftCanon = float4(candPLeftCanon[0], candPLeftCanon[1], candPLeftCanon[2],
                                        candPLeftCanon[0] + candPLeftCanon[1] + candPLeftCanon[2]);
         debugPixel.jacobianCanon = float4(candJacobianCanon[0], candJacobianCanon[1], candJacobianCanon[2], 0.0f);
-        debugPixel.canonMis = float4(misSumAtYc, canonicalEarlyOut ? 1.0f : 0.0f, float(rejCanonical), 0.0f);
+        debugPixel.canonMis = float4(misSumAtYc, canonicalEarlyOut ? 1.0f : 0.0f, float(rejCanonical),
+                                     float(rejCanonicalOccluded));
         debugPixel.wCanonical = canonicalWeightSum;
         debugPixel.sumWj = sumWj;
         // H test (dump only, never read back into a weight): the canonical's pHat before the merge.

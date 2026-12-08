@@ -213,13 +213,15 @@ struct DebugPixel_ReSTIR_GI2 {
 	//   jacobianCanon.xyz = J* of the same shift (a different Jacobian than candA[i].y = J_j)
 	float4 pLeftCanon;           // 224
 	float4 jacobianCanon;        // 240
-	// canonMis = (misSumAtYc, canonicalSkipped, rejectedCanonicalTerms, 0):
+	// canonMis = (misSumAtYc, canonicalSkipped, rejectedCanonicalTerms, rejectedByVisibilityOnly):
 	//   x = sum_j ((C-1)/C) * p_hat_{<-j}(Y_c) / (p_hat(Y_c) + (C-1) * p_hat_{<-j}(Y_c)), i.e. the
 	//       step ③ sum that m_c = clamp(1 - that, 0, 1) is built from,
 	//   y = 1 iff the p_hat(Y_c) == 0 early out (step ④) fired, in which case m_c = 1/C and no term
 	//       was evaluated,
 	//   z = number of candidates whose canonical term was rejected (J* <= 0, neighbour cosine <= 0,
 	//       degenerate neighbour -> Y_c distance, or a non finite quotient); those terms are 0.
+	//   w = the subset of z rejected by *visibility alone* (cosine and J* were fine, the
+	//       x1j -> x2c segment is blocked); tells occlusion rejections from geometric ones.
 	float4 canonMis;             // 256
 };
 CHECK_STRUCT_ALIGNMENT(DebugPixel_ReSTIR_GI2)
