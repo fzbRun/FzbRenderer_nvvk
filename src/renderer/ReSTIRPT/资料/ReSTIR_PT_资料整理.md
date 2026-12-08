@@ -2171,6 +2171,15 @@ $$m_i(x)=\frac{\hat p_i(x)}{\frac{1}{M}\hat p_i(x)+\hat p_c(x)/(M-1)}\ (i\neq c)
 
 带 confidence 与 shift 的形式（Eq 7.7/7.8）用 $c_i$ 替代 $M$、用 $\hat p_{\leftarrow i}$ 替代 $\hat p_i$。
 
+> **落地注意（本仓库 2026-12-08 实测，最易错的一处）**：上面所有 $m_i(y)$、$m_c(y)$ 的自变量是
+> **同一个 $y$**。但按 Eq 7 的 $w_i=m_i(T_i(X_i))\,\hat p(T_i(X_i))\,W_i\,|\partial T_i/\partial X_i|$，
+> 序列实现里每个候选只在自己的样本 $Y_i$ 上求值，所以第一遍只拿到 $m_i(Y_i)$；$m_c$ 要的是 $m_c(Y_c)$，
+> 必须把每个邻居的 $\hat p_{\leftarrow j}(Y_c)=\hat p_j(T_j^{-1}(Y_c))/|J_j^{*}|$ **另算一遍**（仍是 $O(M)$，
+> 用邻居的接收点 + canonical 的辐射亮度，$J_j^{*}$ 在 canonical 的样本点上求）。
+> 若图省事用 $1-\sum_j m_j(Y_j)$ 当 $m_c$，Eq 7.2 的 $\sum_i m_i=1$ 在被混用后失效：无效邻居的那一份
+> 被 canonical 吞掉，偏差 $\propto(1-F_C)\,k^2/(k+1)^2$——本仓库实测 k=1/2/3 = **+23.7/+42.5/+53.9%**，
+> 改成"同一 $y$"后降到 **≤0.15%**。
+
 **实现差异（Course S7 p.18，很适合直接抄）**：
 
 ```text
