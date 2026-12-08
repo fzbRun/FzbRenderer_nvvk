@@ -73,9 +73,10 @@
 //   [4i + 1] = (rejJacobian, rejCosOrDistance, rejVisibility, rejEnvironment)
 //   [4i + 2] = (misWeightCur, zeroWeightCandidates, selectedNeighbour, mergedCount)
 //   [4i + 3] = (C_valid, C_used / C_valid, validCandidateCount, nearSpecularGuarded)
-// sumMSurviving = m_self + sum of the m_j of the candidates that were evaluated successfully; by
-// construction it is 1 - (clamp on m_c) + (float rounding), so a value < 1 on high-rejection pixels is
-// exactly the "the MIS denominator counted a candidate that then contributed nothing" signature.
+// sumMSurviving = m_c(Y_c) + sum of the m_j of the candidates that were evaluated successfully.  The
+// two halves are evaluated on *different* samples now (the canonical branch on Y_c, the m_j on their
+// own Y_j), so this sum is no longer ~1 by construction: sum_i m_i(y) = 1 holds at one and the same y
+// only.  It is kept as a distribution readout, not as a self check.
 // rejectedAfterMIS counts the candidates that failed the validity chain (shift Jacobian / receiver
 // cosine or degenerate distance / visibility ray / environment sample); zeroWeightCandidates counts
 // every candidate with m_j == 0, including those whose radiance is 0 (a legal zero target, not a

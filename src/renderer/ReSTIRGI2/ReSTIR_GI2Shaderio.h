@@ -129,8 +129,10 @@ CHECK_STRUCT_ALIGNMENT(PixelData_ReSTIR_GI2)
 
 // SPEC appendix A2: per pixel debug readback (text dump, never a PNG).  It was 64 B / 17 columns;
 // the bucketing columns grow it to 80 B / 20 columns, the Phase E per-candidate columns to
-// 160 B / 40 columns and the Step 2 attribution columns to 192 B / 46 columns (the first 17, the next
-// 3 and the next 40 are byte for byte what they always were).
+// 160 B / 40 columns, the Step 2 attribution columns to 192 B / 46 columns and the anchor / canonical
+// pHat columns to 224 B / 50 columns (the first 17, the next 3 and the next 40 are byte for byte what
+// they always were).  The canonical MIS columns (step ② + ③ of the spatial pass) append 48 B / 10
+// columns at the end, so every earlier column keeps its index.
 // The first four floats are the M1 layout (unchanged, so existing dump parsers keep working); the
 // next four M2 floats are the temporal MIS self check, the next three are the SPEC 3.6 linear HDR
 // color (the shaded estimate *before* the tonemapper, which is what the energy bias test needs:
@@ -149,9 +151,14 @@ struct DebugPixel_ReSTIR_GI2 {
 	                        //     HDR radiance of *this* frame, written by shadeMain before accumulate
 	// M3 spatial merge self check (all written by spatialMain; a pixel without a canonical
 	// candidate keeps the pass through values, i.e. m_c = 1, C = 1, sum m_j = 0).
-	float misWeightSpatial;    // 44  m_c = 1 - sum_j m_j of the defensive pairwise merge
+	// The two sums below are evaluated on *different* samples and therefore no longer add up to 1:
+	//   misWeightSpatial = m_c(Y_c), Eq 38 branch (2), every term on the canonical sample (the fix);
+	//   spatialMisSum    = sum_j m_j(Y_j), the first round, every term on the candidate's own sample.
+	// Sum_i m_i(y) = 1 is an identity at one and the same y only, so a dumped
+	// misWeightSpatial + spatialMisSum != 1 is the expected state, not an error.
+	float misWeightSpatial;    // 44  m_c(Y_c) of the defensive pairwise merge (Eq 38 (2))
 	float spatialCandidates;   // 48  C = 1 + k, the *candidate count* (never a confidence, SPEC 4.3(2))
-	float spatialMisSum;       // 52  sum_j m_j  (so misWeightSpatial + spatialMisSum must be 1)
+	float spatialMisSum;       // 52  sum_j m_j(Y_j), kept as the same-y contrast term
 	float weightSum;           // 56  final sum_i w_i; W * pHat == weightSum exactly (SPEC 1 / 3.1)
 	// M4 follow-up: why shiftJacobian() rejected the temporal shift, i.e. the per cause breakdown of
 	// "J_t <= 0".  0 = no rejection (J_t is a valid ratio, or the identity early out fired),
@@ -198,6 +205,22 @@ struct DebugPixel_ReSTIR_GI2 {
 	// spatial merge, so an offline check can condition on "the canonical can produce y"
 	// (pHatCanonical > 0).  x = pHatCanonical, yzw = 0.
 	float4 canonical;            // 208
+	// Step ② + ③ (canonical MIS, dump only, never read back into a weight): the second evaluation of
+	// the spatial pass, i.e. neighbour j's target pulled back to and evaluated *at the canonical
+	// sample* Y_c.  Slot i (< 3) is the same candidate slot as candA / candB.
+	//   pLeftCanon.xyz    = p_hat_j(T_j^{-1}(Y_c)) / J*  of slots 0/1/2
+	//   pLeftCanon.w      = sum over the dumped slots (not over every merged candidate when k > 3)
+	//   jacobianCanon.xyz = J* of the same shift (a different Jacobian than candA[i].y = J_j)
+	float4 pLeftCanon;           // 224
+	float4 jacobianCanon;        // 240
+	// canonMis = (misSumAtYc, canonicalSkipped, rejectedCanonicalTerms, 0):
+	//   x = sum_j ((C-1)/C) * p_hat_{<-j}(Y_c) / (p_hat(Y_c) + (C-1) * p_hat_{<-j}(Y_c)), i.e. the
+	//       step ③ sum that m_c = clamp(1 - that, 0, 1) is built from,
+	//   y = 1 iff the p_hat(Y_c) == 0 early out (step ④) fired, in which case m_c = 1/C and no term
+	//       was evaluated,
+	//   z = number of candidates whose canonical term was rejected (J* <= 0, neighbour cosine <= 0,
+	//       degenerate neighbour -> Y_c distance, or a non finite quotient); those terms are 0.
+	float4 canonMis;             // 256
 };
 CHECK_STRUCT_ALIGNMENT(DebugPixel_ReSTIR_GI2)
 
@@ -361,7 +384,7 @@ static_assert(offsetof(PixelData_ReSTIR_GI2, accum) == 144, "PixelData.accum");
 static_assert(offsetof(PixelData_ReSTIR_GI2, sampleCount) == 156, "PixelData.sampleCount");
 static_assert(offsetof(PixelData_ReSTIR_GI2, texCoords) == 160, "PixelData.texCoords");
 
-static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 224, "DebugPixel_ReSTIR_GI2 sizeof changed");
+static_assert(sizeof(DebugPixel_ReSTIR_GI2) == 272, "DebugPixel_ReSTIR_GI2 sizeof changed");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, p_source) == 4, "DebugPixel.p_source");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, M) == 8, "DebugPixel.M");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, pHat) == 12, "DebugPixel.pHat");
@@ -387,6 +410,9 @@ static_assert(offsetof(DebugPixel_ReSTIR_GI2, candPsrc) == 160, "DebugPixel.cand
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, candM) == 176, "DebugPixel.candM");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, hitPosX1) == 192, "DebugPixel.hitPosX1");
 static_assert(offsetof(DebugPixel_ReSTIR_GI2, canonical) == 208, "DebugPixel.canonical");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, pLeftCanon) == 224, "DebugPixel.pLeftCanon");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, jacobianCanon) == 240, "DebugPixel.jacobianCanon");
+static_assert(offsetof(DebugPixel_ReSTIR_GI2, canonMis) == 256, "DebugPixel.canonMis");
 
 static_assert(sizeof(CreateGBufferPushConstant_ReSTIR_GI2) == 144, "GBuffer push constant sizeof changed");
 static_assert(offsetof(CreateGBufferPushConstant_ReSTIR_GI2, tansfromMatrix_lastFrame) == 64, "GBuffer pc.tansfromMatrix_lastFrame");

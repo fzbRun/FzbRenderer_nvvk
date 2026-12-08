@@ -1,0 +1,62 @@
+<scene>
+	<!-- 解析标定构型：一块 1x1 发光板 + 一块 2x2 漫反射接收面（albedo = 1），发光板 radiance L = 100。
+	     注意：**不是同轴**——发光板占 x∈[-1,0]、y∈[0,1]（z=1），接收面占 x∈[0,2]、y∈[0,2]（z=0），
+	     两者只共边 x=0。旧注释里的 F = 0.0598572 / E = 5.98572 / 1.90519 都是错的：那是
+	     「0.5x0.5 矩形、角点正上方」的形状因子，且漏了 x4 象限、末尾又多除了一次 pi。
+	     正确做法：从 log 的 light[0] pos/edge1/edge2 与 dump 的 hitPos **实测**几何，代入
+	     矩形-微元形式因子 F，期望像素值 = albedo * L_e * F（F = 投影立体角 / pi）。
+	     在可见接收面上 100*F ∈ [0.592, 17.982]；4096 帧无偏锚点实测 / 闭式解 = 0.998（-0.2%）。
+	     详见 build/logs/restir_gi2/VERIFY_anchor.md。 -->
+	<sensor type="perspective">
+		<fov value="60"/>
+		<transform type = "lookAt">
+			<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+			<eye value = "1.5, 0.0, 2.5" />
+			<center value = "0, 0.0, 0.0" />
+			<up value = "0.0, 1.0, 0.0" />
+		</transform>
+	</sensor>
+	<bsdfs>
+		<bsdf type="roughConductor" id="ReceiverBSDF">
+			<albedo value="0.5, 0.5, 0.5, 1.0" />
+			<roughness value="0.3" />
+		</bsdf>
+		<bsdf type="diffuse" id="EmitterBSDF">
+			<albedo value="0.0, 0.0, 0.0, 1.0" />
+			<emissive value = "100, 100, 100" />
+		</bsdf>
+	</bsdfs>
+	<meshes>
+		<mesh type="plane" id="Plane">
+		</mesh>
+	</meshes>
+	<instances>
+		<instance id="Receiver">
+			<transform name="to_world">
+				<translate value="0, 0, 0" />
+				<scale value="2, 2, 1" />
+			</transform>
+			<meshRef id = "Plane" />
+			<materialRef id = "ReceiverBSDF" />
+		</instance>
+		<instance id="Emitter">
+			<transform name="to_world">
+				<translate value="0, 0, 1" />
+				<rotate value="0, 180, 0" />
+			</transform>
+			<meshRef id = "Plane" />
+			<materialRef id = "EmitterBSDF" />
+		</instance>
+	</instances>
+
+	<lights>
+		<useSky value = "false" />
+		<backgroundColor value = "0.0, 0.0, 0.0" />
+		<light type="area" id="EmitterLight">
+			<emissive value = "100, 100, 100" />
+			<intensity value = "1.0" />
+			<SphericalRectangleSample value="true" />
+			<instanceRef id="Emitter"/>
+		</light>
+	</lights>
+</scene>

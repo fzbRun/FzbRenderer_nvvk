@@ -14,17 +14,23 @@
 // It stores a *projection* of PixelData that contains exactly the fields the merge needs, and every
 // member is a 4-component type on purpose: PixelData_ReSTIR_GI2 carries the ScalarDataLayout used by
 // the storage buffers, but a groupshared array has no such declaration, so a struct containing float3
-// members would have an implementation defined (possibly 16 B padded) layout.  7 * 16 B = 112 B per
-// pixel makes the tile 16 * 16 * 112 = 28 KiB, which is unambiguous and comfortably below the 48 KiB
+// members would have an implementation defined (possibly 16 B padded) layout.  8 * 16 B = 128 B per
+// pixel makes the tile 16 * 16 * 128 = 32 KiB, which is unambiguous and comfortably below the 48 KiB
 // per-block limit of the target GPU (a full PixelData would have been 42-56 KiB depending on the
 // layout rule).
 struct SpatialNeighborTile {
     float4 hitPosDepth;     // xyz = x1,             w = |x1 - camera|
     float4 hitNormalMat;    // xyz = n1,             w = materialIndex (-1 is exact in a float)
-    float4 samplePosPad;    // xyz = x2
+    float4 samplePosPad;    // xyz = x2,             w = texCoords.y of x1 (see outgoingAndTexCoords)
     float4 sampleNormalPad; // xyz = n2
     float4 radianceAndW;    // xyz = L_o(x2, -wi),   w = W
     float4 mPHatEnvPad;     // x = M, y = pHat, z = isEnvironment, w = sourcePdf (dump only)
+    // xyz = w_o at x1 (the neighbour's *receiver* outgoing direction), w = texCoords.x of x1.  Only
+    // the canonical MIS round (step ② of spatialMain) reads this pair: it has to rebuild the
+    // neighbour's BSDF at the neighbour's receiver, which needs that receiver's outgoing vector and
+    // its UVs.  The UVs live in the two spare w lanes (y in samplePosPad.w) purely to keep the tile
+    // at 8 * 16 B; both are written by every tile producer and read by nobody else.
+    float4 outgoingAndTexCoords;
     uint4  rngStateAgePad;  // x = RNGState, y = age
 };
 groupshared SpatialNeighborTile spatialSharedTile[ReSTIR_GI2_GroupSize][ReSTIR_GI2_GroupSize];
@@ -38,6 +44,14 @@ struct SpatialCandidate {
     float       pHatCur;    // P_j^cur = p_hat_cur(Y_j), the candidate's target at THIS receiver
     float       pHatLeft;   // P_j^<-  = p_hat_j(x_j) / J_j, the candidate's own target mapped here
     float       jacobian;   // J_j, multiplied in w_j and divided in pHatLeft (the only two places)
+    // Step ② of the canonical MIS (Eq 38 branch (2), the m_c(Y_c) weight): neighbour j's target
+    // *pulled back to and evaluated at the canonical sample* Y_c, i.e.
+    //   pHatLeftCanon = p_hat_j(T_j^{-1}(Y_c)) / J* = p_hat_j(canonical radiance, neighbour BSDF) / J*
+    // It is a separate evaluation -- different sample point, different receiver material, different
+    // Jacobian -- and must never reuse pHatCur / pHatLeft / jacobian above (those live on Y_j).
+    // 0 = the term was rejected (J* <= 0 / neighbour cosine <= 0 / degenerate distance / non finite).
+    float       pHatLeftCanon;
+    float       jacobianCanon;  // J* of that shift (dump only: its value is already divided into pHatLeftCanon)
     float       misWeight;  // m_j of the defensive pairwise MIS
     float       pSource;    // neighbour's sourcePdf (tile w); dump only, never read by the merge
 };
@@ -68,7 +82,7 @@ SpatialNeighborTile getNeighborTile(int2 pixel, int2 groupMin, float3 cameraPosi
     SpatialNeighborTile tile;
     tile.hitPosDepth     = float4(source.hitPos, distance(source.hitPos, cameraPosition));
     tile.hitNormalMat    = float4(source.hitNormal, float(source.materialIndex));
-    tile.samplePosPad    = float4(source.reservoir.position, 0.0f);
+    tile.samplePosPad    = float4(source.reservoir.position, source.texCoords.y);
     tile.sampleNormalPad = float4(source.reservoir.normal, 0.0f);
     tile.radianceAndW    = float4(source.reservoir.radiance, source.reservoir.W);
     // w carries the neighbour's sourcePdf through the tile so the per candidate dump can report
@@ -76,6 +90,7 @@ SpatialNeighborTile getNeighborTile(int2 pixel, int2 groupMin, float3 cameraPosi
     // merge reads this component.
     tile.mPHatEnvPad     = float4(source.reservoir.M, source.reservoir.pHat,
                                   float(source.reservoir.isEnvironment), source.sourcePdf);
+    tile.outgoingAndTexCoords = float4(source.outgoing, source.texCoords.x);
     tile.rngStateAgePad  = uint4(source.reservoir.RNGState, source.reservoir.age, 0u, 0u);
     return tile;
 }
@@ -113,11 +128,12 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         SpatialNeighborTile tile;
         tile.hitPosDepth     = float4(pixelData.hitPos, distance(pixelData.hitPos, sceneInfoFill.cameraPosition));
         tile.hitNormalMat    = float4(pixelData.hitNormal, float(pixelData.materialIndex));
-        tile.samplePosPad    = float4(pixelData.reservoir.position, 0.0f);
+        tile.samplePosPad    = float4(pixelData.reservoir.position, pixelData.texCoords.y);
         tile.sampleNormalPad = float4(pixelData.reservoir.normal, 0.0f);
         tile.radianceAndW    = float4(pixelData.reservoir.radiance, pixelData.reservoir.W);
         tile.mPHatEnvPad     = float4(pixelData.reservoir.M, pixelData.reservoir.pHat,
                                       float(pixelData.reservoir.isEnvironment), pixelData.sourcePdf);
+        tile.outgoingAndTexCoords = float4(pixelData.outgoing, pixelData.texCoords.x);
         tile.rngStateAgePad  = uint4(pixelData.reservoir.RNGState, pixelData.reservoir.age, 0u, 0u);
         spatialSharedTile[groupThreadIndex.y][groupThreadIndex.x] = tile;
     }
@@ -157,6 +173,19 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     orthonormalBasis(normalCur, tangent, bitangent);
     const float3x3 TBNCur = float3x3(tangent, bitangent, normalCur);
 
+    // The canonical candidate of this pass: the sample the temporal stage handed over.  Two rounds read
+    // it -- the first one (m_j(Y_j), unchanged) never looks at it, the canonical one (step ②/③ below)
+    // evaluates every neighbour's target *at this sample*.  It is captured here because the merge
+    // overwrites pixelData.reservoir at the end of the pass.
+    //   x2_c = canonicalPos, n2_c = canonicalNormal (the shift Jacobian's sample normal),
+    //   L_c  = canonicalRadiance (the radiance that pairs with the *neighbour's* BSDF in round two),
+    //   p_hat(Y_c) = pHatCanonical (the target of the canonical sample at this receiver, i.e. exactly
+    //   the denominator FinalizeGIResampling() left behind, so p_hat(Y_c) * W_c == weightSum_t).
+    const float3 canonicalPos      = pixelData.reservoir.position;
+    const float3 canonicalNormal   = pixelData.reservoir.normal;
+    const float3 canonicalRadiance = pixelData.reservoir.radiance;
+    const float  pHatCanonical     = pixelData.reservoir.pHat;
+
     // Per pixel RNG, salted so the neighbour selection is independent of initialMain's stream, and a
     // *random start* into the offset table so that neither a pixel nor a frame always sees the same
     // batch of neighbours (task: "random start, not the same sequential batch").
@@ -185,6 +214,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     int rejCosOrDistance = 0;
     int rejVisibility    = 0;
     int rejEnvironment   = 0;
+    // Step ② statistics only: candidates whose canonical term p_hat_j(T_j^{-1}(Y_c)) / J* was rejected
+    // (J* <= 0, neighbour cosine <= 0, degenerate neighbour -> Y_c distance, non finite quotient).  A
+    // rejected term is 0 in the step ③ sum, i.e. "no pulled back target", never a skip.
+    int rejCanonical     = 0;
 
     for (int i = 0; i < neighborCount; ++i) {
         const uint offsetIndex = (offsetStart + uint(i)) % uint(ReSTIR_GI2_NeighborOffsetCount);
@@ -210,6 +243,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         candidate.pHatCur    = 0.0f;
         candidate.pHatLeft   = 0.0f;
         candidate.jacobian   = 0.0f;
+        candidate.pHatLeftCanon = 0.0f;
+        candidate.jacobianCanon = 0.0f;
         candidate.misWeight  = 0.0f;
 
         // Phase D follow-up: reason bookkeeping for the statistics below (see the counters' comment).
@@ -267,6 +302,67 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
             } else rejectReason = 1; // statistics only: shift Jacobian rejected
         } else rejectReason = 4; // statistics only: environment sample
 
+        //------------------------------------------------------------------------------------------
+        // Step ② of the canonical MIS: neighbour j's target evaluated at the *canonical* sample
+        //------------------------------------------------------------------------------------------
+        // Eq 38's canonical branch needs p_hat_{<-j}(Y_c) = p_hat_j(T_j^{-1}(Y_c)) / |dT_j/dx|, i.e. the
+        // same pull-back as candidate.pHatLeft, but with the sample point replaced by Y_c = (x2_c, L_c)
+        // and the *neighbour's* receiver (its material / normal / outgoing / TBN).  It is the dual of
+        // the first round ("this receiver + the neighbour's radiance" -> "the neighbour's receiver +
+        // the canonical's radiance"), so it is a separate BSDF evaluation and a separate
+        // shiftJacobian() call.  candidate.jacobian belongs to the shift that carries Y_j here and must
+        // NOT be reused: the sample point is a different one.
+        //
+        // Independent of the first round's validity: a candidate whose own sample is occluded / an
+        // environment sample can still have a perfectly good target at Y_c, and vice versa.  A rejected
+        // term is 0, which is exactly "p_hat_j(T_j^{-1}(Y_c)) = 0" in the step ③ sum; the candidate
+        // stays in the neighbour set (the sample content never changes C, SPEC 3.5 / V1).
+        // p_hat(Y_c) == 0 makes every term 0 as well (the step ③ denominator would be p_hat(Y_c) = 0),
+        // so the round is skipped in that case -- that is the step ④ early out below.
+        if (pHatCanonical > 0.0f) {
+            uint        canonicalJacobianReason = kJacobianRejectNone;
+            const float jacobianCanon = shiftJacobian(receiverCur, neighborHitPos, canonicalPos,
+                                                      canonicalNormal, canonicalJacobianReason);
+            candidate.jacobianCanon = jacobianCanon;
+            if (jacobianCanon > 0.0f) {
+                const float3 toCanonical = canonicalPos - neighborHitPos;
+                const float  distSqCanon = dot(toCanonical, toCanonical);
+                if (distSqCanon > 1e-8f) {
+                    const float3 wiCanon = toCanonical / sqrt(distSqCanon);
+                    const float  cosAtNeighbor = dot(neighbor.hitNormalMat.xyz, wiCanon);
+                    if (cosAtNeighbor > 0.0f) {
+                        // The neighbour's receiver material, rebuilt from its own G-buffer material
+                        // index and its own UVs -- the same construction as materialCur above for this
+                        // pixel (a separate compute entry point has no CallablePayload to reuse).
+                        const float2 neighborTexCoords =
+                            float2(neighbor.outgoingAndTexCoords.w, neighbor.samplePosPad.w);
+                        BSDFMaterial materialNeighbor = sceneInfo.materials[neighborMaterialIndex];
+                        if ((materialNeighbor.materialMapIndex.x >= 0 || materialNeighbor.materialMapIndex.y >= 0 ||
+                             materialNeighbor.materialMapIndex.z >= 0) &&
+                            any(neighborTexCoords != float2(0.0f, 0.0f)))
+                            getBSDFTextureData(materialNeighbor, neighborTexCoords);
+                        float3 tangentNeighbor, bitangentNeighbor;
+                        orthonormalBasis(neighbor.hitNormalMat.xyz, tangentNeighbor, bitangentNeighbor);
+                        const float3x3 TBNNeighbor =
+                            float3x3(tangentNeighbor, bitangentNeighbor, neighbor.hitNormalMat.xyz);
+                        const float3 bsdfCanon = getBSDF(materialNeighbor, wiCanon, neighbor.hitNormalMat.xyz,
+                                                         neighbor.outgoingAndTexCoords.xyz, TBNNeighbor,
+                                                         true /* isExt: always true here */);
+                        // Same target helper, same cosine convention as the first round: this is
+                        // p_hat_j at the *point that maps to* Y_c, on the neighbour's receiver.
+                        const float pHatCanonJ = giTargetFunction(canonicalRadiance, bsdfCanon, cosAtNeighbor);
+                        // Divide by J exactly like the first round's p_hat_{<-j}; J is multiplied in
+                        // w_j and divided here and nowhere else (SPEC 5 / A1).
+                        const float pLeftCanon = pHatCanonJ / jacobianCanon;
+                        if (isfinite(pLeftCanon) && pLeftCanon > 0.0f)
+                            candidate.pHatLeftCanon = pLeftCanon;
+                        else
+                            ++rejCanonical;   // non finite / non positive quotient
+                    } else ++rejCanonical;      // neighbour receiver cosine <= 0
+                } else ++rejCanonical;          // degenerate neighbour receiver -> Y_c distance
+            } else ++rejCanonical;              // J* rejected (back side / degenerate / non finite)
+        }
+
         // Statistics only: a candidate that failed the validity chain keeps m_j = 0 and is still
         // counted in C (SPEC 3.5 / V1: the neighbour set must not depend on the sample content).
         if (rejectReason == 1)      ++rejJacobian;
@@ -305,8 +401,9 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
     // 0 (or numerically so), the pairwise denominator collapses towards (C-1)*p_hat_left, and the
     // candidate would be handed a full 1/C of the MIS budget while its own w_j is ~0: the canonical
     // share shrinks and a later W = weightSum / p_hat could divide by ~0.  Treat such a candidate as
-    // "cannot produce y": m_j = 0 (so m_c = 1 - sum m_j absorbs it, partition of unity kept), hence
-    // w_j = 0, and it is still merged (M += M_j).  Counted into the mis-stats record (rec3.w).
+    // "cannot produce y": m_j = 0, hence w_j = 0, and it is still merged (M += M_j).  The canonical
+    // branch of step ③ is unaffected by this guard: it is evaluated on y = Y_c, i.e. from p_hat(Y_c)
+    // and the step ② terms, never from m_j.  The guard is counted into the mis-stats record (rec3.w).
     const float kMinPHatCur = 1e-8f;
     int nearSpecularGuarded = 0;    // statistics only
     float misSum = 0.0f;
@@ -324,16 +421,49 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         misSum += candidates[i].misWeight;
         if (candidates[i].misWeight == 0.0f) ++zeroWeightCandidates;   // statistics only
     }
-    // m_c = 1 - sum m_j: mathematically equal to the sum form of SPEC 4.2 but it satisfies the
-    // partition of unity to floating point accuracy for free (SPEC 4.2 "code shape").
-    const float misWeightCur = clamp(1.0f - misSum, 0.0f, 1.0f);
+    // misSum (= sum_j m_j(Y_j)) is deliberately NOT turned into a canonical weight any more: it is only
+    // a same-y identity, and every m_j above was evaluated on its own sample Y_j.  It stays as the
+    // dump contrast term (spatialMisSum); the weight that is actually used is computed below from Y_c.
+
+    //------------------------------------------------------------------------------------------
+    // Step ③: the canonical weight m_c(Y_c), Eq 38 branch (2)
+    //------------------------------------------------------------------------------------------
+    //   m_c(y) = 1/C + (1/C) * sum_j p_hat(y) / (p_hat(y) + (C-1) * p_hat_{<-j}(y))
+    // and the `1 - sum` shape below is the same expression rewritten algebraically *at one and the same
+    // y*.  That "same y" is the entire point: every term here is evaluated on y = Y_c (the p_hat(Y_c)
+    // denominator plus the step ② terms p_hat_{<-j}(Y_c) / J*), never on a Y_j.
+    //
+    // 1 - sum_j m_j(Y_j) would be a different number: it silently assumes the candidate's own sample is
+    // the same y, so a candidate that cannot produce Y_c still hands its share to the canonical -- and
+    // the change of that share between "neighbour valid" and "neighbour invalid" is exactly the
+    // k-dependent bias this pass used to have.
+    float misSumAtYc   = 0.0f;
+    float misWeightCur = 1.0f;
+    bool  canonicalEarlyOut = false;
+    if (pHatCanonical > 0.0f) {
+        for (int i = 0; i < mergedCount; ++i) {
+            const float pLeftCanon = candidates[i].pHatLeftCanon;
+            if (!(pLeftCanon > 0.0f)) continue;   // rejected / zero target: contributes nothing
+            // p_hat(Y_c) > 0 here, so the denominator is strictly positive and cannot divide by 0.
+            misSumAtYc += ((C - 1.0f) / C) * pLeftCanon / (pHatCanonical + (C - 1.0f) * pLeftCanon);
+        }
+        misWeightCur = clamp(1.0f - misSumAtYc, 0.0f, 1.0f);
+    } else {
+        // Step ④: p_hat(Y_c) == 0, i.e. the canonical sample's own target is empty (a BSDF ray that
+        // ended on an ordinary surface or on the black background).  Eq 38 (2) then gives m_c = 1/C
+        // exactly -- the p_hat(y) numerator of every term vanishes -- so the canonical keeps 1/C of the
+        // budget instead of absorbing the whole share of the neighbours.  w_c = m_c * weightSum_t is 0
+        // either way (weightSum_t == 0 when p_hat(Y_c) == 0), so this branch changes no energy on the
+        // canonical side; it only stops the neighbours from being under-weighted.  Step ② is skipped
+        // (its result cannot enter the sum), which is why the share of skipping pixels is measurable.
+        misWeightCur = 1.0f / C;
+        canonicalEarlyOut = true;
+    }
 
     //------------------------------------------------------------------------------------------
     // Streaming merge: the canonical candidate goes in FIRST (SPEC V3 / old ReSTIRGI D3), the k
     // neighbours follow.  weightSum, W and M are written only through Make/Combine/Finalize.
     //------------------------------------------------------------------------------------------
-    // H test (dump only): the canonical's pHat before the merge (pixelData.reservoir is overwritten by the merge at the end).
-    const float pHatCanonical = pixelData.reservoir.pHat;
     GIReservoir reservoir = pixelData.reservoir;
     // w_c = m_c * p_hat(Y_c) * W_c * J_c with J_c = 1 (identity shift).  W_c here is the *temporal*
     // result, and FinalizeGIResampling() made it exactly W_c = weightSum_t / p_hat(Y_c), so
@@ -393,6 +523,11 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         // weight, a sample or the RNG stream.
         float candPsrc[ReSTIR_GI2_DumpCandidateCount] = {0.0f, 0.0f, 0.0f};
         float candM[ReSTIR_GI2_DumpCandidateCount] = {0.0f, 0.0f, 0.0f};
+        // Step ② / ③ dump only: the canonical round.  pLeftCanon.xyz and jacobianCanon.xyz are the
+        // same three candidate slots as candA / candB; canonMis carries the step ③ sum, the step ④
+        // early out flag and the rejected-term count.  Nothing here is read by the merge.
+        float candPLeftCanon[ReSTIR_GI2_DumpCandidateCount] = {0.0f, 0.0f, 0.0f};
+        float candJacobianCanon[ReSTIR_GI2_DumpCandidateCount] = {0.0f, 0.0f, 0.0f};
         for (int i = 0; i < ReSTIR_GI2_DumpCandidateCount; ++i) {
             if (i < mergedCount) {
                 debugPixel.candA[i] = float4(candidates[i].reservoir.W, candidates[i].jacobian,
@@ -401,6 +536,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
                                              (candidates[i].jacobian > 0.0f) ? 1.0f : 0.0f);
                 candPsrc[i] = candidates[i].pSource;
                 candM[i]   = candidates[i].reservoir.M;
+                candPLeftCanon[i]   = candidates[i].pHatLeftCanon;
+                candJacobianCanon[i] = candidates[i].jacobianCanon;
             } else {
                 debugPixel.candA[i] = float4(0.0f, 0.0f, 0.0f, 0.0f);
                 debugPixel.candB[i] = float2(0.0f, 0.0f);
@@ -408,6 +545,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID, uint2 groupThreadIndex
         }
         debugPixel.candPsrc = float4(candPsrc[0], candPsrc[1], candPsrc[2], 0.0f);
         debugPixel.candM    = float4(candM[0], candM[1], candM[2], 0.0f);
+        debugPixel.pLeftCanon = float4(candPLeftCanon[0], candPLeftCanon[1], candPLeftCanon[2],
+                                       candPLeftCanon[0] + candPLeftCanon[1] + candPLeftCanon[2]);
+        debugPixel.jacobianCanon = float4(candJacobianCanon[0], candJacobianCanon[1], candJacobianCanon[2], 0.0f);
+        debugPixel.canonMis = float4(misSumAtYc, canonicalEarlyOut ? 1.0f : 0.0f, float(rejCanonical), 0.0f);
         debugPixel.wCanonical = canonicalWeightSum;
         debugPixel.sumWj = sumWj;
         // H test (dump only, never read back into a weight): the canonical's pHat before the merge.

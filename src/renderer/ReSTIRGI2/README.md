@@ -104,25 +104,24 @@
   但 mean `W_j` 随 ρ 从 0.31 涨到 14.3、`m_j` 不补偿 ⇒ 尾部由 **W 的尺度不变性缺口**主导（`w_j ∝ ρ`）。
 - **符号会翻转**：Phase 0（时间复用**开**、`p̂` 不含 cos）在 **线性** reservoir 项上是 **偏低 −23%**。引用必须带口径。
 
-### 机制（2026-12-08，已证实）：`|R| = 0`
+### 机制（2026-12-08，最终）：canonical 的 MIS 权重求值口径错误
 
-- H：canonical 是一条 **BSDF 采样射线的落点**，support 只有一个点；它打不到光源（概率 `1−F_C`）时
-  `supp p̂_c = ∅`，该帧 **`|R| = 0`**（GRIS Def 5.2 要求 `supp p̂ ⊂ supp X_i`）。Eq 38 仍被套用：
-  命中光源的邻居各拿 `m_j = (C−1)/C²`，`m_c = 1−Σm_j`，但 `w_c = m_c·weightSum_t = m_c·0 = 0`
-  ⇒ 本该归 canonical 的 `(C−1)²/C²` 份额变成**净增益**。定量：`bias = (1−F_C)·(C−1)²/C²`。
-- **Step 0（F_C≈0.9 夹具）**：灯放大到 S=16、z=3、居中（闭式解标定 `F_C=0.8963`；k=0 = 0.99999），
-  k=1/2/3 块中位 **1.0258 / 1.0459 / 1.0581**（+2.58 / +4.59 / +5.81%），对 `(1−F_C)·k²/(k+1)²`
-  差 **−0.02 / −0.02 / −0.03pp**（kill 线 15% 远未触发）。
-- **Step 1（条件化，dump 第 50 列 `pHatCanonical`）**：`pHatCanonical==0` 占比 **0.1034**（≈`1−F_C`=0.1037）；
-  canonical 非空的帧 `E[v | nonempty] = 100.0000`（= `L_e`，**无偏**）；偏差全部来自空帧：
-  `E[v·1_empty]/(L_e·F_C)` = **+2.47 / +4.42 / +5.65%** vs 实测 +2.58 / +4.59 / +5.81%（差 ≤0.17pp）。
-  ⇒ **H 成立**，机器可读证据见 `build/logs/restir_gi2/VERIFY_R0.md`。
-- **为什么在 `|R|=0` 下改权重无解**：canonical 的 support 仍是一个点，任何 `m_i` 重分配都只是把同一份
-  有限支撑重新分（renorm 实验 +58/+102/+144%，已回退）。**`spatialNeighbors=0` 是当前设计点下唯一
-  符合理论的默认值。**
-- **真正的修法方向（只写方案，未实现）**：让 canonical 覆盖 `supp p̂` —— 最小可行是让 x2 的候选**包含
-  一条 NEE 采样的间接路径**（光→x2 或 x1→光→x2），使 `p̂(Y_c) > 0` 恒成立；GRIS 的实时版用 **path tree**
-  （PSS 下支撑覆盖全空间）所以 `|R|=1` 天然成立。这条对下一轮 ReSTIR PT 是必须传承的结论。
+- 现行 A：`misWeightCur = clamp(1 − Σ_j m_j(Y_j), 0, 1)`（各邻居在自己的 `Y_j` 上求值）。它不是 `m_c`
+  在任何 y 上的值：Eq 38 的 canonical 分支要 **`m_c(Y_c)`**（同一 y = canonical 的样本）：
+  `1/C + (1/C)Σ_j p̂(Y_c)/(p̂(Y_c)+(C−1)p̂_←j(Y_c))`。差别只在“某邻居无效”时暴露：邻居无效时 A 给 1
+  （吸收了无效邻居的份额），B 给与邻居有效性无关的 `m_c(Y_c)`。
+- A 的解析偏差：命中帧恒输出 `L_e`（与有效邻居数 q 无关）⇒ `bias = (1−F_C)·k²/(k+1)²`（两个夹具实测一致）；
+  B 的命中帧随 q 变 `[(2C−1)+q(C−1)]/C²·L_e`，空帧补不回来 ⇒ **无偏**。
+- **修复（2026-12-08）**：对每个邻居补一次 `p̂_j(T_j^{-1}(Y_c))`（邻居接收点 + canonical radiance + 邻居
+  material/normal/outgoing/TBN，`wi*=normalize(x2_c−neighborHitPos_j)`）与 `J*=shiftJacobian(receiverCur,
+  neighborHitPos_j, x2_c, canonicalNormal)`（不复用 `candidate.jacobian`），用同一 y 求 `m_c`；
+  `p̂(Y_c)==0` 早退（`m_c=1/C`，`w_c` 恒 0）。`m_j(Y_j)/w_j/J/W` 未动。
+- **验收（`build/logs/restir_gi2/VERIFY_canonical_mis.md`）**：`analytic_f90` k=1/2/3 从 +2.58/+4.59/+5.81%
+  → **+0.001 / −0.0004 / +0.0007%**；`analytic` 从 +23.7/+42.5/+53.9% → **−0.15 / −0.14 / −0.08%**；
+  roughConductor k/k0 <0.2%；`spatialNeighbors=0` 的 6 个基线 SHA 不变；非空帧 `E[v]` 的 q 依赖与
+  `(7+3q)/16·L_e` 吻合（`analytic`）——**“恒等 L_e” 指纹消失**。
+- 已知遗留：canonical 项还没加 `V(x1_j, x2_c)` 可见性（无遮挡夹具不受影响）；有遮挡场景需补。
+- **默认值**：修复后实测偏差 ≤0.2% ⇒ `spatialNeighbors` 的默认值可以翻回 >0（本轮未改，属策略决定）。
 
 ### 已完成与下一步
 
@@ -195,7 +194,7 @@ f32 069A0D631F49CA10733F593B63668FE0F1D4E34E0FE3650A024E2835E492DA0A
 
 | # | 问题 | 关闭条件 |
 |---|---|---|
-| U1 | spatial `k>0` 的偏差（线性块中位 +51.5%）；**机制已证实（2026-12-08）= `\|R\|=0`**：canonical 是单点支撑的 BSDF 射线，未命中光源（`1−F_C`）时支撑为空，Eq 38 仍被套用 ⇒ 净增益 `(1−F_C)·(C−1)²/C²`（F_C=0.9 夹具 k=3 +5.8%；条件化后偏差全在空帧，见 §3 与 `VERIFY_R0.md`） | 修法（设计改动，未实现）：让 canonical 覆盖 `supp p̂`（x2 候选含 NEE 间接路径 / path tree）；在此之前 `spatialNeighbors=0` 是唯一符合理论的默认值；**不要改 `m_i` 的分配**（renorm 已证伪，见 `VERIFY_fsweep.md` §7） |
+| U1 | ~~spatial `k>0` 的偏差~~ **已修复（2026-12-08）**：根因是 canonical 的 MIS 权重用了 `1−Σ_j m_j(Y_j)`（各邻居自己的 y）而非 Eq 38 的 `m_c(Y_c)`；A 的解析偏差 `(1−F_C)·k²/(k+1)²` 保留作历史 | 修复后闭式解 k=1/2/3 ≤0.15%、roughConductor <0.2%、6 基线 SHA 不变（`VERIFY_canonical_mis.md`）；遗留：canonical 项补 `V(x1_j,x2_c)`；默认值翻 >0 属策略决定 |
 | U2 | **M-cap 有偏量级（只量不修）** | canonical 未命中时 `W_new = (20/21)·W_prev`，约 200 帧几何衰减到 0 ⇒ 50% 黑像素；这是**设计取舍**。只量：记录 4096 帧的偏差量级与支撑率，不修 |
 | U3 | 绝对标定（完整 GI 未做） | `restir_gi2_analytic` 的**直射**闭式解标定已完成（k=0 0.998，几何从 `hitPos` dump 实测）；完整 GI/多跳仍无绝对参考 |
 | U4 | back side 拒绝覆盖不足 | 目前只在 `multilight` + `CAMERA_PAN=104` + `SAVE_FRAME=7` 上出现 21 次（0.009%），`STRIDE=2` 才看得到 |

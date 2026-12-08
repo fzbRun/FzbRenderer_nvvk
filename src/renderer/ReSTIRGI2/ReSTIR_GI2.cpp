@@ -2418,33 +2418,41 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 
 	// Only a strided grid of pixels is dumped (~900 lines at the default stride 32, 25% of the image
 	// at stride 2, every pixel at stride 1), never a subsample of the image data itself.
-	// Columns (50): x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
+	// Columns (60): x y W p_source M pHat m_prev m_c pHatCurPrev J_t lr lg lb
 	//          m_c_spatial C sumM_j weightSum matIdx cosX1 depthX1
 	//          c0W c0J c0Pcur c0Pleft c0M c0Vis  c1W c1J c1Pcur c1Pleft c1M c1Vis
 	//          c2W c2J c2Pcur c2Pleft c2M c2Vis  w_c sumWj  pHatCanonical
 	//          c0Psrc c1Psrc c2Psrc c0M_j c1M_j c2M_j  c0x1x c0x1y c0x1z
+	//          c0PleftC c1PleftC c2PleftC sumPleftC  c0J* c1J* c2J*
+	//          misSumAtYc canonSkipped canonRejected
 	//   (the first six are the M1 layout, m_prev/m_c/pHatCurPrev/J_t are the M2 temporal MIS self
 	//    check, lr/lg/lb are the SPEC 3.6 linear HDR radiance that the unbiased energy test has to
 	//    use instead of the tonemapped 8-bit image -- with RESTIR_GI2_DUMP_ACCUM=1 these three hold
 	//    the accumulated/converged color instead -- the next four are the M3 spatial merge:
-	//    m_c = 1 - sum m_j, C = 1 + k candidate count, sum m_j, and the final sum_i w_i which must
-	//    satisfy W * pHat == weightSum exactly, SPEC 1 / 3.1).
+	//    m_c = m_c(Y_c) of Eq 38 branch (2), C = 1 + k candidate count, sum_j m_j(Y_j), and the final
+	//    sum_i w_i which must satisfy W * pHat == weightSum exactly, SPEC 1 / 3.1).
+	//    m_c(Y_c) and sum_j m_j(Y_j) are evaluated on *different* samples, so their sum is NOT 1 any
+	//    more (sum_i m_i = 1 is a same-y identity, and Eq 7 asks every candidate on its own Y_i).
 	//    matIdx/cosX1/depthX1 (Phase D) = x1 material index (-1 = no surface), dot(wi_canonical, n1)
 	//    (0 = no canonical direction), |x1 - cameraPosition| in m.
-	//    The last 20 columns are Phase E: three per-candidate slots (W_j, J_j, p_hat_cur, p_hat_<-j,
+	//    The next 20 columns are Phase E: three per-candidate slots (W_j, J_j, p_hat_cur, p_hat_<-j,
 	//    m_j, visibility; an unused slot has J = 0) followed by w_c = m_c * weightSum_t and
 	//    sum_j w_j.  p_hat_sel is not duplicated: column 5 (pHat) already is it.
-	//    The appended 6 columns (Step 2 attribution, dump only) are p_source_j of slots 0/1/2 followed
+	//    The next 6 columns (Step 2 attribution, dump only) are p_source_j of slots 0/1/2 followed
 	//    by M_j of slots 0/1/2, so W_j * p_source_j == 1 and rho_j = p_source_c / p_source_j can be
 	//    checked offline.  Columns 0..39 are byte for byte what they always were.
-	//    The appended 3 columns (anchor, dump only) are the world space x1 the pixel shaded
+	//    The next 3 columns (anchor, dump only) are the world space x1 the pixel shaded
 	//    (hitPosX1.x/y/z), so an analytic fixture is evaluated at the measured geometry instead of a
 	//    camera reprojection.  Columns 0..45 are byte for byte what they were before this append.
+	//    The appended 10 columns are the canonical MIS round (dump only): p_hat_{<-j}(Y_c) of slots
+	//    0/1/2 and their sum, J* of slots 0/1/2, then the step ③ sum misSumAtYc, the step ④ early out
+	//    flag (1 = p_hat(Y_c) == 0, so m_c = 1/C and no canonical term was evaluated) and the number of
+	//    rejected canonical terms.  Columns 0..49 are byte for byte what they were before this append.
 	//    DEBUG_DUMP = 0 means none of the appended columns is ever written.)
 	const uint32_t gridStep = uint32_t(std::clamp(debugDumpStride, 1, 64));
 	const uint32_t gridWidth = (extent.width + gridStep - 1) / gridStep;
 	const uint32_t gridHeight = (extent.height + gridStep - 1) / gridStep;
-	char line[2048];   // 50 columns, Phase E + Step 2 attribution + anchor x1 + canonical pHat
+	char line[2048];   // 60 columns, Phase E + Step 2 attribution + anchor x1 + canonical pHat + canonical MIS
 	uint32_t gridPointCount = 0;
 	// Statistics for the temporal MIS self check (SPEC 4.2): on a static scene every pixel that did
 	// merge a temporal candidate must report m_prev == c / (1 + c), i.e. 20/21 once c = min(M,20) = 20.
@@ -2458,7 +2466,12 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 	double   spatialMisWeightSum = 0.0;
 	float    spatialMisWeightMin = 1.0f;
 	float    spatialMisWeightMax = 0.0f;
-	float    spatialUnitErrorMax = 0.0f;   // max |m_c + sum m_j - 1|
+	// Canonical round (step ②/③/④): the share of merged grid points whose p_hat(Y_c) is 0 (those take
+	// the m_c = 1/C early out and evaluate no canonical term at all) and the total of rejected
+	// canonical terms.  There is deliberately no "m_c + sum m_j == 1" error any more: the two sums are
+	// evaluated on different samples, so that identity does not hold by design.
+	uint32_t canonicalSkippedCount = 0;
+	double   canonicalRejectedTotal = 0.0;
 	float    weightSumErrorMax = 0.0f;     // max |W * pHat - weightSum| / max(weightSum, 1)
 	float    candidateCountMax = 0.0f;
 	for (uint32_t y = 0; y < extent.height; y += gridStep) {
@@ -2476,9 +2489,9 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 				spatialMisWeightSum += double(debugPixel.misWeightSpatial);
 				spatialMisWeightMin = std::min(spatialMisWeightMin, debugPixel.misWeightSpatial);
 				spatialMisWeightMax = std::max(spatialMisWeightMax, debugPixel.misWeightSpatial);
+				if (debugPixel.canonMis.y > 0.5f) ++canonicalSkippedCount;
+				canonicalRejectedTotal += double(debugPixel.canonMis.z);
 			}
-			spatialUnitErrorMax = std::max(spatialUnitErrorMax,
-				std::fabs(debugPixel.misWeightSpatial + debugPixel.spatialMisSum - 1.0f));
 			// Exact identity of SPEC 1 / 3.1: W = weightSum / pHat, so W * pHat == weightSum.  It is
 			// only meaningful where the reservoir is not empty.
 			if (debugPixel.weightSum > 0.0f) {
@@ -2489,7 +2502,8 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			std::snprintf(line, sizeof(line),
 				"%u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
 				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
-				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
+				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
 				x, y, debugPixel.W, debugPixel.p_source, debugPixel.M, debugPixel.pHat,
 				debugPixel.misWeightPrev, debugPixel.misWeightCur, debugPixel.pHatCurPrev,
 				debugPixel.jacobianTemporal, debugPixel.linearColor.x, debugPixel.linearColor.y,
@@ -2505,7 +2519,11 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 				debugPixel.wCanonical, debugPixel.sumWj,
 				debugPixel.candPsrc.x, debugPixel.candPsrc.y, debugPixel.candPsrc.z,
 				debugPixel.candM.x, debugPixel.candM.y, debugPixel.candM.z,
-				debugPixel.hitPosX1.x, debugPixel.hitPosX1.y, debugPixel.hitPosX1.z, debugPixel.canonical.x);
+				debugPixel.hitPosX1.x, debugPixel.hitPosX1.y, debugPixel.hitPosX1.z, debugPixel.canonical.x,
+				debugPixel.pLeftCanon.x, debugPixel.pLeftCanon.y, debugPixel.pLeftCanon.z,
+				debugPixel.pLeftCanon.w,
+				debugPixel.jacobianCanon.x, debugPixel.jacobianCanon.y, debugPixel.jacobianCanon.z,
+				debugPixel.canonMis.x, debugPixel.canonMis.y, debugPixel.canonMis.z);
 			file << line;
 			++gridPointCount;
 		}
@@ -2545,20 +2563,22 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 			dataFrame);
 	}
 
-	// Spatial merge self check (SPEC 4.2/4.3).  C is a *candidate count* (1 + k), m_c = 1 - sum m_j,
-	// and W * pHat == weightSum is the exact identity W = weightSum / pHat.  printed only when the
-	// dump actually contains a spatial merge, so a run with <spatialNeighbors value="0"/> cannot claim
-	// anything about the pairwise MIS.
-	// Note: m_c = 1 - sum m_j makes "m_c + sum m_j == 1" hold by construction, so that line is only
-	// meaningful as "the clamp in spatialMain never had to cut a negative m_c" (it would show up as a
-	// non zero error).  Eq.38 bounds m_j <= 1/C, so sum m_j <= (C-1)/C and no clamp is ever expected.
+	// Spatial merge self check (SPEC 4.2/4.3).  C is a *candidate count* (1 + k), m_c = m_c(Y_c) of
+	// Eq 38 branch (2), and W * pHat == weightSum is the exact identity W = weightSum / pHat.  Printed
+	// only when the dump actually contains a spatial merge, so a run with <spatialNeighbors value="0"/>
+	// cannot claim anything about the pairwise MIS.
+	// "m_c + sum m_j == 1" is deliberately NOT checked any more: m_c is evaluated on the canonical
+	// sample Y_c and each m_j on its own Y_j, and sum_i m_i(y) = 1 is an identity at a single y only.
+	// Requiring the two dumped sums to add up to 1 would demand exactly the pre-fix behaviour back.
 	if (spatialMergedCount > 0) {
-		LOGI("ReSTIR_GI2: spatial merge over %u/%u grid points (max C = %.0f): m_c min %.9g  mean %.9g  max %.9g\n",
+		LOGI("ReSTIR_GI2: spatial merge over %u/%u grid points (max C = %.0f): m_c(Y_c) min %.9g  mean %.9g  max %.9g\n",
 			spatialMergedCount, gridPointCount, candidateCountMax, spatialMisWeightMin,
 			double(spatialMisWeightSum / double(spatialMergedCount)), spatialMisWeightMax);
-		LOGI("ReSTIR_GI2: spatial self check: max |m_c + sum m_j - 1| = %.3e (0 unless the m_c clamp acted), "
-			"max |W*pHat - weightSum| / weightSum = %.3e\n",
-			double(spatialUnitErrorMax), double(weightSumErrorMax));
+		LOGI("ReSTIR_GI2: canonical MIS (step 2/3/4): p_hat(Y_c) == 0 on %u/%u merged grid points (%.2f%%, "
+			"m_c = 1/C early out), rejected canonical terms %u total; max |W*pHat - weightSum| / weightSum = %.3e\n",
+			canonicalSkippedCount, spatialMergedCount,
+			100.0 * double(canonicalSkippedCount) / double(spatialMergedCount),
+			unsigned(canonicalRejectedTotal), double(weightSumErrorMax));
 	}
 	else if (pushConstant.spatialNeighbors > 0 && pushConstant.mode != 0 && pushConstant.directOnly == 0) {
 		LOGW("ReSTIR_GI2: frame %d: not a single grid point merged a spatial neighbour (spatialNeighbors = %d, "
