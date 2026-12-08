@@ -128,7 +128,11 @@
   故 `C = 1+q_c`），最大偏差 0.36%（p̂ 各处略不等）
   ⇒ **canonical 分支确实在同一 y = Y_c 上求值**。
   注意：不能用 `E[v]` 或 `1−Σ_j m_j` 做这个判据——前者的方向是反的（`v` 含 `Σ_j w_j`），后者正是被否掉的量。
-- 已知遗留：canonical 项还没加 `V(x1_j, x2_c)` 可见性（无遮挡夹具不受影响）；有遮挡场景需补。
+- **canonical 项的可见性（2026-12-08 补，未运行验证）**：`p̂_j(T_j^{-1}(Y_c))` 原来没做 `V(x1_j, x2_c)`，
+  被挡的移位仍给正的目标值 ⇒ 它把份额从 `m_c` 里扣走，而它自己的 `w_j` 是 0（第一轮的 `visible` 门已经拒了）
+  ⇒ 那块能量无人认领，**折线 / 接触边缘 / 半影会偏暗**。现在这条移位也过 `visibleToSample`（同一个
+  `spatialVisibility` 开关），被挡的单独记 `rejCanonicalOccluded`（`canonMis.w`，不进 dump）。
+  无遮挡场景应逐位不变——`visibleToSample` 只返回 bool，不消耗 RNG。
 - **默认值**：修复后实测偏差 ≤0.2% ⇒ `spatialNeighbors` 的默认值可以翻回 >0（本轮未改，属策略决定）。
 
 ### 已完成与下一步
@@ -202,7 +206,7 @@ f32 069A0D631F49CA10733F593B63668FE0F1D4E34E0FE3650A024E2835E492DA0A
 
 | # | 问题 | 关闭条件 |
 |---|---|---|
-| U1 | ~~spatial `k>0` 的偏差~~ **已修复（2026-12-08）**：根因是 canonical 的 MIS 权重用了 `1−Σ_j m_j(Y_j)`（各邻居自己的 y）而非 Eq 38 的 `m_c(Y_c)`；A 的解析偏差 `(1−F_C)·k²/(k+1)²` 保留作历史 | 修复后闭式解 k=1/2/3 ≤0.15%、roughConductor <0.2%、6 基线 SHA 不变；指纹 `E[m_c]` 按 `q_c` 分组四项全中 `1/C+q_c/C²`（`VERIFY_canonical_mis.md` §4.1）；**已知缺口**：canonical 项未加 `V(x1_j,x2_c)`，有遮挡场景会欠能量——这也是默认值保持 0 的理由 |
+| U1 | ~~spatial `k>0` 的偏差~~ **已修复（2026-12-08）**：根因是 canonical 的 MIS 权重用了 `1−Σ_j m_j(Y_j)`（各邻居自己的 y）而非 Eq 38 的 `m_c(Y_c)`；A 的解析偏差 `(1−F_C)·k²/(k+1)²` 保留作历史 | 修复后闭式解 k=1/2/3 ≤0.15%、roughConductor <0.2%、6 基线 SHA 不变；指纹 `E[m_c]` 按 `q_c` 分组四项全中 `1/C+q_c/C²`（`VERIFY_canonical_mis.md` §4.1）；canonical 项的 `V(x1_j,x2_c)` 已补、**运行验证待做**（无遮挡夹具测不到这一项）；默认值仍为 0 属策略决定 |
 | U2 | **M-cap 有偏量级（只量不修）** | canonical 未命中时 `W_new = (20/21)·W_prev`，约 200 帧几何衰减到 0 ⇒ 50% 黑像素；这是**设计取舍**。只量：记录 4096 帧的偏差量级与支撑率，不修 |
 | U3 | 绝对标定（完整 GI 未做） | `restir_gi2_analytic` 的**直射**闭式解标定已完成（k=0 0.998，几何从 `hitPos` dump 实测）；完整 GI/多跳仍无绝对参考 |
 | U4 | back side 拒绝覆盖不足 | 目前只在 `multilight` + `CAMERA_PAN=104` + `SAVE_FRAME=7` 上出现 21 次（0.009%），`STRIDE=2` 才看得到 |
