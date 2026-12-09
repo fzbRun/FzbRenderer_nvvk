@@ -4,12 +4,15 @@
 #include <common/Shader/Shader.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #include <nvutils/file_operations.hpp>
+#include <nvutils/logger.hpp>
 
 namespace {
 
@@ -45,6 +48,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	spatialNeighbors = readEnvInt("RESTIR_PT_SPATIAL_NEIGHBORS", spatialNeighbors);
 	seedBase         = readEnvInt("RESTIR_PT_SEED_BASE", seedBase);
 	frameCap         = readEnvInt("RESTIR_PT_MAX_FRAMES", frameCap);
+	exitAfterSave    = readEnvInt("RESTIR_PT_EXIT_AFTER_SAVE", exitAfterSave);
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -53,19 +57,33 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.
 	maxFrames = frameCap;
 
+	// Automation: the logger keeps its log file buffered by default, so a run that has to be
+	// killed before the snapshot leaves a 0-byte log.  Flush per line when a save frame is
+	// requested so the log always shows how far the run got.
+	if (ptSaveFrame >= 0)
+		nvutils::Logger::getInstance().setFileFlush(true);
+	LOGI("ReSTIR_PT: xml renderer type = \"%s\", scene = \"%s\"\n", rendererNode.attribute("type").value(),
+	     Application::sceneResource.scenePath.string().c_str());
+
 	LOGI("ReSTIR_PT: M0 skeleton (no temporal / spatial reuse). maxFrames = %d, "
 	     "saveFrame = %d, debugDump = %d, temporalReuse = %d, spatialNeighbors = %d, seedBase = %d\n",
 	     frameCap, ptSaveFrame, debugDump, temporalReuse, spatialNeighbors, seedBase);
+	LOGI("ReSTIR_PT: env exitAfterSave = %d\n", exitAfterSave);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
+	LOGI("ReSTIR_PT::init: enter (ptSaveFrame = %d)\n", ptSaveFrame);
 	PathTracingRenderer::init();
+	LOGI("ReSTIR_PT::init: base PathTracingRenderer::init done\n");
 
 	// M-1 gate evidence: the scene must have exactly one active light so that PT's
 	// NEE_MAX_SAMPLE_NUM = 1 cannot drop one.
 	LOGI("ReSTIR_PT: renderer = ReSTIR_PT, numLights = %d\n", Application::sceneResource.sceneInfo.numLights);
 
+	LOGI("ReSTIR_PT::init: entering compilePasses\n");
 	compilePasses();
+	LOGI("ReSTIR_PT::init: exit (passesReady = %d, passPipelines[1] = %s, [4] = %s)\n", int(passesReady),
+	     passPipelines[1] != VK_NULL_HANDLE ? "ok" : "null", passPipelines[4] != VK_NULL_HANDLE ? "ok" : "null");
 }
 
 void FzbRenderer::ReSTIR_PT::clean() {
@@ -78,18 +96,114 @@ void FzbRenderer::ReSTIR_PT::compileAndCreateShaders() {
 	compilePasses();
 }
 
+void FzbRenderer::ReSTIR_PT::createPassResources() {
+	if (reservoirBuf.buffer != VK_NULL_HANDLE)
+		return;
+	const VkDevice device = Application::app->getDevice();
+	const VkExtent2D size = gBuffers.getSize();
+	LOGI("ReSTIR_PT: createPassResources enter (gBuffers = %ux%u)\n", size.width, size.height);
+	reservoirBytes = VkDeviceSize(size.width) * VkDeviceSize(size.height) * sizeof(shaderio::PTReservoir);
+	LOGI("ReSTIR_PT: createPassResources: creating reservoir (%llu B) + staging\n",
+	     (unsigned long long)reservoirBytes);
+	if (Application::allocator.createBuffer(reservoirBuf, reservoirBytes,
+	        VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
+	        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0) != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: reservoir buffer creation failed\n");
+		return;
+	}
+	if (Application::allocator.createBuffer(stagingBuf, reservoirBytes,
+	        VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+	        VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT) != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: staging buffer creation failed\n");
+		return;
+	}
+	if (stagingBuf.mapping)
+		std::memset(stagingBuf.mapping, 0, size_t(reservoirBytes));
+	LOGI("ReSTIR_PT: createPassResources: buffers created (staging mapping = %s)\n",
+	     stagingBuf.mapping != nullptr ? "ok" : "null");
+
+	nvvk::DescriptorBindings bindings;
+	bindings.addBinding({ .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
+	// NOTE: getSet(0) on a default-constructed pack indexes an empty vector (UB -> access violation),
+	// so the "not initialized yet" test must be getLayout().
+	if (passDescPack.getLayout() == VK_NULL_HANDLE) {
+		const VkResult packResult = passDescPack.init(bindings, device, 1, 0, 0);
+		LOGI("ReSTIR_PT: createPassResources: passDescPack.init = %d, layout = %p, sets = %zu\n",
+		     int(packResult), (void*)passDescPack.getLayout(), passDescPack.getSets().size());
+	}
+	nvvk::WriteSetContainer write{};
+	VkDescriptorBufferInfo bufferInfo{ reservoirBuf.buffer, 0, VK_WHOLE_SIZE };
+	write.append(passDescPack.makeWrite(0, 0, 0, 1), bufferInfo);
+	vkUpdateDescriptorSets(device, write.size(), write.data(), 0, nullptr);
+	LOGI("ReSTIR_PT: reservoir %llu B, set1 = {binding 0 = reservoir}\n",
+	     (unsigned long long)reservoirBytes);
+}
+
+void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
+	const VkDevice device = Application::app->getDevice();
+	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
+	VkBufferCopy region{ 0, 0, reservoirBytes };
+	vkCmdCopyBuffer(cmd, reservoirBuf.buffer, stagingBuf.buffer, 1, &region);
+	VkBufferMemoryBarrier barrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	barrier.buffer        = stagingBuf.buffer;
+	barrier.offset        = 0;
+	barrier.size          = VK_WHOLE_SIZE;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
+	                     &barrier, 0, nullptr);
+	Application::app->submitAndWaitTempCmdBuffer(cmd);
+
+	const shaderio::PTReservoir* res = reinterpret_cast<const shaderio::PTReservoir*>(stagingBuf.mapping);
+	const VkExtent2D size = gBuffers.getSize();
+	std::filesystem::path path =
+		std::filesystem::path(nvutils::getExecutablePath()).replace_filename("restir_pt_debug.txt");
+	std::ofstream file(path, std::ios::binary);
+	if (!file.is_open()) {
+		LOGE("ReSTIR_PT: could not open %s\n", path.string().c_str());
+		return;
+	}
+	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 16\n";
+	char line[320];
+	for (uint32_t y = 0; y < size.height; ++y) {
+		for (uint32_t x = 0; x < size.width; ++x) {
+			const shaderio::PTReservoir& r = res[size_t(y) * size.width + x];
+			// Columns (single source: build/logs/restir_pt/compare_energy.py).
+			// S1d has no main ray yet, so hitPos / matIdx / p_source / linearColor stay 0.
+			std::snprintf(line, sizeof(line), "%u %u 0 0 0 0 %.9g %.9g %.9g %.9g %.9g %u 0 0 0 0\n", x, y,
+			              r.radiance.x, r.radiance.y, r.radiance.z,
+			              r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f, r.pHat, r.hitCount);
+			file << line;
+		}
+	}
+	file.close();
+	std::error_code dumpEc;
+	const auto      dumpBytes = std::filesystem::file_size(path, dumpEc);
+	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, %llu B on disk, ec=%d)\n", path.string().c_str(), frameNumber,
+	     size.width, size.height, (unsigned long long)dumpBytes, int(dumpEc.value()));
+}
+
 void FzbRenderer::ReSTIR_PT::compilePasses() {
 	if (passesReady)
 		return;
 
+	LOGI("ReSTIR_PT: compilePasses enter\n");
 	const VkDevice device = Application::app->getDevice();
+
+	createPassResources();
+	LOGI("ReSTIR_PT: compilePasses: set1 resources ready (layout = %p, sets = %zu)\n",
+	     (void*)passDescPack.getLayout(), passDescPack.getSets().size());
 
 	VkPushConstantRange range{};
 	range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 	range.offset     = 0;
 	range.size       = sizeof(shaderio::ReSTIR_PTPushConstant);
 
+	VkDescriptorSetLayout setLayouts[2] = { staticDescPack.getLayout(), passDescPack.getLayout() };
 	VkPipelineLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	layoutInfo.setLayoutCount         = 2;
+	layoutInfo.pSetLayouts            = setLayouts;
 	layoutInfo.pushConstantRangeCount = 1;
 	layoutInfo.pPushConstantRanges    = &range;
 	if (vkCreatePipelineLayout(device, &layoutInfo, nullptr, &passLayout) != VK_SUCCESS) {
@@ -112,6 +226,7 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 	const std::filesystem::path shaderDir = std::filesystem::path(__FILE__).parent_path() / "shaders";
 	for (int i = 0; i < 5; ++i) {
 		const std::filesystem::path path = shaderDir / passes[i].file;
+		LOGI("ReSTIR_PT: compiling pass %d/5: %s (%s)\n", i + 1, passes[i].file, passes[i].entry);
 		VkShaderModuleCreateInfo    code = FzbRenderer::compileSlangShader(path, {});
 		if (code.pCode == nullptr || code.codeSize == 0) {
 			LOGE("ReSTIR_PT: %s did not compile (see the Slang diagnostics above)\n", path.string().c_str());
@@ -129,9 +244,8 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 		info.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = module;
 		info.stage.pName  = passes[i].entry;
-		// shade (index 4) binds the base class' set 0 (textures + outImage) and therefore needs the
-		// base pipeline layout; the other four use the ReSTIR_PT push-constant-only layout.
-		info.layout       = (i == 4) ? pipelineLayout : passLayout;
+		// S1d: every pass uses the two-set layout (set 0 = base pack, set 1 = reservoir).
+		info.layout       = passLayout;
 		const VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &passPipelines[i]);
 		if (result == VK_SUCCESS)
 			LOGI("ReSTIR_PT: pass %d/%d compiled: %s (%s)\n", i + 1, 5, passes[i].file, passes[i].entry);
@@ -142,6 +256,7 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 	}
 
 	passesReady = true;
+	LOGI("ReSTIR_PT: compilePasses done (passesReady = 1)\n");
 }
 
 void FzbRenderer::ReSTIR_PT::destroyPasses() {
@@ -165,22 +280,51 @@ void FzbRenderer::ReSTIR_PT::preRender() {
 	// Same hook as ReSTIR_GI2: path tracing counts frameIndex from 0, so the frame that completes
 	// the requested number of samples is saveFrame + 1.
 	if (ptSaveFrame >= 0 && Application::frameIndex == ptSaveFrame + 1) {
+		LOGI("ReSTIR_PT: save hook at frameIndex = %d (ptSaveFrame = %d)\n", Application::frameIndex, ptSaveFrame);
+		writeDump(Application::frameIndex - 1);
+		LOGI("ReSTIR_PT: dump step finished, snapshot next\n");
 		writeSnapshot(Application::frameIndex - 1);
+		LOGI("ReSTIR_PT: snapshot step finished (exitAfterSave = %d)\n", exitAfterSave);
 		ptSaveFrame = -1;
+		if (exitAfterSave != 0) {
+			LOGI("ReSTIR_PT: RESTIR_PT_EXIT_AFTER_SAVE=1 -> Application::app->close()\n");
+			Application::app->close();
+		}
 	}
 }
 
 void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	VkCommandBuffer cmd = cmdPtr[0];
+	LOGI("ReSTIR_PT::render: frameIndex = %d, size = %ux%u, reservoirBytes = %llu, passesReady = %d\n",
+	     Application::frameIndex, gBuffers.getSize().width, gBuffers.getSize().height,
+	     (unsigned long long)reservoirBytes, int(passesReady));
+
+	// The pass resources are created in init() while gBuffers is still 1x1; recreate them on the
+	// first render, when the real resolution is known.
+	{
+		const VkExtent2D s = gBuffers.getSize();
+		const VkDeviceSize need = VkDeviceSize(s.width) * s.height * sizeof(shaderio::PTReservoir);
+		if (need != reservoirBytes) {
+			if (reservoirBuf.buffer) Application::allocator.destroyBuffer(reservoirBuf);
+			if (stagingBuf.buffer) Application::allocator.destroyBuffer(stagingBuf);
+			reservoirBuf = {};
+			stagingBuf = {};
+			createPassResources();
+		}
+	}
 
 	// S1c: dispatch the shade pass (writes 0) instead of the base ray tracing.  Bind the base's
 	// set 0 / layout so the tonemap + viewport descriptor chain stays the one the app owns.
-	if (passesReady && passPipelines[4] != VK_NULL_HANDLE) {
+	if (passesReady && passPipelines[4] != VK_NULL_HANDLE && !passDescPack.getSets().empty()) {
 		const VkExtent2D size = gBuffers.getSize();
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1,
-		                        staticDescPack.getSetPtr(), 0, nullptr);
-		vkCmdDispatch(cmd, (size.width + 15) / 16, (size.height + 15) / 16, 1);
+		VkDescriptorSet sets[2] = { staticDescPack.getSet(0), passDescPack.getSet(0) };
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, sets, 0, nullptr);
+		const uint32_t gx = (size.width + 15) / 16, gy = (size.height + 15) / 16;
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[1]);  // initial (empty)
+		vkCmdDispatch(cmd, gx, gy, 1);
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);  // shade (writes 0)
+		vkCmdDispatch(cmd, gx, gy, 1);
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	}
 
@@ -190,9 +334,15 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 void FzbRenderer::ReSTIR_PT::writeSnapshot(int frameNumber) {
 	std::filesystem::path path =
 		std::filesystem::path(nvutils::getExecutablePath()).replace_filename("restir_pt_snapshot.png");
+	LOGI("ReSTIR_PT: writeSnapshot begin %s (frame %d, %dx%d)\n", path.string().c_str(), frameNumber,
+	     gBuffers.getSize().width, gBuffers.getSize().height);
 	Application::app->saveImageToFile(gBuffers.getColorImage(eImgTonemapped), gBuffers.getSize(), path.string());
-	LOGI("ReSTIR_PT: wrote %s (frame %d, %dx%d)\n", path.string().c_str(), frameNumber, gBuffers.getSize().width,
-	     gBuffers.getSize().height);
+	std::error_code pngEc;
+	const bool      pngExists = std::filesystem::exists(path, pngEc);
+	const auto      pngBytes  = pngExists ? std::filesystem::file_size(path, pngEc) : 0ull;
+	LOGI("ReSTIR_PT: writeSnapshot done %s (frame %d, %dx%d, exists = %d, %llu B)\n", path.string().c_str(),
+	     frameNumber, gBuffers.getSize().width, gBuffers.getSize().height, int(pngExists),
+	     (unsigned long long)pngBytes);
 }
 
 void FzbRenderer::ReSTIR_PT::uiRender() {

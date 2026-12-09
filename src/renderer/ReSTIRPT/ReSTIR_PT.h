@@ -29,6 +29,8 @@ public:
 
 private:
 	void compilePasses();
+	void createPassResources();
+	void writeDump(int frameNumber);
 	void destroyPasses();
 	void writeSnapshot(int frameNumber);
 
@@ -40,10 +42,18 @@ private:
 	int spatialNeighbors = 0;
 	int seedBase = 0;
 	int frameCap = 1;
+	// Automation: 1 = close the app right after the snapshot was written, so the logger flushes.
+	int exitAfterSave = 0;
 
 	bool passesReady = false;
 	VkPipelineLayout passLayout = VK_NULL_HANDLE;
 	std::array<VkPipeline, 5> passPipelines{};
+
+	// S1d: set 1 (reservoir SSBO + host-visible staging).  set 0 stays the base class' pack.
+	nvvk::Buffer reservoirBuf{};
+	nvvk::Buffer stagingBuf{};
+	nvvk::DescriptorPack passDescPack;
+	VkDeviceSize reservoirBytes = 0;
 };
 
 }
