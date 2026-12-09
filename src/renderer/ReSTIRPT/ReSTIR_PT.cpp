@@ -13,6 +13,7 @@
 
 #include <nvutils/file_operations.hpp>
 #include <nvutils/logger.hpp>
+#include <nvvk/helpers.hpp>
 
 namespace {
 
@@ -91,6 +92,20 @@ void FzbRenderer::ReSTIR_PT::init() {
 	// M-1 gate evidence: the scene must have exactly one active light so that PT's
 	// NEE_MAX_SAMPLE_NUM = 1 cannot drop one.
 	LOGI("ReSTIR_PT: renderer = ReSTIR_PT, numLights = %d\n", Application::sceneResource.sceneInfo.numLights);
+
+	// Startup observability for the closed form in gate1 / compare_energy.py: the parser needs the
+	// scene's own light[0] geometry (pos/edge1/edge2/color/intensity), not a hand-copied constant.
+	const int lightCount = std::clamp<int>(Application::sceneResource.sceneInfo.numLights, 0, LIGHT_COUNT);
+	for (int i = 0; i < lightCount; ++i) {
+		const shaderio::Light& light = Application::sceneResource.sceneInfo.lights[i];
+		LOGI("ReSTIR_PT: light[%d] type = %d pos = (%.6f, %.6f, %.6f) edge1 = (%.6f, %.6f, %.6f) "
+		     "edge2 = (%.6f, %.6f, %.6f) direction = (%.6f, %.6f, %.6f) color = (%.6f, %.6f, %.6f) "
+		     "intensity = %.6f SphericalRectangleSample = %d\n",
+		     i, int(light.type), light.pos.x, light.pos.y, light.pos.z, light.edge1.x, light.edge1.y,
+		     light.edge1.z, light.edge2.x, light.edge2.y, light.edge2.z, light.direction.x, light.direction.y,
+		     light.direction.z, light.color.x, light.color.y, light.color.z, light.intensity,
+		     int(light.SphericalRectangleSample));
+	}
 
 	LOGI("ReSTIR_PT::init: entering compilePasses\n");
 	compilePasses();
@@ -186,6 +201,7 @@ void FzbRenderer::ReSTIR_PT::destroyPassResources() {
 
 void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	const VkDevice device = Application::app->getDevice();
+	const VkExtent2D size = gBuffers.getSize();
 	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
 	VkBufferCopy region{ 0, 0, reservoirBytes };
 	vkCmdCopyBuffer(cmd, reservoirBuf.buffer, stagingBuf.buffer, 1, &region);
@@ -197,10 +213,35 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	barrier.size          = VK_WHOLE_SIZE;
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
 	                     &barrier, 0, nullptr);
+	// Columns 12-14 must be the save frame's accumulated *linear* image (eImgRendered), not a single
+	// sample's f*W: the M0 gate compares the 4096-frame mean against the closed form.  Same helper the
+	// base PT_SAVE_LINEAR path uses (PathTracingRenderer.cpp:493-530).
+	VkImage        linearImage       = VK_NULL_HANDLE;
+	VkDeviceMemory linearImageMemory = VK_NULL_HANDLE;
+	const VkResult linearResult      = nvvk::imageToLinear(cmd, device, Application::app->getPhysicalDevice(),
+	                                                       gBuffers.getColorImage(eImgRendered), size, linearImage,
+	                                                       linearImageMemory, VK_FORMAT_R32G32B32A32_SFLOAT);
 	Application::app->submitAndWaitTempCmdBuffer(cmd);
 
 	const shaderio::PTReservoir* res = reinterpret_cast<const shaderio::PTReservoir*>(stagingBuf.mapping);
-	const VkExtent2D size = gBuffers.getSize();
+
+	const char* linearBase     = nullptr;
+	size_t      linearRowPitch = 0;
+	bool        linearMapped   = false;
+	if (linearResult == VK_SUCCESS && linearImage != VK_NULL_HANDLE && linearImageMemory != VK_NULL_HANDLE) {
+		VkImageSubresource  subResource{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+		VkSubresourceLayout layout{};
+		vkGetImageSubresourceLayout(device, linearImage, &subResource, &layout);
+		void* mapped = nullptr;
+		if (vkMapMemory(device, linearImageMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped != nullptr) {
+			linearBase     = reinterpret_cast<const char*>(mapped) + layout.offset;
+			linearRowPitch = layout.rowPitch;
+			linearMapped   = true;
+		}
+	}
+	LOGI("ReSTIR_PT: dump linear readback (result = %d, mapped = %d, rowPitch = %zu)\n", int(linearResult),
+	     int(linearMapped), linearRowPitch);
+
 	std::filesystem::path path =
 		std::filesystem::path(nvutils::getExecutablePath()).replace_filename("restir_pt_debug.txt");
 	std::ofstream file(path, std::ios::binary);
@@ -213,19 +254,37 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	for (uint32_t y = 0; y < size.height; ++y) {
 		for (uint32_t x = 0; x < size.width; ++x) {
 			const shaderio::PTReservoir& r = res[size_t(y) * size.width + x];
-			// Columns (single source: build/logs/restir_pt/compare_energy.py).
-			// S1d has no main ray yet, so hitPos / matIdx / p_source / linearColor stay 0.
-			std::snprintf(line, sizeof(line), "%u %u 0 0 0 0 %.9g %.9g %.9g %.9g %.9g %u 0 0 0 0\n", x, y,
-			              r.radiance.x, r.radiance.y, r.radiance.z,
-			              r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f, r.pHat, r.hitCount);
+			// Columns: single source is build/logs/restir_pt/compare_energy.py (0-based, append only).
+			// 0-1 x/y, 2-4 hitPos(x1), 5 matIdx(x1), 6-8 f(z), 9 W, 10 pHat, 11 hitCount,
+			// 12-14 linearColor (save frame's accumulated linear image), 15 p_source.
+			const float W = r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f;
+			float       linearR = 0.0f, linearG = 0.0f, linearB = 0.0f;
+			if (linearBase != nullptr) {
+				const float* linearPix =
+				    reinterpret_cast<const float*>(linearBase + size_t(y) * linearRowPitch + size_t(x) * 16);
+				linearR = linearPix[0];
+				linearG = linearPix[1];
+				linearB = linearPix[2];
+			}
+			std::snprintf(line, sizeof(line),
+			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g\n", x, y,
+			              r.hitPos.x, r.hitPos.y, r.hitPos.z, r.matIdx, r.radiance.x, r.radiance.y,
+			              r.radiance.z, W, r.pHat, r.hitCount, linearR, linearG, linearB, r.pSource);
 			file << line;
 		}
 	}
 	file.close();
+	if (linearMapped)
+		vkUnmapMemory(device, linearImageMemory);
+	if (linearImageMemory != VK_NULL_HANDLE)
+		vkFreeMemory(device, linearImageMemory, nullptr);
+	if (linearImage != VK_NULL_HANDLE)
+		vkDestroyImage(device, linearImage, nullptr);
 	std::error_code dumpEc;
 	const auto      dumpBytes = std::filesystem::file_size(path, dumpEc);
-	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, %llu B on disk, ec=%d)\n", path.string().c_str(), frameNumber,
-	     size.width, size.height, (unsigned long long)dumpBytes, int(dumpEc.value()));
+	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, %llu B on disk, linear = %d, ec=%d)\n", path.string().c_str(),
+	     frameNumber, size.width, size.height, (unsigned long long)dumpBytes, int(linearMapped),
+	     int(dumpEc.value()));
 }
 
 void FzbRenderer::ReSTIR_PT::compilePasses() {
