@@ -74,6 +74,11 @@ private:
 	// Test-only J negative controls (RESTIR_PT_RC_JMODE): 0 = production, 1 = J:=1, 2 = |cos|,
 	// 3 = J sign flipped.  Each must turn the depth3 difference gate red (DEPTH3_CONTRACT §7.5).
 	int rcJMode = 0;
+	// GUARD (RESTIR_PT_ALLOW_CROSS_PIXEL, default 0): 1 arms the test-only REPROJ_OFFSET probe.  With 0,
+	// a temporal candidate whose source pixel is not the camera-reprojected pixel is discarded and counted
+	// (crossGuardFrames): feeding a neighbour's history into the temporal M accumulation is a bug that
+	// silently biases energy (withdrawn 2026-12-09: off8/off16 numbers are void for that reason).
+	int allowCrossPixel = 0;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.

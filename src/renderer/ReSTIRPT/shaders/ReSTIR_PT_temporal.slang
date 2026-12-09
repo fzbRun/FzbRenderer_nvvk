@@ -249,6 +249,15 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
             dbg.reprojOkSave = 1u;
 
             bool crossPixel = (prevPixel.x != int(threadIndex.x)) || (prevPixel.y != int(threadIndex.y));
+            // GUARD (DEPTH3_CONTRACT §8.1): a temporal candidate must come from the pixel the camera
+            // reprojects to.  A *spatially* different source feeds a neighbour's history into this pixel's
+            // temporal M accumulation (M += M_prev), which is silently biased; only the test-only
+            // REPROJ_OFFSET probe may do that, and it must say so explicitly.
+            if (crossPixel && pushConst.allowCrossPixel == 0) {
+                dbg.crossGuardFrames += 1u;
+                previous.pHat = 0.0f;
+                previous.weightSum = 0.0f;
+            }
             // M1-A reuse policy (2026-12-09): if the reprojected (cross-pixel) source has no estimate --
             // Finalize cleared it because its own canonical sample missed -- fall back to this pixel's own
             // previous reservoir.  Without the fallback the merge slot is empty and the frame can only
@@ -260,6 +269,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
             // measured off0 1.0236 / off8 1.9054, B3 0.534).  The reused direction stays the one this pixel
             // generated, so the sample and its p_source remain a matched pair.
             if (crossPixel && (previous.pHat <= 0.0f || previous.weightSum <= 0.0f)) {
+                dbg.fallbackFrames += 1u;  // M1-A policy: empty cross source -> this pixel's own history
                 prevIndex = index;
                 previous = reservoirPrev[prevIndex];
                 prevPixel = int2(threadIndex);

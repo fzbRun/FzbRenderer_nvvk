@@ -75,6 +75,12 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	rcLeScale = float(std::clamp(readEnvInt("RESTIR_PT_RC_LE_PCT", 100), 0, 10000)) / 100.0f;
 	rcMode = std::clamp(readEnvInt("RESTIR_PT_RC_MODE", rcMode), 0, 2);
 	rcJMode = std::clamp(readEnvInt("RESTIR_PT_RC_JMODE", rcJMode), 0, 3);
+	allowCrossPixel = readEnvInt("RESTIR_PT_ALLOW_CROSS_PIXEL", allowCrossPixel) != 0 ? 1 : 0;
+	// The offset probe is the only legitimate user of a cross-pixel temporal candidate.
+	if (reprojOffset != 0 && allowCrossPixel == 0) {
+		LOGW("ReSTIR_PT: reprojOffset != 0 but RESTIR_PT_ALLOW_CROSS_PIXEL is not set; the temporal"
+		     " pass will discard every cross-pixel candidate (guard).\n");
+	}
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -524,6 +530,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t suffixHitFrames = 0;      // depth3: reused suffixes whose new x3 was emissive
 	uint64_t jEvalFrames = 0;          // route B: frames where J was evaluated
 	uint64_t jRejectFrames = 0;        // route B: frames rejected by the [Jmin, Jmax] window (failJ)
+	uint64_t fallbackFrames = 0;       // M1-A policy: empty cross source -> own history fallback
+	uint64_t crossGuardFrames = 0;     // GUARD: cross-pixel temporal candidates discarded
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
 		const shaderio::PTDebugPixel& d = dbgPixels[i];
@@ -551,6 +559,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		suffixHitFrames += d.suffixHitFrames;
 		jEvalFrames += d.jEvalFrames;
 		jRejectFrames += d.jRejectFrames;
+		fallbackFrames += d.fallbackFrames;
+		crossGuardFrames += d.crossGuardFrames;
 	}
 	const auto rate = [](uint64_t numerator, uint64_t denominator) {
 		return denominator != 0 ? double(numerator) / double(denominator) : 0.0;
@@ -578,10 +588,13 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	// before looking at any energy number (DEPTH3_CONTRACT §5.3).
 	LOGI("ReSTIR_PT: save frame rates: acceptance=%.6f (hit/attempted), reprojection_success=%.6f "
 	     "(inbounds/receiver), hit2=%.6f (second segment / receiver), suffix_hit2=%.6f (suffix re-trace "
-	     "hit / suffix attempt), J_eval=%llu J_rejected=%llu J_reject_rate=%.6f\n",
+	     "hit / suffix attempt), J_eval=%llu J_rejected=%llu J_reject_rate=%.6f, fallback=%llu "
+	     "fallback_rate=%.6f (of receiver frames), cross_guard=%llu cross_guard_rate=%.6f\n",
 	     rate(hitPixels, attemptPixels), rate(reprojOkPixels, receiverPixels), rate(hit2Pixels, receiverPixels),
 	     rate(suffixHitFrames, suffixAttemptFrames), (unsigned long long)jEvalFrames,
-	     (unsigned long long)jRejectFrames, rate(jRejectFrames, jEvalFrames));
+	     (unsigned long long)jRejectFrames, rate(jRejectFrames, jEvalFrames),
+	     (unsigned long long)fallbackFrames, rate(fallbackFrames, receiverFrames),
+	     (unsigned long long)crossGuardFrames, rate(crossGuardFrames, receiverFrames));
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are
@@ -799,6 +812,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.rcLeScale        = rcLeScale;
 		pc.rcMode           = rcMode;
 		pc.rcJMode          = rcJMode;
+		pc.allowCrossPixel  = allowCrossPixel;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "

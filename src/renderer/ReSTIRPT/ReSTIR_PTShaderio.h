@@ -128,7 +128,10 @@ struct PTDebugPixel {
 	uint  jSaveBits;                         //112  asuint(J) of the save frame (dump col 19); 0 = no candidate
 	uint  jEvalFrames;                       //116  route B frames where J was evaluated (rejection denominators)
 	uint  jRejectFrames;                     //120  route B frames where J fell outside [Jmin, Jmax] (failJ)
-	uint  padDbg;                            //124  explicit padding: 128 B keeps sizeof % 8 == 0
+	uint  fallbackFrames;                    //124  M1-A policy: frames where the cross-pixel source was empty and
+	                                         //     the merge fell back to this pixel's own previous reservoir
+	uint  crossGuardFrames;                  //128  GUARD: cross-pixel temporal candidates discarded
+	uint  padDbg2;                           //132  explicit padding: 136 B keeps sizeof % 8 == 0
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -158,7 +161,11 @@ struct ReSTIR_PTPushConstant {
 	                       //     2 = E3: re-sample omega2 fresh at x2 every frame (structural negative control)
 	int rcJMode;           // 76  test-only (RESTIR_PT_RC_JMODE): 0 = production, 1 = J:=1,
 	                       //     2 = |cos| on both sides, 3 = J sign flipped (three negative controls)
-};                         // 80 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+	int allowCrossPixel;   // 80  GUARD (default 0): the temporal merge must never take a sample from a pixel
+	                       //     other than the one the camera reprojects to.  Only the test-only
+	                       //     REPROJ_OFFSET probe may enable it (RESTIR_PT_ALLOW_CROSS_PIXEL=1).
+	int pad6;              // 84  explicit padding: 88 B keeps sizeof % 8 == 0
+};                         // 88 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
@@ -186,7 +193,7 @@ static_assert(offsetof(PTReservoir, rcPos) == 96, "PTReservoir.rcPos");
 static_assert(offsetof(PTReservoir, rcNormal) == 108, "PTReservoir.rcNormal");
 static_assert(offsetof(PTReservoir, rcSuffixRad) == 120, "PTReservoir.rcSuffixRad");
 static_assert(offsetof(PTReservoir, rcMatIdx) == 132, "PTReservoir.rcMatIdx");
-static_assert(sizeof(PTDebugPixel) == 128, "PTDebugPixel sizeof changed");
+static_assert(sizeof(PTDebugPixel) == 136, "PTDebugPixel sizeof changed");
 static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
 static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");
 static_assert(offsetof(PTDebugPixel, mPrev) == 8, "PTDebugPixel.mPrev");
@@ -219,9 +226,11 @@ static_assert(offsetof(PTDebugPixel, hit2Frames) == 108, "PTDebugPixel.hit2Frame
 static_assert(offsetof(PTDebugPixel, jSaveBits) == 112, "PTDebugPixel.jSaveBits");
 static_assert(offsetof(PTDebugPixel, jEvalFrames) == 116, "PTDebugPixel.jEvalFrames");
 static_assert(offsetof(PTDebugPixel, jRejectFrames) == 120, "PTDebugPixel.jRejectFrames");
-static_assert(offsetof(PTDebugPixel, padDbg) == 124, "PTDebugPixel.padDbg");
+static_assert(offsetof(PTDebugPixel, fallbackFrames) == 124, "PTDebugPixel.fallbackFrames");
+static_assert(offsetof(PTDebugPixel, crossGuardFrames) == 128, "PTDebugPixel.crossGuardFrames");
+static_assert(offsetof(PTDebugPixel, padDbg2) == 132, "PTDebugPixel.padDbg2");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 80, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 88, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
@@ -241,6 +250,8 @@ static_assert(offsetof(ReSTIR_PTPushConstant, depth3) == 64, "ReSTIR_PTPushConst
 static_assert(offsetof(ReSTIR_PTPushConstant, rcLeScale) == 68, "ReSTIR_PTPushConstant.rcLeScale");
 static_assert(offsetof(ReSTIR_PTPushConstant, rcMode) == 72, "ReSTIR_PTPushConstant.rcMode");
 static_assert(offsetof(ReSTIR_PTPushConstant, rcJMode) == 76, "ReSTIR_PTPushConstant.rcJMode");
+static_assert(offsetof(ReSTIR_PTPushConstant, allowCrossPixel) == 80, "ReSTIR_PTPushConstant.allowCrossPixel");
+static_assert(offsetof(ReSTIR_PTPushConstant, pad6) == 84, "ReSTIR_PTPushConstant.pad6");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif
