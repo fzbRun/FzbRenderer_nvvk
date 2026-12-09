@@ -4,6 +4,9 @@ FzbRenderer 1.0 —— 基于 nvpro_core2 的 Vulkan 渲染器集合（光栅化
 **一个可执行文件，通过 `rendererInfo/rendererInfo.xml` 在十余个渲染器之间切换。**
 本文件是给 AI 代理的项目地图与工作约定。动手前先读这里，不要靠猜。
 
+> **ReSTIR 相关任务**先读 `src/renderer/ReSTIRPT/资料/ReSTIR_GI_PT_收尾与交接_2026-12-09.md`（约 4k token）。
+> 该目录其余 md 按需 grep，**不要整读**；读文档与开子 agent 的规矩见同目录 `如何访问信息.md`。
+
 ## 目录地图
 
 | 路径 | 作用 |
@@ -56,7 +59,8 @@ exe 通过编译期宏 `TARGET_EXE_TO_SOURCE_DIRECTORY` 回到**源码目录**�
 最小验证回路：
 
 1. 改 `rendererInfo.xml` 的 `<renderer type="...">` 与 `<sceneXML path="...">`
-2. 运行 exe，看 `_bin/Release/log_FzbRenderer_nvvk.txt`、stdout/stderr（**先看 `[SlangCompile]` 行**）
+2. 运行 exe，**把 stderr 重定向到文件**（`2> build\logs\stderr.txt`），先看里面的 `[SlangCompile]` 与 `Error compiling`。
+   `_bin/Release/log_FzbRenderer_nvvk.txt` 是**跑过一次才存在**的程序日志，且 `Stop-Process -Force` 时尾部可能没落盘——不要把它当唯一依据。
 3. 渲染器内置的 `saveFrame` / 截图，对比 `_bin/Release/*.png`
 
 - Validation layer 由 `nvvk::ValidationSettings` 配置（`Application.cpp`）。

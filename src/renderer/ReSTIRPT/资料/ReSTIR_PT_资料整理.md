@@ -1,5 +1,9 @@
 # ReSTIR PT 实现参考手册——从 RIS 到 ReSTIR Path Tracing
 
+> **用法（2026-12-09）**：本文是 **247 KB 的论文整理库**，**只 grep、不整读**（整读 ≈ 77k token，
+> 而且之后每步重发）。查公式编号/页码用 `grep "Eq 38"` 这类；命中的位置读 ±20 行。
+> 工程结论与当前状态见 `ReSTIR_GI_PT_收尾与交接_2026-12-09.md`；读文档的规矩见 `如何访问信息.md`。
+
 面向在 `src/renderer/ReSTIRPT/` 里从零实现 ReSTIR Path Tracing（Vulkan + Slang，参考 nvpro_core2）的工程师。本文不是论文翻译，而是把 13 份资料（合计 448 页）重新组织成「照着写代码」的顺序：先立符号与估计器，再逐级搭到 hybrid shift 的 Jacobian 与 reservoir 布局。
 
 ## 0 阅读导引
