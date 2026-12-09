@@ -11,6 +11,7 @@
 #include "MeshRenderer/MeshRenderer.h"
 #include "ReSTIRGI/ReSTIR_GI.h"
 #include "ReSTIRGI2/ReSTIR_GI2.h"
+#include "ReSTIRPT/ReSTIR_PT.h"
 #include "StochasticLightcuts/StochasticLightcuts.h"
 #include "VXPG/VXPG.h"
 #include "LPV/LPV.h"
@@ -30,6 +31,7 @@ enum FzbRendererType {
 	FZB_RENDERER_PATH_TRACING_KPCNN_DENOISING,
 	FZB_RENDERER_RESTIR_GI,
 	FZB_RENDERER_RESTIR_GI2,
+	FZB_RENDERER_RESTIR_PT,
 	FZB_RENDERER_STOCHASTIC_LIGHTCUTS,
 	FZB_RENDERER_VOLUMETRIC_FOG,
 	FZB_RENDERER_NEURALTEXTURECOMPRESSION_FOG,
@@ -48,6 +50,7 @@ std::map<std::string, FzbRendererType> RendererTypeMap{
 	{ "PathTracing_KPCNNDenoising", FZB_RENDERER_PATH_TRACING_KPCNN_DENOISING },
 	{ "ReSTIR_GI", FZB_RENDERER_RESTIR_GI },
 	{ "ReSTIR_GI2", FZB_RENDERER_RESTIR_GI2 },
+	{ "ReSTIR_PT", FZB_RENDERER_RESTIR_PT },
 	{ "StochasticLightcuts", FZB_RENDERER_STOCHASTIC_LIGHTCUTS },
 	{ "VolumetricFog", FZB_RENDERER_VOLUMETRIC_FOG },
 	{ "NeuralTextureCompression", FZB_RENDERER_NEURALTEXTURECOMPRESSION_FOG },
@@ -69,6 +72,7 @@ std::shared_ptr<FzbRenderer::Renderer> FzbRenderer::createRenderer(RendererCreat
 			case FZB_RENDERER_PATH_TRACING_KPCNN_DENOISING: return std::make_shared<PathTracing_KPCNNDenoising>(createInfo.rendererNode);
 			case FZB_RENDERER_RESTIR_GI: return std::make_shared<ReSTIR_GI>(createInfo.rendererNode);
 			case FZB_RENDERER_RESTIR_GI2: return std::make_shared<ReSTIR_GI2>(createInfo.rendererNode);
+			case FZB_RENDERER_RESTIR_PT: return std::make_shared<ReSTIR_PT>(createInfo.rendererNode);
 			case FZB_RENDERER_STOCHASTIC_LIGHTCUTS: return std::make_shared<StochasticLightcutsRenderer>(createInfo.rendererNode);
 			case FZB_RENDERER_VOLUMETRIC_FOG: return std::make_shared<VolumetricFog>(createInfo.rendererNode);
 			case FZB_RENDERER_NEURALTEXTURECOMPRESSION_FOG: return std::make_shared<NeuralTextureCompression>(createInfo.rendererNode);

@@ -3,9 +3,9 @@
 	<resolution width = "1280" height = "720" />
 	<sceneXML path = "veach-ajar" />	<!--simpleTest bearBox veach-ajar-dynamic  veach-ajar-2  veach-mis staircase_change staircase-dynamic dining-room veach-bidir yanYun ReSTIR_Test_Scene-->
 
-	<renderer type = "ReSTIR_GI2">  <!--LPV VRPG VXPG NPMPathGuiding PathTracing PathTracing_KPCNNDenoising VolumetricFog StochasticLightcuts ReSTIR_GI ReSTIR_GI2 Deferred  Mesh  NeuralTextureCompression ZhiHuCode-->
-		<maxDepth value = "4" />
-		<useNEE value = "false" />
+	<renderer type = "ReSTIR_PT">  <!--LPV VRPG VXPG NPMPathGuiding PathTracing PathTracing_KPCNNDenoising VolumetricFog StochasticLightcuts ReSTIR_GI ReSTIR_GI2 ReSTIR_PT Deferred  Mesh  NeuralTextureCompression ZhiHuCode-->
+		<maxDepth value = "2" />
+		<useNEE value = "true" />
 		<spp value = "1" />
 		<LPV>
 			<cascades value = "1" />
@@ -84,6 +84,21 @@
 			<spatialVisibility value = "1" />
 			<!-- 1 = 空间复用打 x_v→x_2 的 shadow ray（SPEC V19，必须）；0 = 省略可见性 = f 丢 V = 有偏（阴影边界漏光、方向偏亮） -->
 		</ReSTIR_GI2>
+
+		<ReSTIR_PT>
+			<spp value = "1" />
+			<!-- M0: frames accumulated by the PathTracingRenderer base; 1 = per-frame replace -->
+			<maxFrames value = "1" />
+			<saveFrame value = "-1" />
+			<!-- 在第 n 帧把 tonemap 结果存成 _bin/Release/restir_pt_snapshot.png（-1 关闭）；RESTIR_PT_SAVE_FRAME 可覆盖 -->
+			<debugDump value = "0" />
+			<!-- 1 = saveFrame 那一帧写 restir_pt_debug.txt；RESTIR_PT_DEBUG_DUMP 可覆盖 -->
+			<temporalReuse value = "0" />
+			<!-- M1 才实现；M0 必须 0 -->
+			<spatialNeighbors value = "0" />
+			<!-- M2 才实现；M0 必须 0（RESTIR_PT_SPATIAL_NEIGHBORS 可覆盖） -->
+			<seedBase value = "0" />
+		</ReSTIR_PT>
 
 		<VXPG>
 			<voxelResolution value = "64" />
