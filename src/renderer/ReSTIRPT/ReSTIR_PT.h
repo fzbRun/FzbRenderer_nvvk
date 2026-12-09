@@ -71,6 +71,9 @@ private:
 	// (reuse omega2 with the stored generating pdf), 1 = E2 recompute p2 at the current x2,
 	// 2 = E3 re-sample omega2 every frame (structural negative control).
 	int rcMode = 0;
+	// Test-only J negative controls (RESTIR_PT_RC_JMODE): 0 = production, 1 = J:=1, 2 = |cos|,
+	// 3 = J sign flipped.  Each must turn the depth3 difference gate red (DEPTH3_CONTRACT §7.5).
+	int rcJMode = 0;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.

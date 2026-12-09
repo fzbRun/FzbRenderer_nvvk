@@ -47,6 +47,10 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     outRes.rcP2 = 0.0f;
     outRes.rcFlags = 0u;
     outRes.pad3 = 0.0f;
+    outRes.rcPos = float3(0.0f);
+    outRes.rcNormal = float3(0.0f);
+    outRes.rcSuffixRad = float3(0.0f);
+    outRes.rcMatIdx = -1;
 
     // Same seed / jitter rule as the base path tracer raygen.  M1-B static control: when temporal
     // reuse is on, the jitter is pinned to the pixel centre so x1 stays fixed across frames (the
@@ -170,6 +174,13 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                 outRes.rcOutDir = dir2;
                 outRes.rcP2 = hit3.pdf;
                 outRes.rcFlags = ReSTIR_PT_RcHasSecond | (3u << ReSTIR_PT_RcPathLenShift);
+                // route B needs the vertex itself: x2 position/normal/material for the reconnection, and
+                // the suffix radiance (x3 is never stored).  x1_base is not stored -- the temporal pass
+                // reads it from the previous reservoir's hitPos.
+                outRes.rcPos = hit2.hitPos;
+                outRes.rcNormal = hit2.hitNormal;
+                outRes.rcSuffixRad = hit4.material.emissive * pushConst.rcLeScale;
+                outRes.rcMatIdx = x2MatIdx;
                 outRes.hitCount += 1u;  // the second-segment ray hit an emissive body
             }
         }

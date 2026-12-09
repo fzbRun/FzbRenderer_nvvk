@@ -74,6 +74,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// Test-only negative control for the depth3 difference gate: Le(x3) scaled by this percentage.
 	rcLeScale = float(std::clamp(readEnvInt("RESTIR_PT_RC_LE_PCT", 100), 0, 10000)) / 100.0f;
 	rcMode = std::clamp(readEnvInt("RESTIR_PT_RC_MODE", rcMode), 0, 2);
+	rcJMode = std::clamp(readEnvInt("RESTIR_PT_RC_JMODE", rcJMode), 0, 3);
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -106,8 +107,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "source reservoir as empty), visibility = %d (RESTIR_PT_VISIBILITY; 0 = skip visibleToSample on "
 	     "reused samples = GI2 negative-control equivalent), depth3 = %d (RESTIR_PT_DEPTH3; 0 = depth2 "
 	     "only), rcLeScale = %.3f (RESTIR_PT_RC_LE_PCT/100; test-only negative control), rcMode = %d "
-	     "(RESTIR_PT_RC_MODE; 1 = E2 recompute p2, 2 = E3 resample omega2)\n",
-	     reprojOffset, forceInvalid, forceEmptySrc, visibility, depth3, rcLeScale, rcMode);
+	     "(RESTIR_PT_RC_MODE; 0 = route B reconnect+J, 1 = route A direction reuse, 2 = resample omega2), "
+	     "rcJMode = %d (RESTIR_PT_RC_JMODE; 1 = J:=1, 2 = |cos|, 3 = -J; test-only negative controls)\n",
+	     reprojOffset, forceInvalid, forceEmptySrc, visibility, depth3, rcLeScale, rcMode, rcJMode);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -399,7 +401,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	LOGI("ReSTIR_PT: dump linear readback (result = %d, mapped = %d, rowPitch = %zu)\n", int(linearResult),
 	     int(linearMapped), linearRowPitch);
 
-	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 19\n";
+	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 20\n";
 	// M1-B self check channel + M1-A acceptance/reprojection counters (see PTDebugPixel).
 	const shaderio::PTDebugPixel* dbgPixels =
 	    reinterpret_cast<const shaderio::PTDebugPixel*>(debugStagingBuf.mapping);
@@ -423,9 +425,8 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 			// 12-14 linearColor (save frame's accumulated linear image), 15 p_source, 16 m_prev,
 			// 17 accept (M1-A: 1 iff the previous direction, re-traced from the current x1, hit an
 			// emissive body with f_cur > 0; 0 when not attempted or the retrace failed).
-			// 18 hit2 (depth3 route A: 1 iff the save frame's canonical sample reached the second
-			// segment, i.e. x2 non-emissive and x3 emissive; 0 otherwise.  Only meaningful when
-			// temporalReuse != 0, because the temporal pass is what publishes the flag.)
+			// 18 hit2 (depth3: 1 iff the save frame's canonical sample reached the second segment)
+			// 19 J    (route B: the accepted candidate's shift Jacobian of the save frame; 0 = none)
 			const float W = r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f;
 			float       linearR = 0.0f, linearG = 0.0f, linearB = 0.0f;
 			if (linearBase != nullptr) {
@@ -447,10 +448,10 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 					++premiseMismatch;
 			}
 			std::snprintf(line, sizeof(line),
-			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u %u\n", x, y,
+			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u %u %.9g\n", x, y,
 			              r.hitPos.x, r.hitPos.y, r.hitPos.z, r.matIdx, r.radiance.x, r.radiance.y,
 			              r.radiance.z, W, r.pHat, r.hitCount, linearR, linearG, linearB, r.pSource, d.mPrev,
-			              d.acceptSave, d.hit2Save);
+			              d.acceptSave, d.hit2Save, __builtin_bit_cast(float, d.jSaveBits));
 			file << line;
 		}
 	}
@@ -484,7 +485,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	logM1AStats(dbgPixels, size.width, size.height);
 	std::error_code dumpEc;
 	const auto      dumpBytes = std::filesystem::file_size(path, dumpEc);
-	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 19, %llu B on disk, linear = %d, ec=%d)\n",
+	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 20, %llu B on disk, linear = %d, ec=%d)\n",
 	     path.string().c_str(), frameNumber, size.width, size.height, (unsigned long long)dumpBytes,
 	     int(linearMapped), int(dumpEc.value()));
 }
@@ -521,6 +522,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t hit2Pixels = 0;           // save-frame pixels whose canonical sample has a second segment
 	uint64_t suffixAttemptFrames = 0;  // depth3: reused suffixes re-traced
 	uint64_t suffixHitFrames = 0;      // depth3: reused suffixes whose new x3 was emissive
+	uint64_t jEvalFrames = 0;          // route B: frames where J was evaluated
+	uint64_t jRejectFrames = 0;        // route B: frames rejected by the [Jmin, Jmax] window (failJ)
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
 		const shaderio::PTDebugPixel& d = dbgPixels[i];
@@ -546,6 +549,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		hit2Pixels += d.hit2Save != 0 ? 1u : 0u;
 		suffixAttemptFrames += d.suffixAttemptFrames;
 		suffixHitFrames += d.suffixHitFrames;
+		jEvalFrames += d.jEvalFrames;
+		jRejectFrames += d.jRejectFrames;
 	}
 	const auto rate = [](uint64_t numerator, uint64_t denominator) {
 		return denominator != 0 ? double(numerator) / double(denominator) : 0.0;
@@ -573,9 +578,10 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	// before looking at any energy number (DEPTH3_CONTRACT §5.3).
 	LOGI("ReSTIR_PT: save frame rates: acceptance=%.6f (hit/attempted), reprojection_success=%.6f "
 	     "(inbounds/receiver), hit2=%.6f (second segment / receiver), suffix_hit2=%.6f (suffix re-trace "
-	     "hit / suffix attempt)\n",
+	     "hit / suffix attempt), J_eval=%llu J_rejected=%llu J_reject_rate=%.6f\n",
 	     rate(hitPixels, attemptPixels), rate(reprojOkPixels, receiverPixels), rate(hit2Pixels, receiverPixels),
-	     rate(suffixHitFrames, suffixAttemptFrames));
+	     rate(suffixHitFrames, suffixAttemptFrames), (unsigned long long)jEvalFrames,
+	     (unsigned long long)jRejectFrames, rate(jRejectFrames, jEvalFrames));
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are
@@ -792,6 +798,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.depth3           = depth3;
 		pc.rcLeScale        = rcLeScale;
 		pc.rcMode           = rcMode;
+		pc.rcJMode          = rcJMode;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "

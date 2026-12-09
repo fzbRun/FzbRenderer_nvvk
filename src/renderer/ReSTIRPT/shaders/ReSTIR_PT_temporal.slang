@@ -79,6 +79,79 @@
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoirPrev_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirPrev;
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT, 1)]] RWStructuredBuffer<PTDebugPixel, ScalarDataLayout> debugBuffer;
 
+
+// depth3 route B (DEPTH3_CONTRACT §7): reconnect the stored x2 to THIS frame's receiver y1 and put the
+// shift Jacobian into the weight.  J = cos2y*|x2-x1_base|^2 / (cos2x*|x2-y1|^2), both cosines SIGNED
+// (never abs); this form -- SOURCE distance squared on top -- is the one a finite-difference test of the
+// shift mapping reproduces to 1e-8 (build/logs/restir_pt/j_fd_check.py, three geometries); the inverted
+// ratio is off by 18-107% and must not be used.  x1_base = previous.hitPos (each pixel writes its own x1
+// into hitPos every frame, so the source reservoir carries the receiver that generated the suffix).
+bool depth3RouteB(PTReservoir previous, CallablePayload surface, inout PTDebugPixel dbg,
+                  out float3 fOut, out float pHatOut, out float jOut) {
+    fOut = float3(0.0f);
+    pHatOut = 0.0f;
+    jOut = 0.0f;
+
+    const float3 y1 = surface.hitPos;
+    const float3 x1b = previous.hitPos;
+    const float3 x2 = previous.rcPos;
+    const float3 n2 = previous.rcNormal;
+    const float3 toCur = x2 - y1;
+    const float3 toBase = x2 - x1b;
+    const float dCur2 = dot(toCur, toCur);
+    const float dBase2 = dot(toBase, toBase);
+    if (!(dCur2 > 1e-8f) || !(dBase2 > 1e-8f)) {
+        dbg.reprojFailDegenerateFrames += 1u;  // degenerate distance (failDist)
+        return false;
+    }
+    const float3 wy = toCur * rsqrt(dCur2);      // y1 -> x2
+    const float3 wb = toBase * rsqrt(dBase2);    // x1_base -> x2
+    const float cos1 = dot(surface.hitNormal, wy);
+    const float cos2y = dot(n2, -wy);
+    const float cos2x = dot(n2, -wb);
+    const float cos2Out = dot(n2, previous.rcOutDir);
+    if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
+        dbg.failBacksideFrames += 1u;
+        return false;
+    }
+
+    float J = cos2y * dBase2 / (cos2x * dCur2);
+    if (pushConst.rcJMode == 1) {
+        J = 1.0f;  // negative control 1: pretend the shift is the identity
+    }
+    else if (pushConst.rcJMode == 2) {
+        J = abs(cos2y) * dBase2 / (abs(cos2x) * dCur2);  // negative control 2: drop the sign
+    }
+    else if (pushConst.rcJMode == 3) {
+        J = -J;  // negative control 3: flip the sign
+    }
+    dbg.jEvalFrames += 1u;
+    if (!isfinite(J) || !(J > 0.0f)) {
+        dbg.failBacksideFrames += 1u;
+        return false;
+    }
+    if (pushConst.rcJMode == 0 && (J < ReSTIR_PT_JMin || J > ReSTIR_PT_JMax)) {
+        dbg.jRejectFrames += 1u;  // failJ: reject, never clamp (clamping would bias)
+        return false;
+    }
+    if (pushConst.visibility != 0 && !visibleToSample(y1, x2)) {
+        dbg.failMissFrames += 1u;  // failV: connection blocked
+        return false;
+    }
+
+    float3 t2, b2;
+    orthonormalBasis(n2, t2, b2);
+    const float3x3 tbn2 = float3x3(t2, b2, n2);
+    const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[previous.rcMatIdx];
+    const float3 bsdf1 = getBSDF(surface.material, wy, surface.hitNormal, surface.outgoing, surface.TBN, true);
+    const float3 bsdf2 = getBSDF(mat2, previous.rcOutDir, n2, -wy, tbn2, true);
+    dbg.suffixHitFrames += 1u;
+    fOut = bsdf1 * cos1 * bsdf2 * cos2Out * previous.rcSuffixRad * J;
+    pHatOut = luminancePT(fOut);
+    jOut = J;
+    return pHatOut > 0.0f;
+}
+
 [numthreads(ReSTIR_PT_GroupSize, ReSTIR_PT_GroupSize, 1)]
 [shader("compute")]
 void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
@@ -105,6 +178,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
     // so the temporal pass only has to read it -- no extra ray, no seed drift.
     dbg.hit2Save = (canonical.rcFlags & ReSTIR_PT_RcHasSecond) != 0u ? 1u : 0u;
     dbg.hit2Frames += dbg.hit2Save;
+    dbg.jSaveBits = 0u;
 
     PTReservoir merged = canonical;
     float mPrev = 0.0f;
@@ -227,6 +301,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 bool candidateHit = false;
                 bool candidateIsDepth3 = false;  // the accepted candidate is a 2-vertex (indirect) path
                 float rcDensityScale = 1.0f;     // E2 only: p2_old/p2_new for the carried estimate
+                float rcJ = 0.0f;                // route B: the accepted candidate's Jacobian
                 float3 fPrev = float3(0.0f);
                 if (candidateValid) {
                     dbg.attemptSave = 1u;
@@ -257,6 +332,16 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                         // re-evaluated on the new x3 -- never reuse the stored pHat.
                         if (pushConst.depth3 != 0 && (previous.rcFlags & ReSTIR_PT_RcHasSecond) != 0u) {
                             dbg.suffixAttemptFrames += 1u;
+                            if (pushConst.rcMode == 1) {
+                                float jv = 0.0f;
+                                if (depth3RouteB(previous, surface, dbg, fPrev, pHatCurPrev, jv)) {
+                                    candidateHit = true;
+                                    candidateIsDepth3 = true;
+                                    rcJ = jv;
+                                    dbg.jSaveBits = asuint(jv);
+                                }
+                            }
+                            else {
                             // E3 (RESTIR_PT_RC_MODE=2, structural negative control): re-sample omega2 at
                             // the current x2 instead of reusing the stored direction.  The carried weight
                             // is deliberately left untouched, so this MUST move the difference gate.
@@ -306,17 +391,9 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                                     pHatCurPrev = luminancePT(fPrev);
                                     candidateHit = pHatCurPrev > 0.0f;
                                     candidateIsDepth3 = true;
-                                    // E2 (RESTIR_PT_RC_MODE=1): the carried estimate was built with the
-                                    // stored generating pdf p1*p2(old x2); reusing it with p2 recomputed at
-                                    // the CURRENT x2 rescales it by p2_old/p2_new.
-                                    if (pushConst.rcMode == 1) {
-                                        const float p2New = getPdf(hit2.material, suffixDir, hit2.hitNormal,
-                                                                   -previous.omega, hit2.TBN, true);
-                                        if (p2New > 0.0f && previous.rcP2 > 0.0f)
-                                            rcDensityScale = previous.rcP2 / p2New;
-                                    }
                                 }
                             }
+                        }
                         }
                         else {
                             dbg.failNonEmissiveFrames += 1u;
@@ -401,6 +478,12 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 if (candidateHit) {
                     candidateSample.radiance = fPrev;
                     candidateSample.pHat = pHatCurPrev;
+                    if (candidateIsDepth3 && pushConst.rcMode == 1 && rcJ > 0.0f) {
+                        // route B demarginalisation: the generating density expressed at the new receiver
+                        // is p_source/J, and it must travel with the sample (J appears exactly twice,
+                        // multiplied in w_prev and divided here).
+                        candidateSample.pSource = previous.pSource / rcJ;
+                    }
                     if (!candidateIsDepth3) {
                         // The reused direction now terminates on the emissive x2, so the carried path is
                         // one vertex shorter: the previous sample's suffix fields must not travel with it.
