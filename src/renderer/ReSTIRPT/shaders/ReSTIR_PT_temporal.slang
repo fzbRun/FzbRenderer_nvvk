@@ -29,10 +29,9 @@
 // stay data-independent: c = min(M_prev, mCap) only, m_prev = c/(1+c), m_c = 1 - m_prev, and M is merged
 // on EVERY frame with a candidate slot (M += M_prev, GI2 semantics) whether or not the candidate
 // produced a sample.  What changes is the candidate's *weight* when the previous reservoir exists but
-// cannot produce a sample: instead of w_prev = 0 (the old behavior, which still charged the canonical
-// sample the 1/(1+c) share and therefore lost 20/21 of the energy on every such frame:
-// RESTIR_PT_FORCE_INVALID=1 measured 4096-frame energy = 1/21 = 0.048; it now measures 1.000268 with
-// off0 unchanged byte for byte), the previous estimate is carried as a scalar,
+// cannot produce a sample: instead of w_prev = 0 (the old behavior, which in the degenerate
+// "every candidate invalid" probe measured 4096-frame energy = 1/21 = 0.048; it now measures 1.000268
+// with off0 unchanged byte for byte), the previous estimate is carried as a scalar,
 // w_prev = m_prev * previous.weightSum.  For a same-pixel reuse (J = 1, the sample direction is
 // unchanged) that scalar is exactly what the valid branch degenerates to when P_prev == P_cur, and it
 // makes the recursion O_t = m_c*s_c + m_prev*O_{t-1} hold with constant coefficients, i.e. a fixed point
@@ -46,18 +45,24 @@
 // frames on the analytic fixture), which would otherwise be zeroed by Finalize's pHat <= 0 clear.
 // Cross-pixel invalid candidates keep w_prev = 0: the scalar carry has no room for the shift, (x1_prev ->
 // x1) spatial bias must not leak into the A1 energy gate (depth3 reconnection owns that case).
-// Still open (2026-12-09, round 2): cross-pixel reuse is dark -- off2/off8 global 0.7396/0.4308, identical
-// to before the scalar carry (the branch is not reached there).  The loss sits in the *empty* candidate
-// slot, i.e. the reprojected source pixel's own reservoir was cleared by Finalize:
-// RESTIR_PT_FORCE_EMPTY_SRC=1, which makes every cross-pixel source look empty, reproduces the
-// invalid-only signature -- off8 0.0554 / off2 0.0499 global, block median 0.0484 / 0.0482 (= 1/21) --
-// while off0 stays bit-identical.  Fixing that slot the obvious way (w_prev = 0, canonical at full
-// weight, M = 1) was implemented and rejected: it turns the under-count into a 1/N over-shoot (off0
-// 1.9168 / 1.3555 / 1.0935 / 1.0236 at 64 / 256 / 1024 / 4096 frames, B3 64-vs-4096 = 0.534, off2
-// 1.4657, off8 1.9054), because the carried value is hit-conditioned while M = 1 gives it m_prev = 1/2
-// instead of 1/21.  Dropping the P_cur/pHat_prev factor as well gives 1.0236 / 1.1786 / 1.7136 (B3 still
-// 0.534), so that ratio is a second, smaller over-count.  A bookkeeping switch alone only moves the energy
-// between the two error signs; the shift/reconnection mapping (depth3) owns the rest.
+// M1-A closed 2026-12-09 on: off0 unbiased (1.000268 global / 0.998866 block median, B3 0.9992,
+// invalid-only 1.000268, empty-slot reuse policy in place).  KNOWN RESIDUAL, NOT A GATE: off2/off8 are
+// still ~10% low (0.8780/0.8988 global; off8 block median 1.1025 > 1, i.e. a spatial redistribution).
+// It is the acceptance/reconnection error of *cross-pixel direction* reuse and belongs to depth3.
+//
+// DO NOT RETRY (measured, three times):
+//  1. "Empty slot => canonical at full weight".  The image is the per-frame mean of the estimate and a
+//     deposited sample is re-added by every later frame's carry, so the total gain is
+//     sum_k m_prev^k = 1/(1-m_prev) = 1+c.  Depositing m_c*s gives gain 1; depositing the full s while
+//     the carry is live gives 1+c (measured off0 1.0236 / off2 1.4657 / off8 1.9054, B3 0.534; 1-D
+//     simulation in build/logs/restir_pt/sim_merge.py reproduces 2.08/1.68/1.17/1.03).  So 1/(1+c) is an
+//     amortisation rate, not lost energy (off0 1.000268 + B3 0.9992 prove it), and the deposit weight is
+//     the wrong knob for the empty slot.
+//  2. "M = 1 restart" (drop the carry and reset the confidence).  Same over-count, same 1/N transient.
+//  3. "m_c = 1 on invalid candidates" (0a046fa).  +11.3% on off0, B3 0.588.
+//  The correct fix was a reuse-policy one: when the cross-pixel source is empty, keep the history chain
+//  alive by falling back to this pixel's own previous reservoir (see the fallback below).  off8 went
+//  0.4308 -> 0.8988 with off0 byte-identical.
 // The static-control self check below only judges m_prev == c/(1+c) on pixels where the premise
 // P_prev == P_cur holds, i.e. the reprojected pixel is this same pixel (cross-pixel / camera motion is
 // outside the identity's proof).
@@ -154,7 +159,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
     }
 
     if (reprojectionOk) {
-        const uint prevIndex = uint(prevPixel.y) * uint(pushConst.screenWidth) + uint(prevPixel.x);
+        uint prevIndex = uint(prevPixel.y) * uint(pushConst.screenWidth) + uint(prevPixel.x);
         PTReservoir previous = reservoirPrev[prevIndex];
         // The previous pixel must have had a receiver too, otherwise there is no target to reuse.
         if (previous.matIdx < 0) {
@@ -164,8 +169,23 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
             dbg.reprojOkFrames += 1u;
             dbg.reprojOkSave = 1u;
 
-            const bool crossPixel =
-                (prevPixel.x != int(threadIndex.x)) || (prevPixel.y != int(threadIndex.y));
+            bool crossPixel = (prevPixel.x != int(threadIndex.x)) || (prevPixel.y != int(threadIndex.y));
+            // M1-A reuse policy (2026-12-09): if the reprojected (cross-pixel) source has no estimate --
+            // Finalize cleared it because its own canonical sample missed -- fall back to this pixel's own
+            // previous reservoir.  Without the fallback the merge slot is empty and the frame can only
+            // write the canonical sample at the m_c share, with no carry: the direction-reuse chain dies
+            // and off2/off8 go dark (measured 0.7396/0.4308 global; with the fallback 0.8780/0.8988, while
+            // off0 is bit-identical because prevIndex == index there).  Keeping the history chain alive is
+            // the fix; the deposit weight must NOT be raised to compensate (a full-weight deposit while the
+            // carry is live has total gain sum_k m_prev^k = 1/(1-m_prev) = 1+c, i.e. a (1+c)x double count:
+            // measured off0 1.0236 / off8 1.9054, B3 0.534).  The reused direction stays the one this pixel
+            // generated, so the sample and its p_source remain a matched pair.
+            if (crossPixel && (previous.pHat <= 0.0f || previous.weightSum <= 0.0f)) {
+                prevIndex = index;
+                previous = reservoirPrev[prevIndex];
+                prevPixel = int2(threadIndex);
+                crossPixel = false;
+            }
             // M1-A diagnostic (RESTIR_PT_FORCE_EMPTY_SRC, test only): make every cross-pixel candidate look
             // like an empty source reservoir (pHat = weightSum = 0), i.e. exactly what a cleared previous
             // pixel carries.  Same-pixel candidates are untouched, so off0 stays the self-pixel control.
