@@ -311,6 +311,8 @@ PT（useNEE=true，单灯场景）
 - **帧数**：`PT_SAVE_FRAME=511` 才是"512 个样本"（帧号 0..511）。`[README.md:203]`
 - **线性域**：能量比对必须用 `PT_SAVE_LINEAR` 的 RGBA32F 文本，不能用 8bit tonemapped。`[本仓库实测 PathTracingRenderer.cpp:488-499]`
 - **provenance**：参考图必须记录 `useNEE`、实际编译的 shader、灯/材质数值、帧数。`[README.md:205]`
+- **权威参考固定为** `build/logs/restir_pt/pt_reference.png`（`restir_gi2_analytic`，127,142 B）与其 `pt_reference_linear.txt`；两个文件在 `build/logs/restir_pt/runs/PT_REF_ana_*` 有同 hash 副本。
+- **`_bin/Release` 下的同名 `pt_*` 不是 M-1 参考**：那是 veach-ajar 的 4096 帧件（2026-12-09 已改名为 `pt_reference_veachajar.png` / `pt_linear_veachajar.txt`），不要拿它来对。
 
 ---
 
