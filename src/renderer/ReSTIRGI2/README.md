@@ -16,7 +16,7 @@
 <renderer type = "ReSTIR_GI2">
     <neeAtX1 value="0"/> <zeroDeclaredEmitterHit value="1"/>
     <spp value="1"/> <maxFrames value="512"/> <mode value="1"/>
-    <spatialNeighbors value="0"/> <spatialRadius value="20"/> <spatialVisibility value="1"/>
+    <spatialNeighbors value="4"/> <spatialRadius value="20"/> <spatialVisibility value="1"/>
     <temporalJacobian value="1"/> <mCap value="20"/> <accumulate value="0"/>
 </renderer>
 ```
@@ -83,8 +83,8 @@
 
 ## 3. spatial 复用 `k>0` 的偏差（**已修复 2026-12-08**；修复前线性块中位 **+51.5%** / 线性全局 **+8.2%**）
 
-**默认 `spatialNeighbors = 0` 是修复前为规避它而定**；修复后偏差 ≤0.2%，翻回 >0 属策略决定（见 §6 U1）。
-下面保留修复前的实测数字与排除过程，作为历史与方法记录。
+**默认值已翻回 `spatialNeighbors = 4`**（`rendererInfo.xml`，commit `939dbe6`）：修复后 k=1/2/3 的偏差 ≤0.2%，
+`k>0` 剩下的代价只是性能。下面保留修复前的实测数字与排除过程，作为历史与方法记录。
 
 - **事实（按域分开，别混用）**：`k3/k0` = **+11.6%（tonemapped 全局）** / +15.9%（tonemapped 块中位）/
   **+8.2%（线性全局，1.1136→1.2046）** / **+51.5%（线性块中位，0.9908→1.5012）**。
@@ -141,7 +141,8 @@
   该场景单样本命中率约 1%，5 个样本全不中的概率 ≈ 94.5%（与实测吻合）。canonical 每帧在整个半球重采样，
   所以这是**方差**（累积 N 帧残差 ~1/√N），不是支撑缺口。真缺口只会在"丢弃 `p̂=0` 的 canonical 样本"或
   "canonical 被限制成有限条路径（PT 的 path tree）"时出现，症状是收敛到偏暗的固定值。
-- **默认值**：修复后实测偏差 ≤0.2% ⇒ `spatialNeighbors` 的默认值可以翻回 >0（本轮未改，属策略决定）。
+- **默认值**：修复后实测偏差 ≤0.2% ⇒ 已翻回 `spatialNeighbors = 4`（`rendererInfo.xml`，commit `939dbe6`）。
+  冻结基线仍是 `spatialNeighbors=0` 的 6 个 SHA，跑回归时要**显式设 0**，别用默认值。
 
 ### 已完成与下一步
 
@@ -214,7 +215,7 @@ f32 069A0D631F49CA10733F593B63668FE0F1D4E34E0FE3650A024E2835E492DA0A
 
 | # | 问题 | 关闭条件 |
 |---|---|---|
-| U1 | ~~spatial `k>0` 的偏差~~ **已修复（2026-12-08）**：根因是 canonical 的 MIS 权重用了 `1−Σ_j m_j(Y_j)`（各邻居自己的 y）而非 Eq 38 的 `m_c(Y_c)`；A 的解析偏差 `(1−F_C)·k²/(k+1)²` 保留作历史 | 修复后闭式解 k=1/2/3 ≤0.15%、roughConductor <0.2%、6 基线 SHA 不变；指纹 `E[m_c]` 按 `q_c` 分组四项全中 `1/C+q_c/C²`（`VERIFY_canonical_mis.md` §4.1）；canonical 的 `V` 已在 veach-ajar 上 A/B 验证（`w>0` 占 `pc>0` 的 37.4%，全图能量 +0.83%，是份额记账修正、不是可见亮度）；默认值仍为 0 属策略决定 |
+| U1 | ~~spatial `k>0` 的偏差~~ **已修复（2026-12-08）**：根因是 canonical 的 MIS 权重用了 `1−Σ_j m_j(Y_j)`（各邻居自己的 y）而非 Eq 38 的 `m_c(Y_c)`；A 的解析偏差 `(1−F_C)·k²/(k+1)²` 保留作历史 | 修复后闭式解 k=1/2/3 ≤0.15%、roughConductor <0.2%、6 基线 SHA 不变；指纹 `E[m_c]` 按 `q_c` 分组四项全中 `1/C+q_c/C²`（`VERIFY_canonical_mis.md` §4.1）；canonical 的 `V` 已在 veach-ajar 上 A/B 验证（`w>0` 占 `pc>0` 的 37.4%，全图能量 +0.83%，是份额记账修正、不是可见亮度）；默认值已翻为 4（`939dbe6`），但**冻结基线仍是 `spatialNeighbors=0` 的 6 个 SHA**，回归时显式设 0 |
 | U2 | **M-cap 有偏量级（只量不修）** | canonical 未命中时 `W_new = (20/21)·W_prev`，约 200 帧几何衰减到 0 ⇒ 50% 黑像素；这是**设计取舍**。只量：记录 4096 帧的偏差量级与支撑率，不修 |
 | U3 | 绝对标定（完整 GI 未做） | `restir_gi2_analytic` 的**直射**闭式解标定已完成（k=0 0.998，几何从 `hitPos` dump 实测）；完整 GI/多跳仍无绝对参考 |
 | U4 | back side 拒绝覆盖不足 | 目前只在 `multilight` + `CAMERA_PAN=104` + `SAVE_FRAME=7` 上出现 21 次（0.009%），`STRIDE=2` 才看得到 |

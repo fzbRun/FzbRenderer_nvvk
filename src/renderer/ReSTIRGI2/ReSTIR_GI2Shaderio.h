@@ -263,11 +263,12 @@ struct ReSTIR_GI2Constant {
 	// generated with (informational here, the table itself is pre-scaled on the CPU side);
 	// spatialVisibility != 0 traces the x_v -> x_2 shadow ray required by SPEC V19 / A4.
 	//
-	// DEFAULT 0 (correctness first): the defensive pairwise MIS has a known k-dependent bias
-	// (k=1 +5.2%, k=3 +13.6% tonemapped block median, linear reservoir term +12.2% / +29.1%, and
-	// +10.7% on the converged image at k=3), so a non-zero default would contaminate every later
-	// comparison.  k > 0 is opt in and must be reported together with that known bias.  The cost of
-	// k = 0 is only noise (cross seed sqrt(var) 16.75 vs 9.80 on veach-ajar).
+	// The struct default is 0, but the shipped config sets 4 (rendererInfo.xml, commit 939dbe6).  The
+	// k-dependent bias this field used to carry (k=1 +5.2%, k=3 +13.6% tonemapped block median) was a
+	// canonical MIS evaluation bug, fixed in 99d338d: after the fix k=1/2/3 measure <=0.2% on the
+	// closed-form fixtures and the fingerprint E[m_c] = 1/C + q_c/C^2 matches (VERIFY_canonical_mis.md).
+	// k = 0 stays available and costs only noise (cross seed sqrt(var) 16.75 vs 9.80 on veach-ajar); the
+	// frozen 6-SHA baselines were recorded with k = 0, so a regression run must set it explicitly.
 	int        spatialNeighbors  = 0;   // 48
 	int        spatialRadius     = 20;  // 52
 	int        spatialVisibility = 1;   // 56
