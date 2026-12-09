@@ -270,7 +270,7 @@ F(Y) = β · m_t(ω_k) · f( y_{k-1} → y_k )/p(ω^y_{k-1}) · f( y_k → y_{k+
 | `restir_gi2_analytic` | **1**（area） | 否（2 块面正交） | **是**（直射项，k=0 实测 0.998） | **能**（M-1 实测 PT/闭式解 1.000077） |
 | `restir_gi2_analytic_f90` | 1（area） | 否 | 直射项同上 | 能（交叉验证用；M-1 实测 0.999583） |
 | `restir_gi2_analytic_rough` | 1（area） | 否 | 否（roughConductor） | 只能判"k/k0 < 0.2%"这类相对量 |
-| `ReSTIR_Test_Scene` | 1（area）**但坏**：`<light>` 的 `instanceRef` 指向被注释掉的实例（`sceneInfo.xml:354-368` 注释、`:417` 引用）⇒ 功率断言 = inf | 是（地板 + 多物体） | 否 | **不能直接用**——要先修场景或换场景 |
+| `ReSTIR_Test_Scene` | 1（area）**但坏**：`<light>` 的 `instanceRef` 指向被注释掉的实例（`<light>` 在 `:413-418`，`:417` 的 `instanceRef id="Light_white"` 指向 `:371-379` 的实例，而那个实例落在 `:370-406` 的注释块里）⇒ 功率断言 = inf | 是（地板 + 多物体） | 否 | **不能直接用**——要先修场景或换场景 |
 | `simpleTest` | 1（area） | 弱 | 否 | 只做 smoke |
 | `nvvk` | 1，但是 **`type="point"`** | 否 | 否 | **不建议**：点是 delta 灯（`pdf=1`），PT 与 GI 两侧都支持（`pathTracingCommon.slang:341`、`ReSTIR_GI2_common.slang:781`），但两边走的是**同一套 delta 采样**，"一致"几乎是同义反复，且没有闭式解 ⇒ 只能当 smoke |
 | `veach-ajar` | **1**（area；directional 在 `:379-385` 注释里） | 是 | 否 | **能**——单灯 + 有遮挡，是最接近真实场景的参考；前提是 `maxDepth=2` + 线性域 |
@@ -285,7 +285,7 @@ F(Y) = β · m_t(ω_k) · f( y_{k-1} → y_k )/p(ω^y_{k-1}) · f( y_k → y_{k+
    首版可以**先不做**发光三角形，但那样只能跑 analytic 系列（`ReSTIR_Test_Scene` 的灯引用是坏的，见 §7.2）。
    要做，方案 A（均匀 + 别名表，面积 pdf → 立体角 pdf 换 `cos/r²`）是无偏且最简单的。`[推断]`
 2. **一个"多跳 + 单灯 + 有遮挡 + 灯合法"的夹具**（§7.2 里没有一个同时满足"灯合法 + 有遮挡"）。
-   首选**修 `ReSTIR_Test_Scene`**（把 `:354-368` 的 `Light_white` 实例解注释，或把 `:417` 的 `instanceRef` 指向一个活着的实例）；
+   首选**修 `ReSTIR_Test_Scene`**（把 `:370-406` 的注释块解开，或在 `:417` 改指向一个活实例）；
    若不想动既有场景，就**新建** `resources/restir_pt_*`（新目录不算改既有资源，见 §12）。新场景必须先过灯功率断言（§7.5）。
 
 ### 7.4 绝对参考的**三级链条**（这是 M-1 的核心）
