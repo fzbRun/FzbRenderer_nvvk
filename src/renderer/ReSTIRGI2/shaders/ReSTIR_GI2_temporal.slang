@@ -193,7 +193,10 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
         // J_t and a visibility ray for a weight that is then multiplied by 0 anyway.
         const bool previousHasNoRadiance = all(previousSample.radiance == float3(0.0f));
 
-        if (hasPreviousSample && !previousIsEnvironment && !previousHasNoRadiance) {
+        // temporalReuse == 0 takes the same 'previous sample unusable' path as an environment /
+        // no-radiance candidate: m_prev stays 0 and w_prev stays 0.  The merge below is skipped as
+        // well, so M_prev never enters M (no history: M = 1, weightSum = the canonical's only).
+        if (hasPreviousSample && pushConst.temporalReuse != 0 && !previousIsEnvironment && !previousHasNoRadiance) {
             // <temporalJacobian value="1"/> (M4 default): the real shift Jacobian, computed
             // from the *previous* frame's receiver geometry (receiverSource) and this
             // pixel's (receiverTarget).  0 keeps J_t = 1, the ReSTIR GI 2021 temporal stage
@@ -257,7 +260,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     GIReservoir reservoir = MakeGIReservoir(canonicalSample, 1.0f / pOmega, pHatCanonical, 1.0f - misWeightPrev);
 
-    if (hasPreviousSample) {
+    if (hasPreviousSample && pushConst.temporalReuse != 0) {
         // Zero weight candidates are merged all the same: M += M_prev and weightSum += 0
         // (SPEC 3.5 / V1).  pHat of the candidate must be p_hat evaluated at *this* receiver,
         // because it becomes the denominator if the candidate is selected.

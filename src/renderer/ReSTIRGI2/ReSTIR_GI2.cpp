@@ -221,6 +221,10 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	// M1 only: image space frame accumulation.  M2 defaults to 0 because the reservoir itself is
 	// reused across frames now, so a sliding average on top of it would count history twice (V8).
 	pushConstant.accumulate = readXmlInt(block, "accumulate", 0, 0, 1);
+	// Temporal reuse switch (default 1).  0 = the temporal pass does not merge the previous frame's
+	// reservoir at all: M stays 1 and weightSum is the canonical sample's only.  Unlike
+	// <maxFrames> = 1 this keeps the frame budget, and unlike mCap = 0 it does not touch M's semantics.
+	pushConstant.temporalReuse = readXmlInt(block, "temporalReuse", 1, 0, 1);
 	// 1 (M4 default) = the real shift Jacobian computed from the previous frame's G-buffer (SPEC
 	// section 5); 0 = J_t = 1, the ReSTIR GI 2021 temporal stage of SPEC appendix A3.  M4 flips the
 	// default (A3: "M4 翻成默认 1"), xml / RESTIR_GI2_TEMPORAL_JACOBIAN can still force 0 for the A/B.
@@ -351,10 +355,13 @@ ReSTIR_GI2::ReSTIR_GI2(pugi::xml_node& rendererNode) {
 	readEnvInt("RESTIR_GI2_DUMP_AT_SAVE", debugDumpAtSave, 0, 1);
 	readEnvInt("RESTIR_GI2_ACCUMULATE", pushConstant.accumulate, 0, 1);
 	readEnvInt("RESTIR_GI2_TEMPORAL_JACOBIAN", pushConstant.temporalJacobian, 0, 1);
+	readEnvInt("RESTIR_GI2_TEMPORAL_REUSE", pushConstant.temporalReuse, 0, 1);
 	readEnvInt("RESTIR_GI2_CAMERA_PAN", cameraPanPixels, 0, 4096);
 	readEnvInt("RESTIR_GI2_CAMERA_PAN_FRAMES", cameraPanFrames, 0, 4096);
 	readEnvInt("RESTIR_GI2_DEBUG_DUMP_STRIDE", debugDumpStride, 1, 64);
 	readEnvInt("RESTIR_GI2_SPATIAL_NEIGHBORS", pushConstant.spatialNeighbors, 0, ReSTIR_GI2_MaxSpatialNeighbors);
+	// Restore point of the "Spatial reuse" checkbox: the parsed non-zero count, else 4.
+	spatialNeighborsBackup = (pushConstant.spatialNeighbors > 0) ? pushConstant.spatialNeighbors : 4;
 	// The radius is baked into the offset table at init(), so this only takes effect on a fresh run.
 	readEnvInt("RESTIR_GI2_SPATIAL_RADIUS", pushConstant.spatialRadius, 1, 127);
 	readEnvInt("RESTIR_GI2_SPATIAL_VISIBILITY", pushConstant.spatialVisibility, 0, 1);
@@ -542,117 +549,166 @@ void ReSTIR_GI2::uiRender() {
 		// parameters -- this renderer has no hybrid shift (so no d_min / alpha_min) and implements no
 		// bias correction (the pairwise MIS of SPEC 4.2 already gives the partition of unity), so a
 		// widget for them would be a lie.  They arrive with the PT stage.
+		//
+		// The CollapsingHeaders below are *grouping only*: they do NOT correspond to pass boundaries
+		// (initial / temporal / spatial / shade all run every frame).  Collapsing one hides widgets,
+		// never a pass.  Each PE::begin()/PE::end() pair stays inside one header so the two-column
+		// PropertyEditor table never spans a header boundary.
+		ImGui::TextDisabled("Frame: %d", pushConstant.frameIndex);
 		PE::begin();
-		UIModified |= PE::DragInt("Max Frames", &maxFrames);
 		UIModified |= PE::DragInt("spp", &pushConstant.spp, 1, 1, 16);
-		UIModified |= PE::DragInt("M Cap", &mCap, 1, kGIReservoirMCapMin, kGIReservoirMCapMax);
-		// M5b: seed base, the knob of the paired-seed matrix experiment (env RESTIR_GI2_SEED_BASE is
-		// enough for scripted runs; the widget is here so an A/B can be clicked through).
-		UIModified |= PE::DragInt("Seed Base", &seedBase, 1, kSeedBaseMin, kSeedBaseMax);
 		PE::end();
-		// Same range as the xml parser (readXmlInt(..., 1, MAX_FRAME)); DragInt alone lets the value
-		// go to 0 / negative, which would silently disable the temporal window and the frame budget.
+		if (pushConstant.spp != 1)
+			ImGui::TextDisabled("spp > 1 is ignored: this renderer always feeds 1 canonical sample per pixel");
+
+		if (ImGui::CollapsingHeader("Estimator", ImGuiTreeNodeFlags_DefaultOpen)) {
+			UIModified |= ImGui::Combo("Mode", &pushConstant.mode, "0: f / p_source (no reservoir)\0" "1: f * W (reservoir)\0");
+			PE::begin();
+			UIModified |= PE::DragInt("Seed Base", &seedBase, 1, kSeedBaseMin, kSeedBaseMax);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("seed base %d: shifts xxhash32(pixel, frame) in initialMain + spatialMain; "
+								  "changing it restarts the temporal history", seedBase);
+			PE::end();
+			// Phase A: the x1 NEE switch, default OFF.  "NEE at x1" OFF drops the directLight term and
+			// gates rule 1 off, so the BSDF sample at x2 carries the direct light: this is the shipped
+			// pure-BSDF-sampled direct light estimator.  ON restores the pre-Phase-A behaviour (x1 NEE
+			// direct light + rule 1, i.e. the BSDF sample must not repeat the emitter).
+			bool neeAtX1 = pushConstant.neeAtX1 != 0;
+			if (ImGui::Checkbox("NEE at x1 (direct light)", &neeAtX1)) {
+				pushConstant.neeAtX1 = neeAtX1 ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("OFF (default): directLight = 0 and rule 1 is gated off -- the BSDF sample at x2 "
+								  "carries the direct light (noisier, unbiased). ON: x1 NEE direct light + rule 1 zeroes "
+								  "declared-emitter hits at x2 (pre-Phase-A behaviour).");
+			bool zeroDeclaredEmitterHit = pushConstant.zeroDeclaredEmitterHit != 0;
+			if (ImGui::Checkbox("Zero declared emitter hit at x2", &zeroDeclaredEmitterHit)) {
+				pushConstant.zeroDeclaredEmitterHit = zeroDeclaredEmitterHit ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Only active while NEE at x1 is ON: OFF + NEE at x1 OFF = BSDF-only estimator "
+								  "(unbiased, noisy); it must converge to the neeAtX1 = 1 image.");
+			// Phase B: the NEE light list is the scene XML <light> array (SceneInfo.lights[]).
+			const int sceneLightCount = int(std::min(Application::sceneResource.sceneInfo.numLights, LIGHT_COUNT));
+			ImGui::TextDisabled("numLights: %d (LIGHT_COUNT = %d) / areaSampler: %d (0 = XML, 1 = area, 2 = solid angle)",
+								sceneLightCount, LIGHT_COUNT, areaSampler);
+		}
+
+		if (ImGui::CollapsingHeader("Temporal Result", ImGuiTreeNodeFlags_DefaultOpen)) {
+			bool temporalReuse = pushConstant.temporalReuse != 0;
+			if (ImGui::Checkbox("Temporal reuse", &temporalReuse)) {
+				pushConstant.temporalReuse = temporalReuse ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("OFF: the temporal pass does not merge the previous frame's reservoir at all -- "
+								  "M stays 1 and weightSum is the canonical sample's only.  This is NOT maxFrames = 1 "
+								  "(that still merges one frame) and NOT mCap = 0 (that clamps M).");
+			ImGui::BeginDisabled(pushConstant.temporalReuse == 0);
+			PE::begin();
+			UIModified |= PE::DragInt("Max Frames", &maxFrames);
+			UIModified |= PE::DragInt("M Cap", &mCap, 1, kGIReservoirMCapMin, kGIReservoirMCapMax);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("M cap %d: exit clamp M = min(M, mCap) + temporal c_prev = min(M_prev, mCap)", mCap);
+			PE::end();
+			bool temporalJacobian = pushConstant.temporalJacobian != 0;
+			if (ImGui::Checkbox("Temporal Jacobian (J_t)", &temporalJacobian)) {
+				pushConstant.temporalJacobian = temporalJacobian ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("off: J_t = 1 (ReSTIR GI 2021 temporal stage); on: real shift Jacobian");
+			bool accumulate = pushConstant.accumulate != 0;
+			if (ImGui::Checkbox("Accumulate (M1 sliding average)", &accumulate)) {
+				pushConstant.accumulate = accumulate ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("interlocked with temporal reuse: preRender() forces it back to 0 while temporal "
+								  "reuse is ON and maxFrames > 1 (V8: a sliding average on top of reservoir reuse "
+								  "counts history twice).  With temporal reuse OFF it stays on; accumulate now: %d",
+								  pushConstant.accumulate);
+			ImGui::EndDisabled();
+		}
+
+		if (ImGui::CollapsingHeader("Spatial Reuse", ImGuiTreeNodeFlags_DefaultOpen)) {
+			bool spatialEnabled = pushConstant.spatialNeighbors > 0;
+			if (ImGui::Checkbox("Spatial reuse", &spatialEnabled)) {
+				if (spatialEnabled) {
+					pushConstant.spatialNeighbors = std::clamp(spatialNeighborsBackup, 1, ReSTIR_GI2_MaxSpatialNeighbors);
+				} else {
+					spatialNeighborsBackup = std::max(1, pushConstant.spatialNeighbors);
+					pushConstant.spatialNeighbors = 0;
+				}
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("OFF: spatialNeighbors = 0.  The last non-zero count (%d) is restored on re-enable.",
+								  spatialNeighborsBackup);
+			ImGui::BeginDisabled(pushConstant.spatialNeighbors == 0);
+			PE::begin();
+			// Spatial reuse: the neighbour count is a push constant, so it can be edited at runtime; the
+			// offset table itself was baked with <spatialRadius> at start-up (restart to change it).
+			int spatialNeighbors = pushConstant.spatialNeighbors;
+			if (PE::DragInt("Spatial Neighbors", &spatialNeighbors, 1, 0, ReSTIR_GI2_MaxSpatialNeighbors)) {
+				pushConstant.spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_GI2_MaxSpatialNeighbors);
+				UIModified = true;
+			}
+			int spatialRadius = pushConstant.spatialRadius;
+			if (PE::DragInt("Spatial Radius (restart)", &spatialRadius, 1, 1, 127)) {
+				// Informational only: the int8 offset table was generated with the start-up radius
+				// (createNeighborOffsets), so the pixel radius only really changes after a restart.
+				pushConstant.spatialRadius = std::clamp(spatialRadius, 1, 127);
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("radius %d px (the offset table is baked at start-up: a new radius needs a "
+								  "restart), %u offsets", pushConstant.spatialRadius, (unsigned)ReSTIR_GI2_NeighborOffsetCount);
+			PE::end();
+			bool spatialVisibility = pushConstant.spatialVisibility != 0;
+			if (ImGui::Checkbox("Spatial visibility ray (x_v -> x_2)", &spatialVisibility)) {
+				pushConstant.spatialVisibility = spatialVisibility ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("visibility OFF = BIASED: the omitted shadow ray keeps f and p_hat positive on "
+								  "occluded connections => light leaks, too bright in shadow.  A/B diagnostic only, "
+								  "do not judge with MSE.  visibility now: %d", pushConstant.spatialVisibility);
+			ImGui::EndDisabled();
+		}
+
+		if (ImGui::CollapsingHeader("Debug")) {
+			PE::begin();
+			UIModified |= PE::DragInt("Debug Dump Stride", &debugDumpStride, 1, 1, 64);
+			// The widget stays a single value editor; editing it replaces whatever <saveFrame> list the xml
+			// or RESTIR_GI2_SAVE_FRAME produced (see applySingleSaveFrame).
+			const bool saveFrameEdited = PE::DragInt("Save Frame", &saveFrame, 1, -1, MAX_FRAME);
+			PE::end();
+			if (saveFrameEdited) {
+				UIModified = true;
+				applySingleSaveFrame(saveFrame);
+			}
+			bool debugDump = debugDumpUser != 0;
+			if (ImGui::Checkbox("Debug dump (W, p_source, M, pHat, m_i, linear color)", &debugDump)) {
+				// The user setting owns the dump file; the shader flag is recomputed in preRender().
+				debugDumpUser = debugDump ? 1 : 0;
+				pushConstant.debugDump = debugDumpUser;
+				UIModified = true;
+			}
+			ImGui::TextDisabled("snapshot / debug text are written after frame 'Save Frame'");
+			if (usesSaveFrameList())
+				ImGui::TextDisabled("multi frame list: %u frames left, names get _f<N>", (unsigned)pendingSaveFrames.size());
+		}
+
+		// Unconditional clamps: they must run even when the owning header is collapsed (DraggedInt alone
+		// lets a value leave the range the xml parser enforces).
 		maxFrames = std::clamp(maxFrames, 1, MAX_FRAME);
 		mCap = std::clamp(mCap, kGIReservoirMCapMin, kGIReservoirMCapMax);
 		seedBase = std::clamp(seedBase, kSeedBaseMin, kSeedBaseMax);
 		pushConstant.spp = std::clamp(pushConstant.spp, 1, 16);
-		ImGui::TextDisabled("Frame: %d", pushConstant.frameIndex);
-		if (pushConstant.spp != 1)
-			ImGui::TextDisabled("spp > 1 is ignored: this renderer always feeds 1 canonical sample per pixel");
-		ImGui::TextDisabled("M cap %d: exit clamp M = min(M, mCap) + temporal c_prev = min(M_prev, mCap)", mCap);
-		ImGui::TextDisabled("seed base %d: shifts xxhash32(pixel, frame) in initialMain + spatialMain; "
-							"changing it restarts the temporal history",
-							seedBase);
-
-		UIModified |= ImGui::Combo("Mode", &pushConstant.mode, "0: f / p_source (no reservoir)\0" "1: f * W (reservoir)\0");
-		// Phase B: the NEE light list is the scene XML <light> array (SceneInfo.lights[]).
-		const int sceneLightCount = int(std::min(Application::sceneResource.sceneInfo.numLights, LIGHT_COUNT));
-		ImGui::TextDisabled("numLights: %d (LIGHT_COUNT = %d) / areaSampler: %d (0 = XML, 1 = area, 2 = solid angle)",
-							sceneLightCount, LIGHT_COUNT, areaSampler);
-		ImGui::TextDisabled("M3: temporal reuse (window = maxFrames) + spatial reuse (defensive pairwise MIS)");
-		bool temporalJacobian = pushConstant.temporalJacobian != 0;
-		if (ImGui::Checkbox("Temporal Jacobian (J_t)", &temporalJacobian)) {
-			pushConstant.temporalJacobian = temporalJacobian ? 1 : 0;
-			UIModified = true;
-		}
-		ImGui::TextDisabled("off: J_t = 1 (ReSTIR GI 2021 temporal stage); on: real shift Jacobian");
-		// Phase A: the x1 NEE switch, default OFF.  "NEE at x1" OFF drops the directLight term and
-		// gates rule 1 off, so the BSDF sample at x2 carries the direct light: this is the shipped
-		// pure-BSDF-sampled direct light estimator.  ON restores the pre-Phase-A behaviour (x1 NEE
-		// direct light + rule 1, i.e. the BSDF sample must not repeat the emitter).
-		bool neeAtX1 = pushConstant.neeAtX1 != 0;
-		if (ImGui::Checkbox("NEE at x1 (direct light)", &neeAtX1)) {
-			pushConstant.neeAtX1 = neeAtX1 ? 1 : 0;
-			UIModified = true;
-		}
-		ImGui::TextDisabled("OFF (default): directLight = 0 and rule 1 is gated off -- the BSDF sample at x2 "
-							"carries the direct light (noisier, unbiased). ON: x1 NEE direct light + rule 1 zeroes "
-							"declared-emitter hits at x2 (pre-Phase-A behaviour).");
-		bool zeroDeclaredEmitterHit = pushConstant.zeroDeclaredEmitterHit != 0;
-		if (ImGui::Checkbox("Zero declared emitter hit at x2", &zeroDeclaredEmitterHit)) {
-			pushConstant.zeroDeclaredEmitterHit = zeroDeclaredEmitterHit ? 1 : 0;
-			UIModified = true;
-		}
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Only active while NEE at x1 is ON: OFF + NEE at x1 OFF = BSDF-only estimator "
-							  "(unbiased, noisy); it must converge to the neeAtX1 = 1 image.");
-		// Spatial reuse: the neighbour count is a push constant, so it can be edited at runtime; the
-		// offset table itself was baked with <spatialRadius> at start-up (restart to change it).
-		int spatialNeighbors = pushConstant.spatialNeighbors;
-		if (ImGui::DragInt("Spatial Neighbors", &spatialNeighbors, 1, 0, ReSTIR_GI2_MaxSpatialNeighbors)) {
-			pushConstant.spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_GI2_MaxSpatialNeighbors);
-			UIModified = true;
-		}
-		int spatialRadius = pushConstant.spatialRadius;
-		if (ImGui::DragInt("Spatial Radius (restart)", &spatialRadius, 1, 1, 127)) {
-			// Informational only: the int8 offset table was generated with the start-up radius
-			// (createNeighborOffsets), so the pixel radius only really changes after a restart.
-			pushConstant.spatialRadius = std::clamp(spatialRadius, 1, 127);
-			UIModified = true;
-		}
-		ImGui::TextDisabled("radius %d px (the offset table is baked at start-up: a new radius needs a "
-							"restart), %u offsets",
-							pushConstant.spatialRadius, (unsigned)ReSTIR_GI2_NeighborOffsetCount);
-		bool spatialVisibility = pushConstant.spatialVisibility != 0;
-		if (ImGui::Checkbox("Spatial visibility ray (x_v -> x_2)", &spatialVisibility)) {
-			pushConstant.spatialVisibility = spatialVisibility ? 1 : 0;
-			UIModified = true;
-		}
-		ImGui::TextDisabled("visibility OFF = BIASED: the omitted shadow ray keeps f and p_hat positive on "
-							"occluded connections => light leaks, too bright in shadow");
-		if (pushConstant.spatialVisibility == 0)
-			ImGui::TextDisabled("visibility off: A/B diagnostic only, do not judge with MSE");
-		bool accumulate = pushConstant.accumulate != 0;
-		if (ImGui::Checkbox("Accumulate (M1 sliding average)", &accumulate)) {
-			pushConstant.accumulate = accumulate ? 1 : 0;
-			UIModified = true;
-		}
-		ImGui::TextDisabled("accumulate is interlocked with temporal reuse: preRender() forces it back to 0 "
-							"while maxFrames > 1 (V8: a sliding average on top of reservoir reuse counts "
-							"history twice); accumulate now: %d",
-							pushConstant.accumulate);
-
-		PE::begin();
-		UIModified |= PE::DragInt("Debug Dump Stride", &debugDumpStride, 1, 1, 64);
-		// The widget stays a single value editor; editing it replaces whatever <saveFrame> list the xml
-		// or RESTIR_GI2_SAVE_FRAME produced (see applySingleSaveFrame).
-		const bool saveFrameEdited = PE::DragInt("Save Frame", &saveFrame, 1, -1, MAX_FRAME);
-		PE::end();
 		debugDumpStride = std::clamp(debugDumpStride, 1, 64);
-		if (saveFrameEdited) {
-			UIModified = true;
-			applySingleSaveFrame(saveFrame);
-		}
-		bool debugDump = debugDumpUser != 0;
-		if (ImGui::Checkbox("Debug dump (W, p_source, M, pHat, m_i, linear color)", &debugDump)) {
-			// The user setting owns the dump file; the shader flag is recomputed in preRender().
-			debugDumpUser = debugDump ? 1 : 0;
-			pushConstant.debugDump = debugDumpUser;
-			UIModified = true;
-		}
-		ImGui::TextDisabled("snapshot / debug text are written after frame 'Save Frame'");
-		if (usesSaveFrameList())
-			ImGui::TextDisabled("multi frame list: %u frames left, names get _f<N>", (unsigned)pendingSaveFrames.size());
 	}
 	ImGui::End();
 
@@ -906,7 +962,10 @@ void ReSTIR_GI2::preRender() {
 	// average both consume the frame history, so enabling them together counts it twice.  The window
 	// condition is frame independent on purpose: a single accumulated frame 0 is already enough to
 	// double count from frame 1 on.  Warned once, not per frame.
-	const bool temporalWindow = (pushConstant.mode != 0) && (maxFrames > 1);
+	// V8/D6: the sliding average and the temporal reservoir reuse both consume history, so they are
+	// mutually exclusive -- but only while temporal reuse is actually on.  With temporalReuse == 0
+	// there is no history to double count, and "no temporal reuse + accumulate" is a valid config.
+	const bool temporalWindow = (pushConstant.mode != 0) && (pushConstant.temporalReuse != 0) && (maxFrames > 1);
 	if (temporalWindow && pushConstant.accumulate != 0) {
 		pushConstant.accumulate = 0;
 		if (!accumulateInterlockWarned) {
@@ -918,8 +977,8 @@ void ReSTIR_GI2::preRender() {
 
 	// One line per (re)start so the log always states whether the temporal window is open.
 	if (pushConstant.frameIndex == 0) {
-		LOGI("ReSTIR_GI2: temporal reuse %s (maxFrames = %d, mode = %d, temporalJacobian = %d, accumulate = %d)\n",
-			temporalWindow ? "ON" : "OFF", maxFrames, pushConstant.mode, pushConstant.temporalJacobian,
+		LOGI("ReSTIR_GI2: temporal reuse %s (temporalReuse = %d, maxFrames = %d, mode = %d, temporalJacobian = %d, accumulate = %d)\n",
+			temporalWindow ? "ON" : "OFF", pushConstant.temporalReuse, maxFrames, pushConstant.mode, pushConstant.temporalJacobian,
 			pushConstant.accumulate);
 	}
 

@@ -200,6 +200,10 @@ private:
 	// stream bit identical to the build that had no seed base at all.
 	int seedBase = 0;
 
+	// Spatial reuse checkbox: the last non-zero neighbour count, restored when the checkbox is
+	// re-enabled.  Initialised from the xml / env value (or 4 when that is 0) after parsing.
+	int spatialNeighborsBackup = 4;
+
 	// M5b debug switches (not estimator parameters; both default to the historical behaviour).
 	//   directOnly (env RESTIR_GI2_DIRECT_ONLY > xml <directOnly> > 0):
 	//     1 = shadeMain skips the GI term and initialMain skips the second bounce, so the image is

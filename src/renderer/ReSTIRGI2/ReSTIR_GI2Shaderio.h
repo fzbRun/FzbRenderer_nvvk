@@ -355,6 +355,11 @@ struct ReSTIR_GI2Constant {
 	// left between a candidate and the canonical is the sample position.
 	int        diagForcePairOwn     = 0;   // 124  1 = candidate uses the canonical's (1/p_source, p_hat)
 	int        padding8             = 0;   // 128  keeps sizeof a multiple of 8 (now 136)
+	// Temporal reuse switch (UI / <temporalReuse> / env RESTIR_GI2_TEMPORAL_REUSE, default 1).
+	// 0 = the temporal pass must not merge the previous frame's reservoir at all: M is not
+	// accumulated (stays 1), weightSum is the canonical sample's only, W = weightSum / p_hat as usual.
+	// This is NOT <maxFrames> = 1 (that still merges one frame) and NOT mCap = 0 (that clamps M).
+	int        temporalReuse        = 1;   // 132
 };
 CHECK_STRUCT_ALIGNMENT(ReSTIR_GI2Constant)
 
@@ -450,6 +455,7 @@ static_assert(offsetof(ReSTIR_GI2Constant, diagForceJacobianOne) == 116, "pc.dia
 static_assert(offsetof(ReSTIR_GI2Constant, diagForceWOwn) == 120, "pc.diagForceWOwn");
 static_assert(offsetof(ReSTIR_GI2Constant, diagForcePairOwn) == 124, "pc.diagForcePairOwn");
 static_assert(offsetof(ReSTIR_GI2Constant, padding8) == 128, "pc.padding8");
+static_assert(offsetof(ReSTIR_GI2Constant, temporalReuse) == 132, "pc.temporalReuse");
 #endif
 
 NAMESPACE_SHADERIO_END()
