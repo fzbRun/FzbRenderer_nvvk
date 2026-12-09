@@ -251,36 +251,42 @@ F(Y) = β · m_t(ω_k) · f( y_{k-1} → y_k )/p(ω^y_{k-1}) · f( y_k → y_{k+
 
 ### 7.1 先修参考可信度，否则后面全是自欺
 
-**当前 PT 参考有一个已知坏点**：`pathTracingCommon.slang:18` 的 `NEE_MAX_SAMPLE_NUM = 1` 让 PT 的 NEE **只采 `lights[0]`**（`lightNum = min(numLights, 1)`）。
-`veach-ajar` 有 **2 盏灯**（1 area + 1 directional，实测 `sceneInfo.xml` 两个 `<light>`），所以：
+**三个已知坏点，按危害排序**（2026-12-09 M-1 实测结论）：
 
-> **`veach-ajar` 上的 PT 参考图缺一盏灯的光，不能当绝对真值。**
+1. **`maxDepth = 1` 的 PT 不是"同跳数参考"**。NEE 的 MIS 分母 `p_nee + p_bsdf` 里，BSDF 那一半要**第 2 个 segment** 才存在（`pathTracingNEEShaders.slang:107/224`），所以 `maxDepth=1` 时权重退化、系统性偏暗：实测 **−6.7%**（1×1 灯）/ **−48.5%**（16×16 灯）。
+   ⇒ **PT 参考必须 `maxDepth = 2`**。这也意味着本仓库历史上任何"对 `maxDepth=1` 的 PT"做的绝对比较都带这一项偏差，引用时要重判。
+2. **`NEE_MAX_SAMPLE_NUM = 1`**（`pathTracingCommon.slang:18`）：PT 的 NEE 只采 `lights[0]`（`lightNum = min(numLights, 1)`）。
+   ⇒ 多灯场景的 PT 参考会**丢灯**，不能当绝对真值。单灯场景不受影响。
+3. **`veach-ajar` 其实是单灯**：`sceneInfo.xml:373` 只有一盏 area 在生效，那盏 directional 在 `:379-385` 的 `<!-- -->` 里。
+   ⇒ 它**不受**第 2 条影响，可以作为单灯参考（但仍要过第 1 条与灯功率断言）。
+   ⚠️ 本文旧版写"veach-ajar 2 灯"是把注释块数进去了——**数灯必须排除 `<!-- -->`**。
 
-`[本仓库实测 pathTracingCommon.slang:18；resources/veach-ajar/sceneInfo.xml]`、`[README.md:225-227 已记录同一条]`
+`[本仓库实测 pathTracingCommon.slang:18；resources/veach-ajar/sceneInfo.xml:369-386；build/logs/restir_pt/VERIFY_M-1.md]`
 
 ### 7.2 候选夹具逐个体检
 
-| 场景 | 灯数（实测） | 有遮挡 | 有闭式解 | 能当 PT 绝对参考吗 |
+| 场景 | 活跃灯数（实测，**已排除注释块**） | 有遮挡 | 有闭式解 | 能当 PT 绝对参考吗 |
 |---|---|---|---|---|
-| `restir_gi2_analytic` | **1**（area） | 否（2 块面正交） | **是**（直射项，k=0 实测 0.998） | **能**——但只到"直射 + 1 跳"，多跳项仍是近似 |
-| `restir_gi2_analytic_f90` | 1（area） | 否 | 直射项同上 | 能（正交性更好，命中率高，方差小） |
+| `restir_gi2_analytic` | **1**（area） | 否（2 块面正交） | **是**（直射项，k=0 实测 0.998） | **能**（M-1 实测 PT/闭式解 1.000077） |
+| `restir_gi2_analytic_f90` | 1（area） | 否 | 直射项同上 | 能（交叉验证用；M-1 实测 0.999583） |
 | `restir_gi2_analytic_rough` | 1（area） | 否 | 否（roughConductor） | 只能判"k/k0 < 0.2%"这类相对量 |
-| `ReSTIR_Test_Scene` | **1**（area） | **是**（地板 + 多物体） | 否 | 能当**一致性**参考（不是绝对参考） |
+| `ReSTIR_Test_Scene` | 1（area）**但坏**：`<light>` 的 `instanceRef` 指向被注释掉的实例（`sceneInfo.xml:354-368` 注释、`:417` 引用）⇒ 功率断言 = inf | 是（地板 + 多物体） | 否 | **不能直接用**——要先修场景或换场景 |
 | `simpleTest` | 1（area） | 弱 | 否 | 只做 smoke |
 | `nvvk` | 1，但是 **`type="point"`** | 否 | 否 | **不建议**：点是 delta 灯（`pdf=1`），PT 与 GI 两侧都支持（`pathTracingCommon.slang:341`、`ReSTIR_GI2_common.slang:781`），但两边走的是**同一套 delta 采样**，"一致"几乎是同义反复，且没有闭式解 ⇒ 只能当 smoke |
-| `veach-ajar` | **2** | 是 | 否 | **不能**（§7.1） |
+| `veach-ajar` | **1**（area；directional 在 `:379-385` 注释里） | 是 | 否 | **能**——单灯 + 有遮挡，是最接近真实场景的参考；前提是 `maxDepth=2` + 线性域 |
 | `restir_gi2_multilight` | 1（名字误导，实测 1 area） | — | 否 | 只做命名坑提醒 |
-| `restir_gi2_multilight_dim` | **2**（area） | — | 否 | 只能配合 `lightMask` 逐盏对比 |
+| `restir_gi2_multilight_dim` | **2**（area） | — | 否 | 只能配合 `lightMask` 逐盏对比（**不能**当绝对参考，§7.1 第 2 条） |
 
-`[本仓库实测：逐 sceneInfo.xml 数 <light 标签]`
+`[本仓库实测：逐 sceneInfo.xml 数活跃 <light>（剔除 `<!-- -->`），并用启动日志的 numLights 交叉核对]`
 
 ### 7.3 必须先造的两样东西
 
 1. **发光三角形光表**（PT 刚需）。`SceneInfo.lights[]` 上限 `LIGHT_COUNT = 2`，路径终点若停在发光三角形上却没被采样，`p̂` 与 pdf 对不上。
-   首版可以**先不做**发光三角形，但那样只能跑 analytic / `ReSTIR_Test_Scene` 这两个"灯是解析面"的场景（§10 的边界）。
+   首版可以**先不做**发光三角形，但那样只能跑 analytic 系列（`ReSTIR_Test_Scene` 的灯引用是坏的，见 §7.2）。
    要做，方案 A（均匀 + 别名表，面积 pdf → 立体角 pdf 换 `cos/r²`）是无偏且最简单的。`[推断]`
-2. **一个"多跳 + 单灯 + 有遮挡"的夹具**（若 §7.2 的一致性链不够用）。
-   最小形态：`ReSTIR_Test_Scene` 已经满足；不需要新造。**优先复用，不要新造场景**——新场景要先过灯功率断言（§7.5）。
+2. **一个"多跳 + 单灯 + 有遮挡 + 灯合法"的夹具**（§7.2 里没有一个同时满足"灯合法 + 有遮挡"）。
+   首选**修 `ReSTIR_Test_Scene`**（把 `:354-368` 的 `Light_white` 实例解注释，或把 `:417` 的 `instanceRef` 指向一个活着的实例）；
+   若不想动既有场景，就**新建** `resources/restir_pt_*`（新目录不算改既有资源，见 §12）。新场景必须先过灯功率断言（§7.5）。
 
 ### 7.4 绝对参考的**三级链条**（这是 M-1 的核心）
 
@@ -299,6 +305,7 @@ PT（useNEE=true，单灯场景）
 
 ### 7.5 参考图的硬约束（照抄 GI2 的护栏）
 
+- **`maxDepth = 2`**：`maxDepth=1` 时 NEE 的 MIS 分母缺 BSDF 那一半，实测偏暗 6.7%（1×1 灯）/ 48.5%（16×16 灯）。参考图必须用 `maxDepth=2`。`[本仓库实测 VERIFY_M-1.md]`
 - **灯功率断言**：按 `instanceRef` 配 `instanceRef` 断言 `<light>.emissive × intensity == <material>.emissive`，打印三者，不一致就退出。本仓库因漏了这条踩过 8× 与 10× 两次。
   `[README.md:204-205]`
 - **帧数**：`PT_SAVE_FRAME=511` 才是"512 个样本"（帧号 0..511）。`[README.md:203]`
