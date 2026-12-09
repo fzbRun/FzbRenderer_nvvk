@@ -81,12 +81,21 @@ M2）。`initial` RayQuery 主光线 → x1 → BSDF 采样一条 ω → x2，�
 22. **重投影失败分类**（只影响是否复用，不影响无偏性）：非有限 clip / `w<=0` / 主光线重打失败 = degenerate；
     投到 `[0,w)×[0,h)` 外 = bounds；上一帧该像素 `matIdx<0` = no_prev_receiver。任一失败 ⇒ 该像素跳过 merge
     （保留 canonical，M=1），不计数为 attempted。动态物体/形变会让 prevViewProj 投影失效 —— 未支持，写 TODO。
-23. **M1-A 还保留 M1-B 的数据无关 merge**：`mergeFrame` 只由几何/时序决定；`M += M_prev` 无条件执行；
-    候选无效时 `m_prev` 取确定性 fallback `c/(1+c)`、`w_prev=0`（不注入能量）。改这里会重现 B3 的 +1/N 瞬态。
-24. **`RESTIR_PT_REPROJ_OFFSET`（int px，默认 0）是 test-only 诊断**：把 temporal 的复用源像素 x 方向平移 N 像素
-    （静态相机/静态场景下 prevViewProj 恒为自像素，只有平移才能制造跨像素复用），越界仍走 bounds 跳过与计数；
-    `offset=0` 必须逐字节等于 M1-A 行为；startup log 打印实际值（`env reprojOffset`）。跨像素路径的
-    接受率/覆盖/块偏差数据见 `build/logs/restir_pt/M1A_OFFSET_RUNS.md`。
+23. **候选计数与候选权重分开（M1-A diag 修正）**：`mergeFrame` 只由几何/时序决定、`M += M_prev` 无条件执行
+    （置信度记账数据无关）；但 **MIS 权重只统计能产生样本的候选**：无效候选 `m_prev = w_prev = 0`、`m_c = 1`
+    （canonical 拿全部份额），`m_prev == c/(1+c)` 只是**有效自像素候选**的恒等式。旧做法把无效候选的
+    `m_prev` 也取 `c/(1+c)`，会在无补偿项的情况下把该帧压 `1/(1+c)`；`RESTIR_PT_FORCE_INVALID=1` 探针把
+    4096 帧能量压到闭式解的 0.048（≈1/21 = `c/(1+c)`，c=20），证明 M1-A offset 实验 off8 掉 57% 的主因是
+    这条 invalid 路径而不是跨像素本身（`build/logs/restir_pt/M1A_DIAG.md`）。
+    **注意：只把 invalid 候选从 MIS 里剔除、保留 `M += M_prev` 的修法实测会过冲**——invalid-only 探针回到
+    1.0003，但混合路径 4096 帧 Σours/ΣE = 1.1127、B3 4096/512 = 0.588（F2/A1、B3 回归，见 `M1A_DIAG.md`），
+    根因是 invalid 帧以单样本权重存下的 reservoir 与继续累积的 `M`（c=20）不自洽；该修法待裁决，未定稿。
+24. **两个 test-only 诊断 env（默认 0，startup log 带 "test-only diagnostic" 标注）**：
+    `RESTIR_PT_REPROJ_OFFSET`（int px）= 把 temporal 复用源像素 x 方向平移 N 像素（静态相机/静态场景下
+    prevViewProj 恒为自像素，只有平移才能制造跨像素复用），越界仍走 bounds 跳过与计数；
+    `RESTIR_PT_FORCE_INVALID`（0/1）= 强制所有 temporal 候选无效（`w_prev=0`），单独测量 invalid 路径。
+    `offset=0 ∧ forceInvalid=0` 必须逐字节等于 M1-A 行为（C3 修正后已核对）。跨像素/判别实验数据见
+    `build/logs/restir_pt/M1A_OFFSET_RUNS.md`、`build/logs/restir_pt/M1A_DIAG.md`。
 
 ## 回归项（M0 收口后固定；改 pass / 同步 / 屏障前必须重跑）
 
