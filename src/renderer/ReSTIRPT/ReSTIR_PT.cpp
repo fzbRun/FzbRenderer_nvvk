@@ -201,18 +201,46 @@ void FzbRenderer::ReSTIR_PT::destroyPassResources() {
 
 void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	const VkDevice device = Application::app->getDevice();
+	if (reservoirBuf.buffer == VK_NULL_HANDLE || stagingBuf.buffer == VK_NULL_HANDLE
+	    || stagingBuf.mapping == nullptr || reservoirBytes == 0) {
+		LOGE("ReSTIR_PT: writeDump skipped (reservoir = %d, staging = %d, mapping = %d, bytes = %llu)\n",
+		     int(reservoirBuf.buffer != VK_NULL_HANDLE), int(stagingBuf.buffer != VK_NULL_HANDLE),
+		     int(stagingBuf.mapping != nullptr), (unsigned long long)reservoirBytes);
+		return;
+	}
 	const VkExtent2D size = gBuffers.getSize();
+
+	// Open the file before touching the GPU so every failure below has nothing to clean up.
+	std::filesystem::path path =
+		std::filesystem::path(nvutils::getExecutablePath()).replace_filename("restir_pt_debug.txt");
+	std::ofstream file(path, std::ios::binary);
+	if (!file.is_open()) {
+		LOGE("ReSTIR_PT: could not open %s\n", path.string().c_str());
+		return;
+	}
+
 	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
+	// X6: the reservoir (initial) and the linear image (shade) were written by the save frame's compute
+	// passes.  The previous submission's queue order is not an access/visibility guarantee, so this
+	// temp command buffer starts with an explicit shader-write -> transfer-read barrier.
+	const VkMemoryBarrier shaderToTransfer{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+	                                        VK_ACCESS_TRANSFER_READ_BIT };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+	                     &shaderToTransfer, 0, nullptr, 0, nullptr);
+	const VkBufferMemoryBarrier reservoirBarrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+	                                              VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+	                                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+	                                              reservoirBuf.buffer, 0, VK_WHOLE_SIZE };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1,
+	                     &reservoirBarrier, 0, nullptr);
 	VkBufferCopy region{ 0, 0, reservoirBytes };
 	vkCmdCopyBuffer(cmd, reservoirBuf.buffer, stagingBuf.buffer, 1, &region);
-	VkBufferMemoryBarrier barrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
-	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-	barrier.buffer        = stagingBuf.buffer;
-	barrier.offset        = 0;
-	barrier.size          = VK_WHOLE_SIZE;
+	const VkBufferMemoryBarrier transferToHost{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+	                                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+	                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+	                                            stagingBuf.buffer, 0, VK_WHOLE_SIZE };
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
-	                     &barrier, 0, nullptr);
+	                     &transferToHost, 0, nullptr);
 	// Columns 12-14 must be the save frame's accumulated *linear* image (eImgRendered), not a single
 	// sample's f*W: the M0 gate compares the 4096-frame mean against the closed form.  Same helper the
 	// base PT_SAVE_LINEAR path uses (PathTracingRenderer.cpp:493-530).
@@ -221,6 +249,12 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	const VkResult linearResult      = nvvk::imageToLinear(cmd, device, Application::app->getPhysicalDevice(),
 	                                                       gBuffers.getColorImage(eImgRendered), size, linearImage,
 	                                                       linearImageMemory, VK_FORMAT_R32G32B32A32_SFLOAT);
+	if (linearResult != VK_SUCCESS) {
+		// F-6: imageToLinear can leave a created image behind when its own memory allocation fails;
+		// the cleanup block below destroys whatever handle it did produce.
+		LOGE("ReSTIR_PT: imageToLinear(eImgRendered) failed (%d); linear columns 12-14 will be 0\n",
+		     int(linearResult));
+	}
 	Application::app->submitAndWaitTempCmdBuffer(cmd);
 
 	const shaderio::PTReservoir* res = reinterpret_cast<const shaderio::PTReservoir*>(stagingBuf.mapping);
@@ -242,13 +276,6 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	LOGI("ReSTIR_PT: dump linear readback (result = %d, mapped = %d, rowPitch = %zu)\n", int(linearResult),
 	     int(linearMapped), linearRowPitch);
 
-	std::filesystem::path path =
-		std::filesystem::path(nvutils::getExecutablePath()).replace_filename("restir_pt_debug.txt");
-	std::ofstream file(path, std::ios::binary);
-	if (!file.is_open()) {
-		LOGE("ReSTIR_PT: could not open %s\n", path.string().c_str());
-		return;
-	}
 	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 16\n";
 	char line[320];
 	for (uint32_t y = 0; y < size.height; ++y) {
@@ -358,8 +385,15 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 		vkDestroyShaderModule(device, module, nullptr);
 	}
 
-	passesReady = true;
-	LOGI("ReSTIR_PT: compilePasses done (passesReady = 1)\n");
+	// F-7: a failed pass must not be dispatched later, so passesReady is only true when every pipeline
+	// exists (the render guard binds both [1] and [4]).
+	int readyCount = 0;
+	for (VkPipeline pipeline : passPipelines)
+		if (pipeline != VK_NULL_HANDLE)
+			++readyCount;
+	passesReady = (readyCount == int(passPipelines.size()));
+	LOGI("ReSTIR_PT: compilePasses done (passesReady = %d, pipelines = %d/%zu)\n", int(passesReady), readyCount,
+	     passPipelines.size());
 }
 
 void FzbRenderer::ReSTIR_PT::destroyPasses() {
@@ -431,7 +465,8 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	// M0: initial writes the canonical sample into the reservoir, shade turns it into outImage.
 	// The base class' ray tracing pipeline is not traced any more; set 0 (textures + outImage) and
 	// set 1 (TLAS + reservoir) are the descriptor chain the passes need.
-	if (passesReady && passPipelines[4] != VK_NULL_HANDLE && !passDescPack.getSets().empty()) {
+	if (passesReady && passPipelines[1] != VK_NULL_HANDLE && passPipelines[4] != VK_NULL_HANDLE
+	    && !passDescPack.getSets().empty()) {
 		const VkExtent2D size = gBuffers.getSize();
 		// X4: the pass shaders early-return when screenWidth / screenHeight are 0, and push constants
 		// are zero unless pushed.  Every dispatch therefore pushes the full 48 B struct first.
@@ -481,7 +516,12 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 void FzbRenderer::ReSTIR_PT::writeSnapshot(int frameNumber) {
 	std::filesystem::path path =
 		std::filesystem::path(nvutils::getExecutablePath()).replace_filename("restir_pt_snapshot.png");
-	LOGI("ReSTIR_PT: writeSnapshot begin %s (frame %d, %dx%d)\n", path.string().c_str(), frameNumber,
+	// X8: the save hook runs in preRender(), which is called before Application::onRender()'s
+	// previous-frame wait (src/common/Application/Application.cpp:366-376), so the save frame's shade
+	// and tonemap writes may still be in flight on the GPU.  A full idle is cheap here: the dump and
+	// the snapshot are only produced on the single save frame.
+	vkDeviceWaitIdle(Application::app->getDevice());
+	LOGI("ReSTIR_PT: writeSnapshot begin %s (frame %d, %dx%d, gpu idle)\n", path.string().c_str(), frameNumber,
 	     gBuffers.getSize().width, gBuffers.getSize().height);
 	Application::app->saveImageToFile(gBuffers.getColorImage(eImgTonemapped), gBuffers.getSize(), path.string());
 	std::error_code pngEc;
