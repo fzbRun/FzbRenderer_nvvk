@@ -25,18 +25,21 @@
 //   m_prev = c * P_prev / (P_cur + c * P_prev),  m_c = 1 - m_prev
 //   w_prev = m_prev * P_cur * W_prev,           w_c = m_c * p_hat(canonical) * (1 / p_source_canonical)
 //   weightSum = w_c + w_prev, M = min(1 + M_prev, mCap), W = weightSum / p_hat(z)
-// Candidate counting and candidate weighting are separate (M1-A diag fix): M is merged on EVERY frame
-// with a candidate slot (M += M_prev, GI2 semantics, so c and the confidence bookkeeping stay
-// data-independent), but the MIS weights only count candidates that can actually produce a sample:
-// m_c = c_c*pHat_c / (c_c*pHat_c + sum_valid c_i*pHat_i) -- with one candidate, an invalid candidate
-// gets m_prev = w_prev = 0 and the canonical sample keeps m_c = 1.  Using m_prev = c/(1+c) as an
-// invalid-candidate fallback instead silently scales the frame by 1/(1+c) with no compensating weight
-// (FORCE_INVALID probe: 4096-frame energy collapsed to 1/21 = 0.048 of the closed form); that value is
-// an identity for VALID self-pixel candidates only (P_prev == P_cur).  The static-control self check
-// below only judges that identity on valid self-pixel candidates (cross-pixel / camera motion is outside
-// the identity's proof).
-// Invalid candidates are: no reusable direction (|omega| not ~1 / pHat_prev == 0 / pSource_prev <= 0),
-// a failed re-trace (P_cur == 0), or a degenerate denominator; they never inject energy (w_prev = 0).
+// Data-independent weights (M1-B fix, kept as-is): M is merged on EVERY frame with a candidate slot
+// (M += M_prev, GI2 semantics) and m_prev falls back to the deterministic c/(1+c) when the candidate
+// cannot produce a sample; w_prev is 0 then, so an invalid candidate never injects energy.  If m_prev
+// were zeroed on invalid candidates instead, m_c = 1 - m_prev would correlate with the previous output
+// (out_prev is large exactly when the candidate is valid), which is a biased merge: measured as a large
+// +1/N transient (frame 2 output +47%, 512-frame mean +15.8%).  The static-control self check below only
+// judges the identity m_prev == c/(1+c) on pixels where the premise P_prev == P_cur holds, i.e. the
+// reprojected pixel is this same pixel (cross-pixel / camera motion is outside the identity's proof).
+//
+// M1-A diag (2026-12-09, M1A_DIAG.md): RESTIR_PT_FORCE_INVALID=1 measured this fallback as the dominant
+// energy loss when the candidate is invalid (invalid-only 4096-frame energy = 1/21 = 0.048).  Simply
+// excluding invalid candidates from the MIS (m_c = 1) was tried and reverted: it fixes that probe but the
+// mixed valid/invalid path over-shoots (off0 +11.3%, M1-B B3 4096/512 = 0.588) because an invalid frame
+// writes a single-sample W (1/pSource) while M += M_prev keeps c at 20 for the next merge.  The correct
+// confidence bookkeeping is still an open decision; do not re-apply the one-sided change.
 //
 // Reprojection validity is geometry/timing only (never sample content): frame 0, a background pixel
 // (matIdx < 0), a non-finite / behind-camera clip, a projected pixel outside the image, a previous pixel
@@ -214,12 +217,11 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     dbg.candidateInvalidFrames += 1u;
                 }
 
-                // Talbot m_prev.  Only a candidate that can actually produce a sample participates in the
-                // MIS: c_c*pHat_c / (c_c*pHat_c + sum_valid c_i*pHat_i).  With one candidate an invalid
-                // one gets m_prev = w_prev = 0 and the canonical sample keeps m_c = 1, so an invalid
-                // candidate never downweights the canonical estimate.  m_prev == c/(1+c) is an identity
-                // for VALID self-pixel candidates only (P_prev == P_cur, see the file comment / B1);
-                // using it as an invalid-candidate fallback silently scales the frame by 1/(1+c).
+                // Talbot m_prev.  Under the static self-pixel identity P_prev == P_cur this is exactly
+                // c/(1+c).  When the candidate cannot produce a sample (P_prev or P_cur == 0) the weight
+                // must still be the deterministic c/(1+c): zeroing it would make m_c correlate with
+                // out_prev and bias the merge (see the file comment).  w_prev itself stays 0 in that
+                // case, so no ghost energy is added.
                 const float numerator = c * pPrevMapped;
                 const float denominator = pHatCurPrev + numerator;
                 if (candidateHit && pPrevMapped > 0.0f && denominator > 0.0f) {
@@ -238,10 +240,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     }
                 }
                 else {
-                    // Invalid candidate (no reusable direction, P_prev == 0, P_cur == 0 or a degenerate
-                    // denominator): the canonical sample takes the full MIS share, m_c = 1.  M += M_prev
-                    // still runs above (confidence bookkeeping stays data-independent).
-                    mPrev = 0.0f;
+                    mPrev = c / (1.0f + c);
                 }
 
                 const float mC = 1.0f - mPrev;
