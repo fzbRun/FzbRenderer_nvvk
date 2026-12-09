@@ -21,9 +21,9 @@ NAMESPACE_SHADERIO_BEGIN()
 // (lobe label, reconnection vertex, prefix length) are added in M0/M1 with the pass that uses them.
 // Scalar layout (GLSLForceScalarLayout = 1): float3 is 12 B / 4 B aligned, never 16 B.
 //
-// Dump columns (0-based, APPEND ONLY -- never insert a column; see compare_energy.py):
-//   0 x  1 y  2-4 hitPos  5 matIdx  6-8 f(z)  9 W  10 pHat  11 hitCount  12-14 linearColor
-//   15 p_source (solid-angle pdf of the canonical sample; mode0 = f / p_source)
+// Dump column order: SINGLE SOURCE is build/logs/restir_pt/compare_energy.py (docstring + parser,
+// 16 columns, append-only).  Do not repeat the column list here; this comment only names the
+// reservoir fields that feed it (radiance -> cols 6-8, pHat -> 10, weightSum -> 9, hitCount -> 11).
 // ---------------------------------------------------------------------------------------------
 struct PTReservoir {
 	float3 radiance;   //  0  f(z): the canonical sample's contribution (throughput * L)
