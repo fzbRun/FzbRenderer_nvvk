@@ -98,6 +98,7 @@
 			<spatialNeighbors value = "0" />
 			<!-- M2 才实现；M0 必须 0（RESTIR_PT_SPATIAL_NEIGHBORS 可覆盖） -->
 			<seedBase value = "0" />
+			<mode value = "1" />
 		</ReSTIR_PT>
 
 		<VXPG>

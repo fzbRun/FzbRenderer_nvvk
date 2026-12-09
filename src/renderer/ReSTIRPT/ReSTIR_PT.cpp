@@ -41,7 +41,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	spatialNeighbors = readXmlInt(block, "spatialNeighbors", 0);
 	seedBase         = readXmlInt(block, "seedBase", 0);
 	spp              = readXmlInt(block, "spp", 1);
-	mode             = readXmlInt(block, "mode", 0);
+	mode             = readXmlInt(block, "mode", 1);
 	frameCap         = readXmlInt(block, "maxFrames", 1);
 
 	ptSaveFrame      = readEnvInt("RESTIR_PT_SAVE_FRAME", ptSaveFrame);
@@ -76,12 +76,12 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 void FzbRenderer::ReSTIR_PT::init() {
 	LOGI("ReSTIR_PT::init: enter (ptSaveFrame = %d)\n", ptSaveFrame);
 
-	// X4: rendererInfo.xml is frozen, so the supported switch is the env var.  Out-of-range values
-	// are reported and clamped to the default instead of being handed to the shaders silently.
+	// MODE: <mode> in rendererInfo.xml is the default (1 = f*W, the production path) and
+	// RESTIR_PT_MODE overrides it; mode 0 (f/p_source) is an explicit A/B control only.
 	mode = readEnvInt("RESTIR_PT_MODE", mode);
 	if (mode != 0 && mode != 1) {
-		LOGE("ReSTIR_PT: RESTIR_PT_MODE = %d is out of range [0, 1], using mode = 0\n", mode);
-		mode = 0;
+		LOGE("ReSTIR_PT: RESTIR_PT_MODE = %d is out of range [0, 1], using mode = 1\n", mode);
+		mode = 1;
 	}
 	LOGI("ReSTIR_PT::init: mode = %d (0 = f/p_source, 1 = f*W), spp = %d\n", mode, spp);
 
