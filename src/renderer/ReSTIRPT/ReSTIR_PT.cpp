@@ -152,6 +152,20 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 	     (unsigned long long)reservoirBytes);
 }
 
+void FzbRenderer::ReSTIR_PT::destroyPassResources() {
+	// Idempotent: clean() / destroyPasses() and the resize rebuild in render() all call this, and
+	// nvvk::ResourceAllocator::destroyBuffer already resets the nvvk::Buffer it is given.
+	if (reservoirBuf.buffer != VK_NULL_HANDLE) {
+		LOGI("ReSTIR_PT: destroyPassResources: free reservoir (%llu B)\n", (unsigned long long)reservoirBytes);
+		Application::allocator.destroyBuffer(reservoirBuf);
+	}
+	if (stagingBuf.buffer != VK_NULL_HANDLE) {
+		LOGI("ReSTIR_PT: destroyPassResources: free staging (%llu B)\n", (unsigned long long)reservoirBytes);
+		Application::allocator.destroyBuffer(stagingBuf);
+	}
+	reservoirBytes = 0;
+}
+
 void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	const VkDevice device = Application::app->getDevice();
 	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
@@ -283,7 +297,14 @@ void FzbRenderer::ReSTIR_PT::destroyPasses() {
 		vkDestroyPipelineLayout(device, passLayout, nullptr);
 		passLayout = VK_NULL_HANDLE;
 	}
+	// Leak fix: reservoir/staging are VMA allocations that outlive the pipelines, and passDescPack
+	// owns its own set1 layout/pool/set.  Free both here so allocator.deinit() has nothing to report.
+	destroyPassResources();
+	const bool hadPack = passDescPack.getLayout() != VK_NULL_HANDLE;
+	passDescPack.deinit();
 	passesReady = false;
+	LOGI("ReSTIR_PT: destroyPasses done (passDescPack freed = %d, reservoirBytes = %llu)\n", int(hadPack),
+	     (unsigned long long)reservoirBytes);
 }
 
 void FzbRenderer::ReSTIR_PT::preRender() {
@@ -325,10 +346,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		const VkExtent2D s = gBuffers.getSize();
 		const VkDeviceSize need = VkDeviceSize(s.width) * s.height * sizeof(shaderio::PTReservoir);
 		if (need != reservoirBytes) {
-			if (reservoirBuf.buffer) Application::allocator.destroyBuffer(reservoirBuf);
-			if (stagingBuf.buffer) Application::allocator.destroyBuffer(stagingBuf);
-			reservoirBuf = {};
-			stagingBuf = {};
+			destroyPassResources();
 			createPassResources();
 		}
 	}
