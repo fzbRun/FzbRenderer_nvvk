@@ -129,7 +129,9 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 		info.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = module;
 		info.stage.pName  = passes[i].entry;
-		info.layout       = passLayout;
+		// shade (index 4) binds the base class' set 0 (textures + outImage) and therefore needs the
+		// base pipeline layout; the other four use the ReSTIR_PT push-constant-only layout.
+		info.layout       = (i == 4) ? pipelineLayout : passLayout;
 		const VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &passPipelines[i]);
 		if (result == VK_SUCCESS)
 			LOGI("ReSTIR_PT: pass %d/%d compiled: %s (%s)\n", i + 1, 5, passes[i].file, passes[i].entry);
@@ -166,6 +168,23 @@ void FzbRenderer::ReSTIR_PT::preRender() {
 		writeSnapshot(Application::frameIndex - 1);
 		ptSaveFrame = -1;
 	}
+}
+
+void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
+	VkCommandBuffer cmd = cmdPtr[0];
+
+	// S1c: dispatch the shade pass (writes 0) instead of the base ray tracing.  Bind the base's
+	// set 0 / layout so the tonemap + viewport descriptor chain stays the one the app owns.
+	if (passesReady && passPipelines[4] != VK_NULL_HANDLE) {
+		const VkExtent2D size = gBuffers.getSize();
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1,
+		                        staticDescPack.getSetPtr(), 0, nullptr);
+		vkCmdDispatch(cmd, (size.width + 15) / 16, (size.height + 15) / 16, 1);
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	}
+
+	Renderer::postProcess(cmd);
 }
 
 void FzbRenderer::ReSTIR_PT::writeSnapshot(int frameNumber) {

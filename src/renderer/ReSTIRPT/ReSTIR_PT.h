@@ -23,6 +23,7 @@ public:
 	void init() override;
 	void clean() override;
 	void preRender() override;
+	void render(VkCommandBuffer* cmdPtr) override;
 	void uiRender() override;
 	void compileAndCreateShaders() override;
 
