@@ -42,11 +42,14 @@ struct ReSTIR_PTPushConstant {
 	int screenHeight;      //  4
 	int frameIndex;        //  8
 	int maxFrameCount;     // 12
-	int temporalReuse;     // 16
-	int spatialNeighbors;  // 20
-	int seedBase;          // 24
-	int mode;              // 28  0 = f / p_source (no reservoir), 1 = f * W
-};                         // 32 B (16 B multiple, CHECK_STRUCT_ALIGNMENT requires it)
+	int spp;               // 16  (kept for the future per-frame spp loop; no shader reads it yet)
+	int temporalReuse;     // 20
+	int spatialNeighbors;  // 24
+	int seedBase;          // 28
+	int mode;              // 32  0 = f / p_source (no reservoir), 1 = f * W
+	int pad;               // 36  explicit padding: 40 B keeps sizeof % 8 == 0
+};                         // 40 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+                           //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
 // The byte offsets above are the contract with Slang (scalar layout).  These compile time checks
@@ -60,15 +63,17 @@ static_assert(offsetof(PTReservoir, M) == 20, "PTReservoir.M");
 static_assert(offsetof(PTReservoir, hitCount) == 24, "PTReservoir.hitCount");
 static_assert(offsetof(PTReservoir, rngState) == 28, "PTReservoir.rngState");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 32, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 40, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
 static_assert(offsetof(ReSTIR_PTPushConstant, maxFrameCount) == 12, "ReSTIR_PTPushConstant.maxFrameCount");
-static_assert(offsetof(ReSTIR_PTPushConstant, temporalReuse) == 16, "ReSTIR_PTPushConstant.temporalReuse");
-static_assert(offsetof(ReSTIR_PTPushConstant, spatialNeighbors) == 20, "ReSTIR_PTPushConstant.spatialNeighbors");
-static_assert(offsetof(ReSTIR_PTPushConstant, seedBase) == 24, "ReSTIR_PTPushConstant.seedBase");
-static_assert(offsetof(ReSTIR_PTPushConstant, mode) == 28, "ReSTIR_PTPushConstant.mode");
+static_assert(offsetof(ReSTIR_PTPushConstant, spp) == 16, "ReSTIR_PTPushConstant.spp");
+static_assert(offsetof(ReSTIR_PTPushConstant, temporalReuse) == 20, "ReSTIR_PTPushConstant.temporalReuse");
+static_assert(offsetof(ReSTIR_PTPushConstant, spatialNeighbors) == 24, "ReSTIR_PTPushConstant.spatialNeighbors");
+static_assert(offsetof(ReSTIR_PTPushConstant, seedBase) == 28, "ReSTIR_PTPushConstant.seedBase");
+static_assert(offsetof(ReSTIR_PTPushConstant, mode) == 32, "ReSTIR_PTPushConstant.mode");
+static_assert(offsetof(ReSTIR_PTPushConstant, pad) == 36, "ReSTIR_PTPushConstant.pad");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif
