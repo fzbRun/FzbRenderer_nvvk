@@ -81,13 +81,15 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     outRes.rngState = surface.randomSeed;
 
     // Camera sees an emitter: camera segment pdf = 1, so f = emissive and weightSum = pHat keeps
-    // mode0 == mode1 exactly.  omega = the camera direction (no BSDF sample for this pixel).
+    // mode0 == mode1 exactly.  There is no BSDF-sampled direction for this pixel: the contract
+    // (M1_CONTRACT.md §1.1) requires the sentinel omega = (0,0,0) with pSource = 1, so the temporal
+    // candidate-validity guard (|omega| ~ 1) rejects this pixel as a candidate in the next frame.
     if (any(surface.material.emissive > float3(0.0f))) {
         outRes.radiance = surface.material.emissive;
         outRes.pHat = luminancePT(outRes.radiance);
         outRes.pSource = 1.0f;
         outRes.weightSum = outRes.pHat;
-        outRes.omega = primaryRay.Direction;
+        outRes.omega = float3(0.0f);  // sentinel: camera-direct emitter has no reusable direction
         reservoirCur[index] = outRes;
         return;
     }

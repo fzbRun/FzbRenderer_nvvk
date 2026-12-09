@@ -60,6 +60,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// An offset of the same order as the image is meaningless; clamp so prevPixel.x + offset cannot
 	// overflow the int2 computation and the bounds counter stays the one explaining the skip.
 	reprojOffset = std::clamp(reprojOffset, -8192, 8192);
+	// M1-A diagnostic: force every temporal candidate invalid so the invalid-candidate merge path can
+	// be measured in isolation (default 0 = production behavior).
+	forceInvalid = readEnvInt("RESTIR_PT_FORCE_INVALID", forceInvalid) != 0 ? 1 : 0;
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -86,8 +89,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// Test-only diagnostic: the offset shifts the temporal source pixel so the static fixture can
 	// exercise cross-pixel direction reuse; 0 must keep the M1-A self-pixel behavior bit-for-bit.
 	LOGI("ReSTIR_PT: env reprojOffset = %d px (RESTIR_PT_REPROJ_OFFSET; test-only diagnostic, 0 = the "
-	     "M1-A self-pixel behavior, >0 shifts the temporal source pixel in x)\n",
-	     reprojOffset);
+	     "M1-A self-pixel behavior, >0 shifts the temporal source pixel in x), forceInvalid = %d "
+	     "(RESTIR_PT_FORCE_INVALID; test-only diagnostic, 1 = treat every temporal candidate as invalid)\n",
+	     reprojOffset, forceInvalid);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -752,14 +756,16 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.mode             = mode;
 		pc.mCap             = ReSTIR_PT_MCap;
 		pc.reprojOffset     = reprojOffset;
+		pc.forceInvalid     = forceInvalid;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
 			     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
-			     "spatialNeighbors = %d, mCap = %d, reprojOffset = %d, sceneInfoAddress = %p\n",
+			     "spatialNeighbors = %d, mCap = %d, reprojOffset = %d, forceInvalid = %d, "
+			     "sceneInfoAddress = %p\n",
 			     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount,
 			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap, pc.reprojOffset,
-			     (void*)pc.sceneInfoAddress);
+			     pc.forceInvalid, (void*)pc.sceneInfoAddress);
 
 		// M1-B self-check channel: the cumulative counters must start from 0.  The buffer is
 		// device-local (a mapped host buffer written by every temporal frame cost ~90 GB of PCIe
@@ -815,9 +821,9 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	if (Application::frameIndex == 0) {
 		const VkExtent2D size = gBuffers.getSize();
 		LOGI("ReSTIR_PT: first frame dispatched, pixel=%ux%u, mode = %d, pushConstant = %zu B, temporalReuse = %d, "
-		     "mCap = %d, reprojOffset = %d px\n",
+		     "mCap = %d, reprojOffset = %d px, forceInvalid = %d\n",
 		     size.width, size.height, mode, sizeof(shaderio::ReSTIR_PTPushConstant), temporalReuse,
-		     ReSTIR_PT_MCap, reprojOffset);
+		     ReSTIR_PT_MCap, reprojOffset, forceInvalid);
 		if (temporalReuse == 0)
 			LOGI("ReSTIR_PT: temporal pass skipped (temporalReuse=0); spatial pass skipped (not implemented in M0)\n");
 		else
