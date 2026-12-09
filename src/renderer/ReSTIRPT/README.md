@@ -26,12 +26,20 @@
    `<maxFrames>` 接到基类累加器：1 = 每帧替换（单帧 1 spp），N>1 = N 帧均值。
 6. **`DEBUG_DUMP=1` 会差 1 px × 1 LSB**：逐字节基线（两次 run 相同 / 6 帧 SHA）只能用 `DEBUG_DUMP=0`。
 7. **`ReSTIR_Test_Scene` 禁用**：它的 `<light>` 的 `instanceRef` 指向被注释掉的实例，灯功率断言 = `inf`。
+8. **跳数语义（纯 BSDF，M0 起）**：`maxDepth=2` = **只直射**（相机段 + 1 次散射，散射射线命中发光体才算直射，
+   命中普通面记 0）；`maxDepth=3` = 直射 + 1 次弹射。**加 NEE 之后**，`maxDepth=2` 才等价于“直射 + 1 次弹射”。
+   别拿 GI2 的 `maxDepth` 语义直接搬过来。
+9. **M0 的 `shade` 只输出 `f(z)·W`**：不要再加一个 `directLight` 项（那是 GI2 的 x1 NEE，这里会双算）。
 
-## M0 gate（不含复用，按顺序）
+## M0 gate（纯 BSDF、只直射、`maxDepth=2`；不含复用）
 
-1. `initial` / `shade` 真正 dispatch（主光线 + 一条 canonical 路径 → `PTReservoir` → `f(z)·W`）。
-2. **mode0 vs mode1 逐像素相等**（1 canonical 样本、同种子、同帧；相对差 < 1e-5）——这是 M0 的真不变量。
+1. `initial` / `shade` 真正 dispatch：主光线 → x1 → **BSDF 采样一条方向** → 命中发光体才有贡献，
+   非发光体记 0；**不调 NEE、不做光源采样、不做 MIS**。`shade` 只输出 `f(z)·W`。
+2. **mode0 vs mode1 逐像素相等**（`f/p_source` vs `f·W`，1 canonical、同种子、同帧；相对差 < 1e-5）。
 3. **shade 线性能量 == Σ f(z)·W**（相对差 < 1e-5）——确认 dump 的 `f(z)`/`W` 就是进图的那两个量。
-4. 对 M-1 参考比：线性域、`matIdx==1` 掩膜、4096 帧、块中位 + 全局两口径、±2%。
-5. 关复用两次独立 run 的 6 帧 SHA 一致（`temporalReuse=0 ∧ spatialNeighbors=0 ∧ DEBUG_DUMP=0`）。
-6. 冻结 PT 自己 6 帧 SHA，写进 §4 基线表并注明"只能 `DEBUG_DUMP=0` 生成/复核"。
+4. **对闭式解比**（不比对 PT 参考图）：`restir_gi2_analytic`、`matIdx==1` 掩膜、线性域、4096 帧；
+   全局 Σours/ΣE ∈ ±1%，16×16 块中位 ∈ ±2%。**不做逐像素比**（最暗块命中率 1.85%，4096 帧 ≈76 次命中，
+   逐像素噪声 ~11%，比出来全是噪声）。
+5. **方差实测**：dump 带“该像素 BSDF 命中发光体次数”列，报直方图；最暗块 <100 次就把帧数提到 16384 再判。
+6. 关复用两次独立 run 的 6 帧 SHA 一致（`temporalReuse=0 ∧ spatialNeighbors=0 ∧ DEBUG_DUMP=0`）。
+7. 冻结 PT 自己 6 帧 SHA，写进 §4 基线表并注明"只能 `DEBUG_DUMP=0` 生成/复核"。
