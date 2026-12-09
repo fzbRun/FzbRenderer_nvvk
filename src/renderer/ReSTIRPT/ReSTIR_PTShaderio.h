@@ -17,18 +17,20 @@ NAMESPACE_SHADERIO_BEGIN()
 #define ReSTIR_PT_MaxSpatialNeighbors 8
 
 // ---------------------------------------------------------------------------------------------
-// M0 skeleton reservoir.  This is deliberately NOT the final 96 B PTReservoir of the plan: the
-// path-tree fields (lobe label, reconnection vertex, prefix length) are added in M0/M1 together
-// with the pass that uses them.  Keeping the skeleton at 32 B now means the pipeline / descriptor
-// plumbing can be exercised without pinning a layout that would have to change immediately.
+// M0 reservoir.  Deliberately NOT the final 96 B PTReservoir of the plan: the path-tree fields
+// (lobe label, reconnection vertex, prefix length) are added in M0/M1 with the pass that uses them.
 // Scalar layout (GLSLForceScalarLayout = 1): float3 is 12 B / 4 B aligned, never 16 B.
+//
+// Dump columns (0-based, APPEND ONLY -- never insert a column; see compare_energy.py):
+//   0 x  1 y  2-4 hitPos  5 matIdx  6-8 f(z)  9 W  10 pHat  11 hitCount  12-14 linearColor
+//   15 p_source (solid-angle pdf of the canonical sample; mode0 = f / p_source)
 // ---------------------------------------------------------------------------------------------
 struct PTReservoir {
-	float3 radiance;   //  0  L_o of the current sample (placeholder until the path tree lands)
+	float3 radiance;   //  0  f(z): the canonical sample's contribution (throughput * L)
 	float  pHat;       // 12  target function value p_hat(y)
-	float  weightSum;  // 16  sum_i w_i (streaming lane, NOT W)
+	float  weightSum;  // 16  sum_i w_i (streaming lane, NOT W); mode1 divisor is pHat
 	float  M;          // 20  candidate count (in pass) / confidence (across frames)
-	uint   flags;      // 24  0 = invalid, 1 = has a usable sample
+	uint   hitCount;   // 24  BSDF rays of this pixel that hit an emissive body (dump only, not imaged)
 	uint   rngState;   // 28  seed that reproduces the canonical sample
 };
 CHECK_STRUCT_ALIGNMENT(PTReservoir)
@@ -40,11 +42,11 @@ struct ReSTIR_PTPushConstant {
 	int screenHeight;      //  4
 	int frameIndex;        //  8
 	int maxFrameCount;     // 12
-	int spp;               // 16
-	int temporalReuse;     // 20
-	int spatialNeighbors;  // 24
-	int seedBase;          // 28
-};
+	int temporalReuse;     // 16
+	int spatialNeighbors;  // 20
+	int seedBase;          // 24
+	int mode;              // 28  0 = f / p_source (no reservoir), 1 = f * W
+};                         // 32 B (16 B multiple, CHECK_STRUCT_ALIGNMENT requires it)
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
 // The byte offsets above are the contract with Slang (scalar layout).  These compile time checks
@@ -55,7 +57,7 @@ static_assert(offsetof(PTReservoir, radiance) == 0, "PTReservoir.radiance");
 static_assert(offsetof(PTReservoir, pHat) == 12, "PTReservoir.pHat");
 static_assert(offsetof(PTReservoir, weightSum) == 16, "PTReservoir.weightSum");
 static_assert(offsetof(PTReservoir, M) == 20, "PTReservoir.M");
-static_assert(offsetof(PTReservoir, flags) == 24, "PTReservoir.flags");
+static_assert(offsetof(PTReservoir, hitCount) == 24, "PTReservoir.hitCount");
 static_assert(offsetof(PTReservoir, rngState) == 28, "PTReservoir.rngState");
 
 static_assert(sizeof(ReSTIR_PTPushConstant) == 32, "ReSTIR_PTPushConstant sizeof changed");
@@ -63,10 +65,10 @@ static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushC
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
 static_assert(offsetof(ReSTIR_PTPushConstant, maxFrameCount) == 12, "ReSTIR_PTPushConstant.maxFrameCount");
-static_assert(offsetof(ReSTIR_PTPushConstant, spp) == 16, "ReSTIR_PTPushConstant.spp");
-static_assert(offsetof(ReSTIR_PTPushConstant, temporalReuse) == 20, "ReSTIR_PTPushConstant.temporalReuse");
-static_assert(offsetof(ReSTIR_PTPushConstant, spatialNeighbors) == 24, "ReSTIR_PTPushConstant.spatialNeighbors");
-static_assert(offsetof(ReSTIR_PTPushConstant, seedBase) == 28, "ReSTIR_PTPushConstant.seedBase");
+static_assert(offsetof(ReSTIR_PTPushConstant, temporalReuse) == 16, "ReSTIR_PTPushConstant.temporalReuse");
+static_assert(offsetof(ReSTIR_PTPushConstant, spatialNeighbors) == 20, "ReSTIR_PTPushConstant.spatialNeighbors");
+static_assert(offsetof(ReSTIR_PTPushConstant, seedBase) == 24, "ReSTIR_PTPushConstant.seedBase");
+static_assert(offsetof(ReSTIR_PTPushConstant, mode) == 28, "ReSTIR_PTPushConstant.mode");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif
