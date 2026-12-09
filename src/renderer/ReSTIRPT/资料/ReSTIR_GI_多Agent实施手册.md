@@ -39,7 +39,7 @@
 | 日志 `_bin/Release/log_FzbRenderer_nvvk.txt` | 该文件当前**不存在**（程序启动才创建）；且 `logger.hpp:160` `m_fileFlush=false`，`Stop-Process -Force` 时尾部可能没落盘。**别把"日志里没 Error"当判据** |
 | 参考图 `reference.png` | PT 的钩子存的是 **`pt_reference.png`**，触发用 `<saveFrame>` 或 env `PT_SAVE_FRAME`；`<maxFrames>` **不从 xml 解析** |
 | `frameIndex == saveFrame` | 现行 GI2/PT 都是 **`== saveFrame + 1`**（LPV 那套 `==` 已过时） |
-| `build/logs/restir_gi2/SPEC.md` | 目录已在收尾时删除（且 `build/` 被 gitignore）。**每轮必须重建交接物目录**，别引用不存在的文件 |
+| `build/logs/restir_gi2/SPEC.md` | **`SPEC.md` 确实不存在**，必须重建；但**目录本身还在**（`build/` 被 gitignore），里面有 `VERIFY_canonical_mis.md`、`BRIEF.md`、`REVIEW.md` 与 6 个验收脚本（`shot*.ps1`、`stat.py`、`cmp_reuse.py`、`canv_check.py`），**可以直接复用**。被删的只是约 24 GB 的 png 与逐帧日志 |
 | 附录 A 的判据 | 全部依赖 `RESTIR_GI2_DEBUG_DUMP=1`（dump 默认关），且只在 saveFrame 帧写。**没有这一步，所有不变量判据都拿不到数** |
 
 ---
@@ -580,7 +580,7 @@ C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk —— Vulkan + Slang 渲染器（nv
 **做什么**（全部在 `src/renderer/ReSTIRGI2/`；做 PT 时换成 `src/renderer/ReSTIRPT/`）：
 1. `ReSTIR_GI2Shaderio.h`：`GIReservoir`（per SPEC §3）、`PixelData_ReSTIR_GI2`、`ReSTIR_GI2Constant`（≤256 B）、绑定枚举，以及**逐字段 `static_assert(offsetof)`**（scalar layout，不是 std430）。
 2. `ReSTIR_GI2.h/.cpp`：继承 `PathTracingRenderer`，实现 `init/clean/uiRender/resize/preRender/render/createDescriptorSetLayout/createPipelineLayout/compileAndCreateShaders/createSourceData`。
-   - `createSourceData()`：**从场景自动收集发光实例并写进 `SceneInfo.lights[]`**（不要硬编码 9×9，见工程指南 §5.1）。⚠️ **不要再建 `areaLightsBuffer`**：GI2 已把它删掉（`ReSTIR_GI2.cpp:501` 注释明写 "no areaLightsBuffer any more (the NEE light list lives in SceneInfo.lights[])"），灯表统一走 `SceneInfo.lights[]`。另外建 `pixelDataBuffer` / `pixelDataBuffer_lastFrame`。
+   - `createSourceData()`：**从场景自动收集发光实例并写进 `SceneInfo.lights[]`**（不要硬编码 9×9，见工程指南 §5.1）。⚠️ **不要再建 `areaLightsBuffer`**：GI2 已把它删掉（`ReSTIR_GI2.cpp` 里 `createSourceData()` 的注释原文 "no areaLightsBuffer any more (the NEE light list lives in SceneInfo.lights[])"），灯表统一走 `SceneInfo.lights[]`。另外建 `pixelDataBuffer` / `pixelDataBuffer_lastFrame`。
    - 描述符：set0 = 贴图 / 输出图 / `pixelData` / `velocityImage` / `pixelData_lastFrame`；set1 = `eTlas_PT`（照 `ReSTIR_GI2.cpp` 的现行写法，**不要照抄 `ReSTIR_GI.cpp:311-366`**——那份还带着 `eAreaLights`）。
 3. `shaders/createGBuffers.slang`：光栅速度（照抄现有实现）。
 4. `shaders/ReSTIR_GI2_initial.slang` + `_shade.slang`：`initialMain`（主光线 + BSDF 采样 + 第二跳 NEE → 建 reservoir）与 `shadeMain`（`out = emissive + radiance * W`）。**分文件，不要学原版的"单文件多入口"**。
@@ -759,7 +759,7 @@ if (saveFrame >= 0 && Application::frameIndex == saveFrame + 1)
 }
 ```
 
-> 现行 GI2 还支持**逗号列表**（`RESTIR_GI2_SAVE_FRAME="1,31"`），多值时文件名是 `restir_gi2_snapshot_f<N>.png`，单值仍是 `restir_gi2_snapshot.png`（`ReSTIR_GI2.cpp:974`）。做基线比对时用单值，别把多值当"每轮一张"。
+> 现行 GI2 还支持**逗号列表**（`RESTIR_GI2_SAVE_FRAME="1,31"`），多值时文件名是 `restir_gi2_snapshot_f<N>.png`，单值仍是 `restir_gi2_snapshot.png`（实现在 `writeSnapshot()` 里构造 `replace_filename("restir_gi2_snapshot" + tag + ".png")` 的那几行）。做基线比对时用单值，别把多值当"每轮一张"。
 
 配合环境变量覆盖（这样不用改 xml 就能自动化）。**照抄 `LPV.cpp:121-129` 的写法**——它多了两个必要的保护：忽略空字符串（导出空变量时不会静默改设置）、以及 clamp 到合法区间：
 
@@ -877,6 +877,21 @@ Select-String -LiteralPath $log -Pattern 'VUID|ERROR'
 
 > **不要**把"日志文件里没有 Error"当判据：`logger.hpp:160` 是 `m_fileFlush=false`，`Stop-Process -Force` 会丢尾部缓冲。要么以 stderr 为准，要么让它自己退出（`CloseMainWindow()`）。
 
+### 8.7 开关语义：别用参数冒充开关（`d7dc7e0` 之后新增）
+
+GI2 现在有三组"看起来像同一件事、实际完全不同"的旋钮。**做对照实验时用错一个，整轮数据作废**：
+
+| 想要的效果 | 正确做法 | **不要**用 | 为什么 |
+|---|---|---|---|
+| 关掉时间复用 | `temporalReuse=0`（xml `<temporalReuse>` / env `RESTIR_GI2_TEMPORAL_REUSE` / UI 勾选框） | ~~`maxFrames=1`~~、~~`mCap=0`~~ | `maxFrames=1` 仍会**合并一帧**；`mCap=0` 只是把 `M` 钳到 0。只有 `temporalReuse=0` 才是"整条 temporal pass 不读上一帧"，此时 `M` 恒为 1、`weightSum` 只有 canonical 那一份 |
+| 关掉空间复用 | `spatialNeighbors=0` | ~~`spatialNeighbors=1`~~ | k=1 仍是"合并 1 个邻居"，不是"不合并" |
+| 省掉空间可见性射线 | **不要省**。`spatialVisibility=0` 只作 A/B 诊断 | ~~当成性能优化~~ | 省掉 `V` 会让 `f` 在遮挡连接上保持正号 ⇒ **有偏**（阴影边界漏光、方向偏亮）。它是**有偏的**，且同时关掉 canonical 项那条 `V`（`42a5ea8`） |
+| 帧平均 | `<maxFrames=1>` + `accumulate=1`（且要**重启**） | ~~`accumulate=1` 与 `maxFrames>1` 并存~~ | 两者**互斥**：`preRender()` 会在 `maxFrames>1` 时把 `accumulate` 强制改回 0（V8：在 reservoir 复用上再叠一个滑动平均 = 历史被算两次） |
+
+> 优先级统一是 **env > xml > 内置默认**（`ReSTIR_GI2.cpp` 的构造/`init` 解析）。
+> `spatialRadius` 例外：偏移表在 `init` 里烘焙，**改半径必须重启**。
+> PT 阶段要照抄这套开关（`落地方案` §4.3 已按 PT 的 pass 重列了一遍）。
+
 ---
 
 ## 9 命令与坑速查
@@ -898,7 +913,7 @@ cmake --build C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk\build --config Release
 | `compileSlangShader(path, std::span<const uint32_t>)`（`Shader.cpp:8-32`） | 直接编译源码，**不读不写 `.spv`** |
 | `compileSlangShader(path&, std::vector<uint32_t>&)`（`Shader.cpp:33-70`） | 有 `.spv` 缓存，按 **mtime** 失效 |
 
-**现行渲染器（含 ReSTIRGI2）全部走第一个**（`ReSTIR_GI2.cpp:1578/1601/1616/1630/1643` 都是 `compileSlangShader(src, {})`），所以：
+**现行渲染器（含 ReSTIRGI2）全部走第一个**（`ReSTIR_GI2.cpp` 的 `compileAndCreateShaders()` 里有 **5 处** `compileSlangShader(shaderSource, {})`——5 个 pass 各一处），所以：
 
 - **改完 `.slang` 不需要删 `.spv`**，删了也没有任何效果；每次启动都会重新编译（代价是启动慢几百毫秒）。
 - 第二个重载目前在渲染器里**没有调用点**，只在将来有人显式用时才需要关心 mtime。
@@ -999,15 +1014,24 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 > - **「实测」列的数值不能照搬**，PT 要自己重新测、重新冻结；
 > - 所有「不变量」判据都**依赖 dump**：必须先 `RESTIR_GI2_DEBUG_DUMP=1`（或 xml `<debugDump value="1">`），且只在 saveFrame 帧写。没有这一步，`W`/`M`/`p̂`/`Σm` 这些列一个都读不到。
 >
-> 原本这里写着"权威条文同时存在于 `build/logs/restir_gi2/SPEC.md` 附录 G"——**那个目录已在 GI 收尾时删除**（且 `build/` 被 gitignore），相关引用已悬空。**本轮以本附录为准；下一轮必须重建自己的 SPEC.md**，否则 verifier/reviewer 没有对照物。
+> 原本这里写着"权威条文同时存在于 `build/logs/restir_gi2/SPEC.md` 附录 G"——**`SPEC.md` 确实已不存在**（`build/logs/restir_gi2/` 目录还在，但里面只有 `VERIFY_canonical_mis.md` / `BRIEF.md` / `REVIEW.md` / 脚本），相关引用已悬空。**本轮以本附录为准；下一轮必须重建自己的 SPEC.md**，否则 verifier/reviewer 没有对照物。
 
 ### A.0 三条通用规则（整表适用）
 
 | # | 规则 | 机制（为什么） |
 |---|---|---|
-| G0.1 | **绝对阈值（vs PT 的百分比）降级为「参考值」，不参与 PASS/FAIL** | 那些数字来自文献/他实现，量的是本实现 GI 的 **Lambertian 近似 + 1 spp 方差地板**，不是本里程碑的贡献；实测 $k=0$ 在轮廓带上自己就差 **21.8%** |
-| G0.2 | **PASS/FAIL 只用两类判据**：① **回归**——与**同帧、同 build 的对照**相比不劣化（例如 $k=0$、上一里程碑）；② **不变量**——$\sum m=1$、$W\cdot\hat p=\texttt{weightSum}$、$k=0$ 逐字节退化、$J$ 恒等 $=1$ 等**代数/结构**性质，**永远不放宽** | 回归判据抓「改坏了」；不变量判据不依赖实现质量，是唯一无争议的硬门槛 |
+| G0.1 | **绝对阈值（vs PT 的百分比）降级为「参考值」，不参与 PASS/FAIL** | 那些数字来自文献/他实现，量的是本实现 GI 的 **Lambertian 近似 + 1 spp 方差地板**，不是本里程碑的贡献；实测 $k=0$ 在轮廓带上自己就差 **21.8%**（口径见下） |
+| G0.2 | **PASS/FAIL 只用两类判据**：① **回归**——与**同帧、同 build 的对照**相比不劣化（例如 $k=0$、上一里程碑）；② **不变量**——$W\cdot\hat p=\texttt{weightSum}$、$k=0$ 逐字节退化、$J$ 恒等 $=1$、以及**同一个 $y$ 上的** $\sum_i m_i=1$ 等**代数/结构**性质，**永远不放宽** | 回归判据抓「改坏了」；不变量判据不依赖实现质量，是唯一无争议的硬门槛 |
 | G0.3 | 每个里程碑仍要**记录**实测绝对值与文献值的差距，但记为**观察**，不是失败 | 保留可追溯性；不把「他实现的数字」当成「本实现的 KPI」 |
+
+> **G0.1 那个 21.8% 的可复现口径**：`veach-ajar`、1280×720、4096 帧、`spatialNeighbors=0`、`mode=1`；
+> "轮廓带" = 与 PT 参考的块亮度差落在最高的 5% 的 16×16 块集合（`build/logs/restir_gi2/stat.py` 的输出）。
+> 该数**没有**在修复后的 build 上重测过——修复只动 `k>0` 的 canonical 项，理论上不影响 `k=0`，
+> 但引用时请标"修复前"。`[推断：k=0 不受影响]`
+>
+> **G0.2 的修正**：`Σ_i m_i = 1` 只在**同一个 $y$** 上成立。实现里 `m_c` 落在 $Y_c$、`m_j` 落在 $Y_j$，
+> 所以"逐像素检查 `m_c + Σ_j m_j == 1`"是一条**会必然误报**的判据（详见 A.4 注记）。要检查，必须
+> 把两个和都重算到 $Y_c$ 上。
 
 **A.0.1 元规则（之后每次改判据都必须同时给出三样，缺一不许改）**
 1. 原判据在这类实现上**不可达的机制**（不是「实测达不到」）；
@@ -1021,7 +1045,7 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 | 不变量 | `mode0` vs `mode1` 同帧逐像素等价（同种子） | 相对差 $<10^{-5}$ | PASS |
 | 不变量 | `M=1` 帧上 $\lvert W\cdot p_{source}-1\rvert$ | $<10^{-3}$ | PASS |
 | 不变量 | `M ≡ 1` | 整数相等 | PASS |
-| 不变量 | `areaLightCount ≥ 1` | ≥1 | PASS（注意：日志打印的是 `min(场景灯数, LIGHT_COUNT)`，`ReSTIR_GI2.cpp:1392` 有 clamp；灯表现在走 `SceneInfo.lights[]`） |
+| 不变量 | `areaLightCount ≥ 1` | ≥1 | PASS（注意：日志打印的是 `min(场景灯数, LIGHT_COUNT)`，`ReSTIR_GI2.cpp` 的 `init()` 里有这个 clamp 与那行 `numLights … LIGHT_COUNT` 日志；灯表现在走 `SceneInfo.lights[]`） |
 | 不变量 | 快照 1280×720 且非纯黑 | 尺寸 + 非零 | PASS |
 | 观察 | `relLumDiff`（vs 上一阶段参考） | — | **7.2e-8** |
 
@@ -1058,11 +1082,15 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 | 不变量 | $\max\lvert W\cdot\hat p-\texttt{weightSum}\rvert/\texttt{weightSum}$ | $<10^{-5}$ | **1.192e-07** |
 | 指纹 | $m_c = 1/C+q_c/C^2$（$q_c$ = canonical 项有效数，$C$ = 槽位数；退化夹具下每个有效项 $=1/C$） | 与闭式解偏差 $<1\%$ | 见下注 |
 | 不变量 | `spatialNeighbors=0` 与 M2 图 | **逐字节相同**（SHA256） | PASS（`dd43e73c…`） |
-| 回归① | `MSE@32` 相对**同帧 $k=0$** | 改善 $\ge25\%$ | **29.6%** |
-| 回归② | 亮度不劣于 $k=0$ **且**不劣于 M2 | $\mathrm{relLumDiff}$ 更小 | **5.45% < 6.52%** |
-| 回归③ | 轮廓带相对 $k=0$ 的 `meanAbsLumDiff` | 增幅 $\le10\%$ | **改善 16.7%** |
+| 回归① | `MSE@32` 相对**同帧 $k=0$** | 改善 $\ge25\%$ | **——（修复前 29.6%，不可复用）** |
+| 回归② | 亮度不劣于 $k=0$ **且**不劣于 M2 | $\mathrm{relLumDiff}$ 更小 | **——（修复前 5.45% < 6.52%）** |
+| 回归③ | 轮廓带相对 $k=0$ 的 `meanAbsLumDiff` | 增幅 $\le10\%$ | **——（修复前 改善 16.7%）** |
 | 收敛 | `meanLum` **进入平台**（相邻步长 $\le0.5\%$ 且**非单调**）；`MSE` 只作辅证 | 见左 | 平台偏移 **−0.193%**，MSE@128 见顶后回落 |
-| 观察 | vs PT 亮度 / 轮廓带 / `R_plane` | — | **5.45% / 19.4% / 0.955%** |
+| 观察 | vs PT 亮度 / 轮廓带 / `R_plane` | — | **——（修复前 5.45% / 19.4% / 0.955%；`R_plane` 定义已失传，勿引用）** |
+
+> **为什么回归①②③是空的**：这三个数都来自 `1−Σ_j m_j(Y_j)` 时代的实现（`99d338d` 之前），
+> 修好之后偏差从 +23.7/+42.5/+53.9% 掉到 ≤0.15%，这三条回归的参照系整个变了。
+> **PT 阶段必须自己重测并重新冻结**，不要把 29.6% 当准入线。`[本仓库实测 README.md:109-124]`
 
 > **A.4 求值点注记（本仓库 2026-12-08 实测，三条都踩过）**
 > 1. `m_c` 与 `m_j` 按 Eq 7/19 必须落在**各自的**样本上（$Y_c$ 与 $Y_j$），所以
@@ -1149,13 +1177,13 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 | 渲染器注册 | `src\renderer\Renderer.cpp`（GBK，4 行）、`rendererInfo\rendererInfo.xml` |
 | 共享 BSDF 工具 | `src\feature\PathTracing\shaders\pathTracingCommon.slang`（GBK，只 NEE 1 盏灯） |
 | 共享结构体 | `src\common\Shader\shaderStructType.h` |
-| 交接物目录（**每轮必须重建**） | `build\logs\<本轮>\`（GI 的 `restir_gi2\` 已删除；`build/` 被 gitignore） |
+| 交接物目录（**每轮必须重建 SPEC**） | `build\logs\<本轮>\`。GI 的 `build/logs/restir_gi2/` **目录还在**（含 `VERIFY_canonical_mis.md` / `BRIEF.md` / `REVIEW.md` / 6 个脚本），但 `SPEC.md` 与 24 GB 原始 png/log 已删 |
 | 可执行文件 | `_bin\Release\FzbRenderer_nvvk.exe` |
 | 日志 | `_bin\Release\log_FzbRenderer_nvvk.txt`（跑过一次才存在，可能丢尾部） |
 | **stderr（真正的排错入口）** | 自己重定向，如 `build\logs\stderr.txt`；`[SlangCompile]` / `Error compiling` 只在这里 |
 | 快照（GI2 / PT 自己的） | `_bin\Release\restir_gi2_snapshot.png` / `restir_gi2_snapshot_f<N>.png` |
 | 参考图（PathTracing 写的） | `_bin\Release\pt_reference.png` |
-| dump 开关 | env `RESTIR_GI2_DEBUG_DUMP=1`（xml `<debugDump value="1">`），只在 saveFrame 帧写；列序见 `ReSTIR_GI2.cpp:2421-2425` |
+| dump 开关 | env `RESTIR_GI2_DEBUG_DUMP=1`（xml `<debugDump value="1">`），只在 saveFrame 帧写；**当前是 61 列**（第 61 列 = `canonMis.w`）。列定义见 `ReSTIR_GI2.cpp` 中 dump 写文件函数前的 `// Columns (60)` 注释块——**注释里的 60 是旧的，以格式串实际参数（61）为准** |
 | 论文原文抽取 | `build\logs\restirpt_digest\doc01–doc13.txt`（**已存在，别再重新抽**） |
 | 论文页图（需要时） | `build\logs\restirpt_digest\pages\`（400+ 张已渲染，含 `notes/` 子目录） |
 
@@ -1168,13 +1196,13 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 | # | 位置 | 原文 | 现在的事实 | 已改为 |
 |---|---|---|---|---|
 | 1 | §0 第 4 条、§6.2 输出纪律、§8.1 流程、§9.2、§9.5 | "改完 `.slang` 必须删同名 `.spv`""没删 `.spv` 是改 shader 没效果的首查项" | 现行渲染器（含 GI2/PT）全部走 `compileSlangShader(path, {})`（`Shader.cpp:8-32`），**不读不写 `.spv`**；带缓存的重载无调用点。删了没效果 | 改成"看 stderr 的 `[SlangCompile]` / `Error compiling`"；§9.2 重写 |
-| 2 | §8.1 快照代码、§8.5 首查表 | `frameIndex == saveFrame`（抄 LPV） | GI2/PT 是 **`== saveFrame + 1`**（`ReSTIR_GI2.cpp:967`、`PathTracingRenderer.cpp:481`） | 改代码片段并写明为什么要 +1 |
+| 2 | §8.1 快照代码、§8.5 首查表 | `frameIndex == saveFrame`（抄 LPV） | GI2/PT 是 **`== saveFrame + 1`**（`ReSTIR_GI2.cpp` 的 `preRender()` 里那句；`PathTracingRenderer.cpp:481`） | 改代码片段并写明为什么要 +1 |
 | 3 | §8.3 参考图 | "存成 `_bin/Release/reference.png`" | PT 写死 **`pt_reference.png`**（`PathTracingRenderer.cpp:484`）；要设 `<saveFrame>` / `PT_SAVE_FRAME` 才存；`<maxFrames>` 不从 xml 读 | 改文件名、补触发条件、补"只 NEE 一盏灯"的硬约束 |
 | 4 | §8.6、§6.2、§6.3 日志路径 | `Select-String _bin\Release\log_FzbRenderer_nvvk.txt` | 该文件**当前不存在**（启动后才建）；`logger.hpp:160` `m_fileFlush=false`，强杀可能丢尾部 | 补 stderr 重定向；警告"日志没 Error"不可靠 |
-| 5 | 附录 A 前言 | "权威条文同时存在于 `build/logs/restir_gi2/SPEC.md`" | 该目录**已删除**，且 `build/` 被 gitignore | 标明引用悬空，要求每轮重建 SPEC |
+| 5 | 附录 A 前言 | "权威条文同时存在于 `build/logs/restir_gi2/SPEC.md`" | **`SPEC.md` 已删除**（目录还在，含 `VERIFY_canonical_mis.md` 与脚本） | 标明引用悬空，要求每轮重建 SPEC |
 | 6 | 附录 A 全表 | 未提 dump | 所有不变量判据都依赖 `RESTIR_GI2_DEBUG_DUMP=1`，dump 默认关、只在 saveFrame 帧写 | 前言加"没有 dump 一个数也读不到" |
 | 7 | §0 目标代码位置、§6.2 M0、附录 B 模板 | 单文件 `shaders/ReSTIR_GI2.slang`（两入口） | 实际是 **5 个 pass 文件**（common/initial/temporal/spatial/shade）+ createGBuffers | 改文件清单 |
-| 8 | §6.2 M0 第 2 条、§4.3 STATUS 模板 | "构建 `areaLightsBuffer`""set0 含 `areaLights`" | GI2 已删除该 SSBO（`ReSTIR_GI2.cpp:501`），灯表走 `SceneInfo.lights[]` | 改描述符与数据结构 |
+| 8 | §6.2 M0 第 2 条、§4.3 STATUS 模板 | "构建 `areaLightsBuffer`""set0 含 `areaLights`" | GI2 已删除该 SSBO（`createSourceData()` 里的注释："no areaLightsBuffer any more"），灯表走 `SceneInfo.lights[]` | 改描述符与数据结构 |
 | 9 | §6.2 M0 第 7 条、§5.3 | "注册 4 行（还没做）" | GI2 已注册（`Renderer.cpp:13/:32/:50/:71`、`rendererInfo.xml:6/:69-86`）；`ReSTIR_PT` 名字仍空闲 | 标明"GI 已完成，PT 仍需这 4 行" |
 | 10 | §0 / §7 / 附录 A | "实现 ReSTIR GI，M0–M5" | GI 已完成并入库；手册的 M0–M5 与"实测 PASS"是历史基线 | 加 §0.0 状态声明 + PT 替换表；附录 A 前言标明历史基线 |
 | 11 | 附录 A.1/A.2 | `areaLightCount`、`vs PT 的 meanAbsLumDiff` 直接可判 | 日志打印的是 clamp 到 `LIGHT_COUNT` 的灯数；PT 只采 `lights[0]`，多灯场景参考本身是错的 | 各加一条括注 |
@@ -1189,5 +1217,18 @@ git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --stat
 - 附录 D 的 GBK 判断正确：`ReSTIR_GI.cpp` 是 GBK；`ReSTIR_GI.h` / `ReSTIR_GIShaderio.h` / `shaders/*.slang` 是 UTF-8。
 - 已跟踪的 `*.spv` 只有 7 个（`sky_simple`、`tonemapper`、FLIP×3、`rasterVoxelization`、`deferredShaders`），与本次无关，**不要顺手删**。
 - 论文原文抽取 `build\logs\restirpt_digest\doc01–doc13.txt` 与 `pages\` 都还在，**别再重新抽一遍**（那一步花了好几轮）。
+
+### D.2 2026-12-09 增量修订（审计后）
+
+| # | 位置 | 改了什么 | 为什么 |
+|---|---|---|---|
+| 13 | §0.0、附录 A 前言、附录 C | "`build/logs/restir_gi2/` **目录已删除**" → "**目录还在**（含 `VERIFY_canonical_mis.md` + 6 个脚本），删掉的是 `SPEC.md` 与 24 GB 原始 png/log" | 硬事实错误：目录确实存在，照原写法会让人重建已有的东西、也不敢引用那份验证报告 |
+| 14 | §6.2 M0、§8.1、§9.2、附录 A.1/A.4 共 6 处 | 指向 `ReSTIR_GI2.cpp` 的行号（`:501`/`:967`/`:974`/`:1392`/`:1578…`/`:2421-2425`）→ 改成**函数名/注释原文**描述 | `99d338d` 与 `b04f5e2` 之后行号整体漂移（最大 1800 行），照原编号会打开错的代码位置 |
+| 15 | 附录 A.0 的 G0.2 | 把 `$\sum m=1$` 这条不变量改成"**同一个 $y$ 上的** $\sum_i m_i=1$" | 原写法与 A.4 注记自相矛盾：`m_c` 在 $Y_c$、`m_j` 在 $Y_j$，逐像素检查必然误报 |
+| 16 | 附录 A.0 的 G0.1 | 给 21.8% 补可复现口径，并标明"修复前、未在修复后重测" | 它曾是 G0.1 元规则的唯一证据，却无夹具/帧数/掩膜 |
+| 17 | 附录 A.4 的回归①②③ | 三个 PASS 值（29.6% / 5.45% / 16.7%）改成"**——（修复前 X，不可复用）**" | 都是 `1−Σ_j m_j(Y_j)` 时代的基线，修好之后参照系整个变了 |
+| 18 | 新增 §8.7 | 补"开关 ≠ 参数"表（`temporalReuse=0` vs `maxFrames=1` vs `mCap=0`；`spatialVisibility=0` 是有偏的） | `d7dc7e0` 新增的两个开关在 5 份文档里**零记载**，最容易被 `maxFrames=1` 冒充 |
+
+> 审计报告：`build/logs/restir_pt/AUDIT_MDS.md`（不入库）。
 
 

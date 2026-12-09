@@ -233,7 +233,7 @@ f32 069A0D631F49CA10733F593B63668FE0F1D4E34E0FE3650A024E2835E492DA0A
 | 变量 | 说明 |
 |---|---|
 | `RESTIR_GI2_SAVE_FRAME` | 逗号列表，如 `1,2,3,7,31,32` → `restir_gi2_snapshot_f<N>.png` |
-| `RESTIR_GI2_DEBUG_DUMP` + `_STRIDE` | dump **49 列**文本：0–19 = 17 列基础量 + `matIdx/cosX1/depthX1`；20–37 = 3 候选槽 × `(W_j,J_j,p̂_cur,p̂_←,m_j,visibility)`；38–39 = `w_c/Σw_j`；40–45 = 每候选 `p_source_j / M_j`；46–48 = x1 世界坐标 |
+| `RESTIR_GI2_DEBUG_DUMP` + `_STRIDE` | dump 文本，**当前 61 列**。下面 0–48 的分区沿用旧版（1-based）描述，**49–61 是新增的**：0–19 = 17 列基础量 + `matIdx/cosX1/depthX1`；20–37 = 3 候选槽 × `(W_j,J_j,p̂_cur,p̂_←,m_j,visibility)`；38–39 = `w_c/Σw_j`；40–45 = 每候选 `p_source_j / M_j`；46–48 = x1 世界坐标；**50 = `p̂(Y_c)`，51–54 = 四个槽的 `p̂_←j(Y_c)`，55–57 = 三槽 `J*`，58–61 = `canonMis.xyzw`**（`Σmis@Y_c` / `p̂(Y_c)==0` 早退标志 / 被拒项数 / 仅因 `V` 被拒数）。**以 `ReSTIR_GI2.cpp` 中 dump 写文件函数的格式串为准**（那行上方的 `// Columns (60)` 注释也是旧的） |
 | `RESTIR_GI2_DUMP_ACCUM` | 1 = dump 的 `lr/lg/lb` 改为**累积（收敛）线性色** |
 | `RESTIR_GI2_DUMP_AT_SAVE` | 1 = 只在 `<saveFrame>` 写 dump（4096 帧 run 用；否则 67→2.4 fps） |
 | `RESTIR_GI2_NEE_X1` / `_ZERO_DECLARED_EMITTER_HIT` | §1 的两个开关 |

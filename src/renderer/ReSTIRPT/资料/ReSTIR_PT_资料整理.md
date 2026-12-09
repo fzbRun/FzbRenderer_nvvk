@@ -1965,6 +1965,13 @@ $$\left\lvert\frac{\partial T}{\partial\bar u}\right\rvert=\frac{p^y_{k-1}\,G^y_
 
 ### 9.8 MIS 权重选择
 
+> **两条 GI 阶段用血换来的落地约束，写 PT 之前必须知道**（详见《工程落地指南》§8.2 与《落地方案》§5）：
+> 1. **canonical 分支必须与 `m_j` 落在同一个 `y = Y_c` 上**：Eq 38 的 `m_c` 要写成
+>    `1/C + (1/C)Σ_j p̂(Y_c)/(p̂(Y_c)+(C−1)p̂_{←j}(Y_c))`，每一项都要用**邻居接收点 + canonical 路径**重算；
+>    用 `1 − Σ_j m_j(Y_j)` 会在"邻居无效"时把份额塞给 canonical，本仓库实测 k=1/2/3 偏差 +23.7/+42.5/+53.9%（修复后 ≤0.15%）。
+> 2. **canonical 的那条 `p̂_{←j}(Y_c)` 也要过可见性 `V`**：漏了它，被挡的移位仍给正目标值、把份额从 `m_c` 里扣走，
+>    而它自己的 `w_j` 是 0 ⇒ 那块能量无人认领（本仓库 veach-ajar $k=4$：全图能量 −0.83%，影响 37.4% 的有效像素）。
+
 **ReSTIR PT 的实际选择**（GRIS §8.3, p.15）：
 
 - **空间复用**：防御版 pairwise MIS（Eq. 38）；
@@ -2483,7 +2490,7 @@ struct ReservoirPT {
 |---|---|---|---|---|
 | 1 | `gbuffer` | 场景 AS | pos/normal/uv/matId/motion | 也可用现成的 `PathTracing` 渲染器 |
 | 2 | `initialCandidates` | G-buffer、光源采样器、AS | reservoirA | 1 棵树，RIS 挑 1 条 |
-| 3 | `temporalReuse` | reservoirA、prevReservoir | reservoirB | 读上一帧的双缓冲 |
+| 3 | `temporalPass`（开关名 `temporalReuse`） | reservoirA、prevReservoir | reservoirB | 读上一帧的双缓冲 |
 | 4 | `spatialReuse` | reservoirB、邻居 reservoirB | reservoirC | 需要双缓冲或用「读 B 写 C」 |
 | 5 | `shade` | reservoirC | HDR color | `f(Y)·W` |
 | 6 | `denoise`（可选） | HDR + G-buffer | 最终图 | SVGF 等 |
@@ -3003,3 +3010,12 @@ struct ReservoirPT {
 - 目录错位警告正确：`doc12`=ReSTIR 2020（`doc12.txt:1`）、`doc13`=ReSTIR GI 2021（`doc13.txt:7`）。
 - GRIS 节号正确：§4 `:618`、§5★ `:1173`、§6 `:1748`、§7 `:1964`、§8 `:2237`、8.2 `Reservoir Storage` `:2417`。
 - 附录 C 抽样命中：Bistro 1.0079/0.3276/0.2999、Zeroday 0.5332/0.5765、Fig 12 的 0.316@51.7 / 0.297@38.7。
+
+### G.2 2026-12-09 增量修订（审计后）
+
+| # | 位置 | 改了什么 | 为什么 |
+|---|---|---|---|
+| 4 | §9.8 开头 | 加了两条落地约束的引用块（canonical 分支必须同一个 `y`、canonical 项也要过 `V`） | 这两条是本仓库 GI 阶段实测出来的，PT 会以同样的形式踩；理论文档原先没有入口 |
+| 5 | §12.2 pass 表 | pass 名 `temporalReuse` → `temporalPass`（开关名仍叫 `temporalReuse`） | `d7dc7e0` 之后 `temporalReuse` 已是 0/1 开关字段，一词两义会让读者找错东西 |
+
+> 审计报告：`build/logs/restir_pt/AUDIT_MDS.md`（不入库）。

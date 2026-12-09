@@ -208,8 +208,8 @@ bindings.addBinding({ .binding = StaticBindingPoints_ReSTIR_GI::eAreaLights, STO
 
 但"正好卡满"这件事本身很危险：加任何真实字段都会越过 256，而超出的部分会被**静默截断**（Vulkan 不报错）。所以：
 
-- 新渲染器的 push constant 结构体**必须加 `static_assert(sizeof(...) <= 256)`**；本仓库 `ReSTIR_GI2Shaderio.h:392` 已经有这一行，照抄。
-- 现有 `ReSTIR_GI2Constant` 是 **136 B**（`ReSTIR_GI2Shaderio.h:391`），还有 ~120 B 余量——PT 第一版够用，不必急着上 UBO。
+- 新渲染器的 push constant 结构体**必须加 `static_assert(sizeof(...) <= 256)`**；本仓库 `ReSTIR_GI2Shaderio.h` 里 `ReSTIR_GI2Constant` 的断言块（`static_assert(sizeof(...) <= 256, "push constant must stay <= 256 B")`）就是范式，照抄。
+- 现有 `ReSTIR_GI2Constant` 是 **136 B**（同一处 `static_assert(sizeof(...) == 136)`），还有 ~120 B 余量——PT 第一版够用，不必急着上 UBO。
 
 ### 2.6 C++ 与 Slang 双写共享结构体
 
@@ -218,7 +218,7 @@ bindings.addBinding({ .binding = StaticBindingPoints_ReSTIR_GI::eAreaLights, STO
 要点：
 - **加字段必须两边同时改**，否则 Slang 侧偏移错位，症状是"参数怎么调都没反应"或"渲染结果随机乱"。
 - 对齐：**本仓库不是 std430**。`Application.cpp:231-234` 给 Slang 编译器强制了 `GLSLForceScalarLayout = 1`，所以 `float3` 就是 12 B / 4 B 对齐，**没有** 16 B 对齐、也没有隐式空洞。**不要按 std430 手动补 padding**——补出来的字节 Slang 侧不存在，C++ 与 Slang 的偏移表会分叉。
-- 现有代码用 `CHECK_STRUCT_ALIGNMENT(X)` 宏（见 [shaderStructType.h](src/common/Shader/shaderStructType.h)）做编译期静态检查——新结构体加上它。更细的逐字段断言看 `ReSTIR_GI2Shaderio.h:335-419`（`static_assert(sizeof(...) == N)` + 每个字段一个 `offsetof`），照抄那个格式。
+- 现有代码用 `CHECK_STRUCT_ALIGNMENT(X)` 宏（见 [shaderStructType.h](src/common/Shader/shaderStructType.h)）做编译期静态检查——新结构体加上它。更细的逐字段断言看 `ReSTIR_GI2Shaderio.h` 里 `GIReservoir` 之后那一大段 `// These compile time checks are the C++ half of …`（`sizeof` + 每字段一个 `offsetof`），照抄那个格式。
 
 ### 2.7 GBuffer 与"只写速度"的光栅 pass
 
@@ -254,7 +254,7 @@ out.velocity = float4(input.screenPos_Current - input.screenPos_Last, 0.0f, 1.0f
 
 | 路线 | 做法 | 够用的场合 | 代价 |
 |---|---|---|---|
-| **A. 直接用 `SceneInfo.lights[]`** | `createSourceData()` 把发光实例写进 `SceneInfo.lights[]`，shader 侧 `for (i < numLights)` | **≤ 2 盏解析光**（GI2 走的就是这条：`ReSTIR_GI2.cpp:1392` 把灯数 clamp 到 `LIGHT_COUNT`） | 几乎零成本；但**灯数被 2 卡死** |
+| **A. 直接用 `SceneInfo.lights[]`** | `createSourceData()` 把发光实例写进 `SceneInfo.lights[]`，shader 侧 `for (i < numLights)` | **≤ 2 盏解析光**（GI2 走的就是这条：`init()` 里把灯数 clamp 到 `LIGHT_COUNT` 并打日志） | 几乎零成本；但**灯数被 2 卡死** |
 | **B. 自建光源缓冲** | `AreaLight[]` + 别名表 / 发光三角形列表，走独立 SSBO | **任意灯数、任意发光几何**（PT 必须走这条） | 要自己写采样、pdf 记账、描述符 |
 
 GI2 走 A 是因为它只做「1–2 盏解析面光」的 GI；**ReSTIR PT 走 B 是刚需**——路径要能在发光三角形上终止。B 的两种实现见 §5.2。
@@ -482,7 +482,7 @@ void ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 
 ### 5.1 构建通用区域光列表（替换 D1 的硬编码）
 
-> **先看 §2.8 末尾那张二选一表。** 如果你的场景只有 ≤2 盏解析光，**不需要**这一节——直接把发光实例写进 `SceneInfo.lights[]`（GI2 的做法，`ReSTIR_GI2.cpp:1392`）。这一节和 §5.2 是给"任意灯数 / 发光三角形"用的，PT 属于这一类。
+> **先看 §2.8 末尾那张二选一表。** 如果你的场景只有 ≤2 盏解析光，**不需要**这一节——直接把发光实例写进 `SceneInfo.lights[]`（GI2 的做法，见 `init()` 里的灯数 clamp）。这一节和 §5.2 是给"任意灯数 / 发光三角形"用的，PT 属于这一类。
 
 现有写法（[ReSTIR_GI.cpp:198-262](src/renderer/ReSTIRGI/ReSTIR_GI.cpp)）是**在代码里生成** 9×9 面光、写死墙面 AABB 与材质名，只对 `ReSTIR_Test_Scene` 有效。
 
@@ -691,16 +691,17 @@ bool ValidateGISampleWithJacobian(inout float jacobian) {
 //    e. PSS 下 J = 重连那一步的局部 Jacobian（replay 部分恒等）
 ```
 
-**参数实测值**（`SIByL:...\SE.Addon.RestirGI.cpp:160-170` 与理论文档 §9.4）：
+**参数建议值**（论文值 + 本仓库现状；`SIByL:...\SE.Addon.RestirGI.cpp:160-170` 与理论文档 §9.4）：
 
-| 参数 | 建议值 | 来源 |
+| 参数 | 建议值 | 来源 / 本仓库现状 |
 |---|---|---|
-| `d_min` | 场景尺度的 1%–5% | GRIS §8.3 |
-| `alpha_min`（GGX roughness） | 0.2 | GRIS §8.3 |
-| `M_cap` | 20 | GRIS §8.3 / SIByL |
-| 空间邻居数（实时） | 3，半径 20 px | GRIS §8.3 |
-| 空间邻居数（离线） | 6，半径 10 px，3 轮 | GRIS §8.3 |
-| 初始路径树（离线） | 32 | GRIS §8.3 |
+| `d_min` | 场景尺度的 1%–5% | GRIS §8.3；本仓库未实测 |
+| `alpha_min`（GGX roughness） | 0.2 | GRIS §8.3；本仓库材质没有直接 `alpha` 读数，需从 `roughness` 换算（未验证） |
+| `M_cap` | 20 | GRIS §8.3；本仓库 GI2 默认 20（`rendererInfo.xml` 未覆盖时用代码默认） |
+| 空间邻居数（实时） | 论文 3 / **本仓库默认 4** | GRIS §8.3；`939dbe6` 把 GI2 默认翻成 4（修复后偏差 ≤0.2%） |
+| 空间邻居半径 | 20 px | GRIS §8.3；`rendererInfo.xml` 的 `<spatialRadius value="20">`（改它要重启） |
+| 空间邻居数（离线） | 6，半径 10 px，3 轮 | GRIS §8.3；本仓库未做离线路径 |
+| 初始路径树（离线） | 32 | GRIS §8.3；本仓库未做 |
 
 > `d_min` 与 `alpha_min` 是**场景相关**的，论文只给符号不给绝对值。实现时把它们做成 `uiRender()` 里的可调参数，先用上表初值。
 
@@ -785,13 +786,15 @@ $Y_c$ 与 $Y_j$ 上，**同一帧必然不等于 1**。要做自检，就单独�
 
 **可见性**：canonical 项的 $\hat p_j(T_j^{-1}(Y_c))$ **也必须**过 $V(x_{1j},x_{2c})$。漏了它，被遮挡的移位
 仍然给出一个正的目标值 ⇒ 它的份额从 $m_c$ 里被扣掉，而它自己的 $w_j$ 是 $0$（第一轮已被 $V$ 拒）⇒
-这块能量无人认领，在**折线 / 接触边缘 / 半影**处系统性变暗；邻居全被挡时 $m_c$ 本应回到 $1$
+这块能量无人认领；邻居全被挡时 $m_c$ 本应回到 $1$
 （$1/C+(C-1)/C$），漏了 $V$ 会停在 $1/C$ 附近。GRIS 原文的说法是：给 $\hat p_i$ 不乘 $V$ 会产生
 "有正目标值却永远采不到"的路径，$\mathrm{supp}\,\hat p_i\not\subset\mathrm{supp}\,X_i$，该样本就不再 canonical。
 
 **量级（本仓库 veach-ajar 实测，$k=4$）**：漏 $V$ 只让全图能量低 **0.83%**，但它在 $\hat p(Y_c)>0$ 的像素里
-命中 **37.4%** —— 所以它是**正确性问题**，不是"补上画面就会变亮"的问题：受影响的像素反而比平均更亮，
-不要拿它解释暗区。暗区更可能是**单帧命中率**造成的方差（默认 `neeAtX1=0` 时直射光只来自 BSDF 射线命中光源），
+命中 **37.4%** —— 所以它是**正确性问题**，不是"补上画面就会变亮"的问题。**受影响像素的中位亮度是 43.2，
+而 $\hat p(Y_c)>0$ 的全集是 31.4** ⇒ 它是**亮像素上的份额记账修正**，**不要**拿它解释暗区
+（早期草稿写过"折线/接触边缘/半影处系统性变暗"，那是未实测的猜测，已作废）。暗区更可能是**单帧命中率**造成的方差
+（默认 `neeAtX1=0` 时直射光只来自 BSDF 射线命中光源），
 那种情形帧数 ×10 会收敛到同一点；只有当帧数 ×10 后收敛到一个**偏暗的固定值**，才是真正的支撑缺口。
 
 **不要用下面这些"折中"**（它们是偏差源，不是优化）：
@@ -1129,5 +1132,16 @@ enum class ReSTIR_GI_Mode { ePT = 0, eRIS, eRIS_Spatial_Reuse, eRIS_SpatialTempo
 - SIByL 的 **S1–S6** 成立；`RTXDI_FinalizeResampling` 在 `Engine/Shaders` 下确实没有定义，只被未注释地调用（`restir_di.glsl:1092`）。
 - `LIGHT_COUNT == 2`、DI 24 B / GI 32 B packed、push constant 256、`.spv` mtime 缓存机制、`pathTracingCommon.slang` 的几个行号（131/206/268/834/1029/1400）、`REsTIR_GI.slang:260` 的 `p_nee`、`ReSTIR_GI.slang:458-491` 的 Talbot 写法——全部对得上。
 - 唯一要注意的是 `.spv`：本仓库**现行**渲染器（含 GI2/PT）走的是 `compileSlangShader(path, {})` 这个重载（`Shader.cpp:8-32`），**每次从源码编译、不读不写 `.spv`**；带 mtime 缓存的重载（`Shader.cpp:33-70`）目前没有调用点。所以"改 shader 没效果先删 `.spv`"对这两个渲染器不适用（详见实施手册的修订记录）。
+
+### F.2 2026-12-09 增量修订（审计后）
+
+| # | 位置 | 改了什么 | 为什么 |
+|---|---|---|---|
+| 8 | §2.5、§2.8 | `ReSTIR_GI2Shaderio.h:391/392`、`:335-419` 三个行号 → 改成断言块/宏的**符号描述** | `b04f5e2`/`150e389` 之后行号整体漂移（真实位置在 `:430`、`:368-431`） |
+| 9 | §2.8、§5.1 | `ReSTIR_GI2.cpp:1392`（灯数 clamp）→ 符号描述 | 同一原因（真实位置在 `init()` 的日志处） |
+| 10 | §7.4 参数表 | 表头"参数**实测**值"→"参数**建议**值"，并把"空间邻居数 3"拆成"论文 3 / 本仓库默认 4" | 原表把 GRIS 论文值写成了本仓库实测值；`939dbe6` 之后默认是 4 |
+| 11 | §8.2 可见性量级段 | 删掉"折线/接触边缘/半影处系统性变暗"这一未实测的空间分布断言，换成实测的"受影响像素中位 43.2 vs 全集 31.4" | 同一页下面自己写着"受影响像素反而比平均更亮，不要拿它解释暗区"，前后矛盾 |
+
+> 审计报告：`build/logs/restir_pt/AUDIT_MDS.md`（不入库）。
 
 
