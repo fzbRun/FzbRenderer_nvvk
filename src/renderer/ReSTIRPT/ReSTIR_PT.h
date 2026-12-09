@@ -49,6 +49,9 @@ private:
 	int frameCap = 1;
 	// Automation: 1 = close the app right after the snapshot was written, so the logger flushes.
 	int exitAfterSave = 0;
+	// RESTIR_PT_VERBOSE (default 0): per-frame dispatch/push-constant lines are noisy at 4096 frames
+	// (~1.9 MB), so they are off unless this is set.  Config / gate-contract lines stay unconditional.
+	int verbose = 0;
 
 	bool passesReady = false;
 	VkPipelineLayout passLayout = VK_NULL_HANDLE;

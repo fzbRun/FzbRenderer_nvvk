@@ -45,6 +45,13 @@ set 0 = 基类 textures+outImage，set 1 = `{0 = TLAS（pathTracingCommon 硬编
     gate1 直接 FAIL(missing light[0])。
 14. **initial 的 `pHat = luminance(f)`，不是 f 本身**：`weightSum = pHat/p_source`、`W = weightSum/pHat =
     1/p_source`；`pHat` 与 `weightSum` 若用不同量，mode0 ≠ mode1（门2 必挂）。
+15. **`RESTIR_PT_VERBOSE`（默认 0）控制每帧日志**：每帧的 render 入口 / push constant / initial+shade dispatched
+    四条只在 `RESTIR_PT_VERBOSE=1` 时打印（4096 帧约 1.9 MB）；init 配置行、5 条 pass compiled、dump/snapshot/
+    close、`dump skipped (debugDump=0)` 和首帧摘要行**无条件**（gate 脚本要解析它们）。
+16. **set 1 descriptor 只在 `createPassResources()` 里写一次**（`updatePassDescriptors()`）：`asManager.asBuilder.tlas`
+    在基类 `init()` 后已定型（`updateTopLevelAS_nvvk` 对无动态实例的场景直接 return），不需要每帧更新；将来若
+    加动态 AS 重建，必须在重建后重写 set1（或 ring 化）。
+17. **`spp` 在 M0 只是透传**：push constant 带 `spp`，但 initial/shade 没有 spp 循环（M0 固定 1 spp）。
 
 ## M0 gate（纯 BSDF、只直射、`maxDepth=2`；不含复用）
 

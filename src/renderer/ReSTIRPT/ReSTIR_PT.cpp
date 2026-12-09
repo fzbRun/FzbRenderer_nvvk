@@ -52,6 +52,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	seedBase         = readEnvInt("RESTIR_PT_SEED_BASE", seedBase);
 	frameCap         = readEnvInt("RESTIR_PT_MAX_FRAMES", frameCap);
 	exitAfterSave    = readEnvInt("RESTIR_PT_EXIT_AFTER_SAVE", exitAfterSave);
+	verbose          = readEnvInt("RESTIR_PT_VERBOSE", verbose);
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -71,7 +72,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	LOGI("ReSTIR_PT: M0 skeleton (no temporal / spatial reuse). maxFrames = %d, "
 	     "saveFrame = %d, debugDump = %d, temporalReuse = %d, spatialNeighbors = %d, seedBase = %d\n",
 	     frameCap, ptSaveFrame, debugDump, temporalReuse, spatialNeighbors, seedBase);
-	LOGI("ReSTIR_PT: env exitAfterSave = %d\n", exitAfterSave);
+	LOGI("ReSTIR_PT: env exitAfterSave = %d, verbose = %d (RESTIR_PT_VERBOSE)\n", exitAfterSave, verbose);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -165,8 +166,12 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 		LOGI("ReSTIR_PT: createPassResources: passDescPack.init = %d, layout = %p, sets = %zu\n",
 		     int(packResult), (void*)passDescPack.getLayout(), passDescPack.getSets().size());
 	}
+	// F-3: the descriptors are written here, once.  asManager.asBuilder.tlas is final after the base
+	// init() (updateTopLevelAS_nvvk early-returns while the scene has no dynamic instances), so no
+	// per-frame descriptor update is needed.  TODO: if a dynamic AS rebuild is added, call
+	// updatePassDescriptors() again after the rebuild (or ring-buffer the set).
 	updatePassDescriptors();
-	LOGI("ReSTIR_PT: reservoir %llu B, set1 = {0 = TLAS, 1 = reservoir}\n",
+	LOGI("ReSTIR_PT: reservoir %llu B, set1 = {0 = TLAS, 1 = reservoir} (written once, not per frame)\n",
 	     (unsigned long long)reservoirBytes);
 }
 
@@ -447,9 +452,10 @@ void FzbRenderer::ReSTIR_PT::preRender() {
 
 void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	VkCommandBuffer cmd = cmdPtr[0];
-	LOGI("ReSTIR_PT::render: frameIndex = %d, size = %ux%u, reservoirBytes = %llu, passesReady = %d\n",
-	     Application::frameIndex, gBuffers.getSize().width, gBuffers.getSize().height,
-	     (unsigned long long)reservoirBytes, int(passesReady));
+	if (verbose != 0)
+		LOGI("ReSTIR_PT::render: frameIndex = %d, size = %ux%u, reservoirBytes = %llu, passesReady = %d\n",
+		     Application::frameIndex, gBuffers.getSize().width, gBuffers.getSize().height,
+		     (unsigned long long)reservoirBytes, int(passesReady));
 
 	// The pass resources are created in init() while gBuffers is still 1x1; recreate them on the
 	// first render, when the real resolution is known.
@@ -481,34 +487,41 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.seedBase         = seedBase;
 		pc.mode             = mode;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
-		LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
-		     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
-		     "spatialNeighbors = %d, sceneInfoAddress = %p\n",
-		     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount, pc.seedBase,
-		     pc.spp, pc.temporalReuse, pc.spatialNeighbors, (void*)pc.sceneInfoAddress);
+		if (verbose != 0)
+			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
+			     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
+			     "spatialNeighbors = %d, sceneInfoAddress = %p\n",
+			     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount,
+			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, (void*)pc.sceneInfoAddress);
 
-		// TLAS + reservoir are refreshed every frame (asManager may rebuild the TLAS).
-		updatePassDescriptors();
+		// F-3: set 1 (TLAS + reservoir) is written once in createPassResources(), not per frame.
 		VkDescriptorSet sets[2] = { staticDescPack.getSet(0), passDescPack.getSet(0) };
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, sets, 0, nullptr);
 		const uint32_t gx = (size.width + 15) / 16, gy = (size.height + 15) / 16;
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[1]);  // initial (empty)
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[1]);  // initial
 		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vkCmdDispatch(cmd, gx, gy, 1);
-		LOGI("ReSTIR_PT: initial dispatched, pixel=%ux%u (groups %ux%u), frameIndex = %d\n", size.width, size.height,
-		     gx, gy, Application::frameIndex);
+		if (verbose != 0)
+			LOGI("ReSTIR_PT: initial dispatched, pixel=%ux%u (groups %ux%u), frameIndex = %d\n", size.width,
+			     size.height, gx, gy, Application::frameIndex);
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);  // shade (writes 0)
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);  // shade
 		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vkCmdDispatch(cmd, gx, gy, 1);
-		LOGI("ReSTIR_PT: shade dispatched, pixel=%ux%u (groups %ux%u)\n", size.width, size.height, gx, gy);
+		if (verbose != 0)
+			LOGI("ReSTIR_PT: shade dispatched, pixel=%ux%u (groups %ux%u)\n", size.width, size.height, gx, gy);
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	}
 
-	// M0 deliberately does not run temporal / spatial reuse.  Log it once (frame 0) so a missing pass
-	// is visible as a decision rather than looking like a silently broken pipeline.
-	if (Application::frameIndex == 0)
+	// Once-per-run unconditional summary: the per-frame dispatch / push-constant lines are behind
+	// RESTIR_PT_VERBOSE, but the first frame still shows the grid / mode that is actually used.
+	if (Application::frameIndex == 0) {
+		const VkExtent2D size = gBuffers.getSize();
+		LOGI("ReSTIR_PT: first frame dispatched, pixel=%ux%u, mode = %d, pushConstant = %zu B\n", size.width,
+		     size.height, mode, sizeof(shaderio::ReSTIR_PTPushConstant));
+		// M0 deliberately does not run temporal / spatial reuse: log it as a decision, not a silence.
 		LOGI("ReSTIR_PT: temporal pass skipped (not implemented in M0); spatial pass skipped (not implemented in M0)\n");
+	}
 
 	Renderer::postProcess(cmd);
 }
