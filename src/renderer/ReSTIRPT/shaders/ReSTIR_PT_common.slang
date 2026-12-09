@@ -69,6 +69,66 @@ bool traceSurfacePT(RayDesc ray, inout CallablePayload payload, out int material
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Depth3 / M2 shared helpers.  Both are line-for-line ports of ReSTIR_GI2_common.slang (the only
+// reference implementation in this repo that has passed its own gates) rather than #includes, for
+// the same reason traceSurfacePT is copied: the GI2 header owns its own push constant and descriptor
+// bindings, so including it would collide with ReSTIR_PT's set-1 layout.
+//
+// Differences from ReSTIR_GI2_common.slang:231-247 (IsValidNeighbor) and :324-352 (visibleToSample):
+//   * none in the math or the thresholds (0.5 dot ~= 60 deg, 0.1 relative depth, 1e-8 / 1e-4 / 0.9999
+//     in the shadow ray); they are copied verbatim on purpose, so a debug diverge is a code bug.
+//   * `visibleToSample` has NO call site yet.  M1-A's temporal candidate visibility is already proven
+//     by its own trace (ray x1 -> omega -> light), and the canonical's x1 -> light segment is that same
+//     ray; the first real consumer is depth3's reused suffix and then M2's neighbour candidates.
+//     Callers must gate it with pushConst.visibility so the negative control of GI2
+//     (<spatialVisibility value="0"/> omits the test => biased) can be reproduced: GI2
+//     ReSTIR_GI2_spatial.slang:275-281/334-341.
+// ---------------------------------------------------------------------------------------------
+
+// G-buffer only neighbour gate (engineering guide 9.2 == SIByL gbuffer_prev_interface.hlsli:60-68):
+// normal dot > 0.5, relative depth < 0.1.  It never looks at W / radiance / M, so it cannot
+// conditionalise the reservoir sample (M1_CONTRACT V18); that is why it is the only legal early out.
+bool IsValidNeighbor(float3 normalCur, float3 normalPrev, float depthCur, float depthPrev) {
+    if (!(dot(normalCur, normalPrev) > 0.5f))
+        return false;
+
+    const float maxDepth = max(depthCur, depthPrev);
+    if (!(maxDepth > 0.0f) || !isfinite(maxDepth))
+        return false;
+
+    return abs(depthCur - depthPrev) / maxDepth < 0.1f;
+}
+
+// Visibility of a reused sample point seen from the *current* receiver (SPEC 3.5 / V19).  A blocked
+// connection turns p_hat into 0, which turns the candidate weight into 0 -- never into a skip.
+bool visibleToSample(float3 receiverPos, float3 samplePos) {
+    const float3 toSample = samplePos - receiverPos;
+    const float  distSq = dot(toSample, toSample);
+    if (!(distSq > 1e-8f))
+        return false;
+
+    const float  dist = sqrt(distSq);
+    const float3 wi = toSample / dist;
+    const float  tMax = dist * 0.9999f;  // stop just before the sample point itself
+    if (!(tMax > 1e-5f))
+        return false;
+
+    RayDesc shadowRay;
+    shadowRay.Origin = receiverPos + 1e-4f * wi;
+    shadowRay.Direction = wi;
+    shadowRay.TMin = 0.0f;
+    shadowRay.TMax = tMax;
+
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(topLevelAS, RAY_FLAG_NONE, 0xFF, shadowRay);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            q.CommitNonOpaqueTriangleHit();
+    }
+    return q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+}
+
 // Camera primary ray used by the temporal pass to rebuild the receiver x1 of this pixel.
 // M1-B static control: temporal reuse runs pin the sub-pixel jitter to the pixel centre on every
 // frame, so the receiver x1 is identical across frames -- the exact premise of the static self-pixel

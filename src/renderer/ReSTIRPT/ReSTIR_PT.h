@@ -55,6 +55,12 @@ private:
 	// reservoir as empty (pHat = weightSum = 0) so the "source pixel has nothing to reuse" branch can be
 	// measured against the invalid-only probe (1/21).  Same-pixel candidates are unaffected.  Test only.
 	int forceEmptySrc = 0;
+	// Reuse visibility switch (RESTIR_PT_VISIBILITY, default 1): 0 skips the visibleToSample() shadow
+	// ray on reused samples.  This is the ReSTIR_PT counterpart of GI2 <spatialVisibility value="0"/>,
+	// i.e. the negative control that must show a biased result once depth3 / M2 call the helper.
+	// It has no consumer in M1-A (the candidate's own trace proves visibility), so both values are
+	// bit-identical today.
+	int visibility = 1;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.

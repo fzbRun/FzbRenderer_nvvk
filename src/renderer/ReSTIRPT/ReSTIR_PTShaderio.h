@@ -117,7 +117,9 @@ struct ReSTIR_PTPushConstant {
 	int reprojOffset;      // 48  M1-A offset experiment: x shift (px) of the temporal source pixel; 0 = M1-A behavior
 	int forceInvalid;      // 52  M1-A diagnostic: 1 = treat every temporal candidate as invalid (w_prev = 0)
 	int forceEmptySrc;     // 56  M1-A diagnostic: 1 = treat every cross-pixel source reservoir as empty
-	int pad3;              // 60  explicit padding: 64 B keeps sizeof % 8 == 0
+	int visibility;        // 60  reuse visibility switch (1 = on, production; 0 = skip the shadow ray).
+	                       //     GI2 negative control equivalent (ReSTIR_GI2 <spatialVisibility value="0"/>).
+	                       //     Replaces the M1-A pad3, so the struct stays 64 B.
 };                         // 64 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
@@ -180,7 +182,7 @@ static_assert(offsetof(ReSTIR_PTPushConstant, sceneInfoAddress) == 40, "ReSTIR_P
 static_assert(offsetof(ReSTIR_PTPushConstant, reprojOffset) == 48, "ReSTIR_PTPushConstant.reprojOffset");
 static_assert(offsetof(ReSTIR_PTPushConstant, forceInvalid) == 52, "ReSTIR_PTPushConstant.forceInvalid");
 static_assert(offsetof(ReSTIR_PTPushConstant, forceEmptySrc) == 56, "ReSTIR_PTPushConstant.forceEmptySrc");
-static_assert(offsetof(ReSTIR_PTPushConstant, pad3) == 60, "ReSTIR_PTPushConstant.pad3");
+static_assert(offsetof(ReSTIR_PTPushConstant, visibility) == 60, "ReSTIR_PTPushConstant.visibility");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif

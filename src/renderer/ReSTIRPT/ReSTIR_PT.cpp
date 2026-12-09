@@ -66,6 +66,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// M1-A diagnostic: pretend every cross-pixel source reservoir is empty (pHat = weightSum = 0) so the
 	// "source pixel has nothing to reuse" branch can be measured on its own (default 0 = production).
 	forceEmptySrc = readEnvInt("RESTIR_PT_FORCE_EMPTY_SRC", forceEmptySrc) != 0 ? 1 : 0;
+	// Reuse visibility switch: the ReSTIR_PT counterpart of GI2 <spatialVisibility value="0"/>.  No
+	// consumer in M1-A yet (see ReSTIR_PT.h), so 0 and 1 are bit-identical until depth3/M2 call it.
+	visibility = readEnvInt("RESTIR_PT_VISIBILITY", visibility) != 0 ? 1 : 0;
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -95,8 +98,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "M1-A self-pixel behavior, >0 shifts the temporal source pixel in x), forceInvalid = %d "
 	     "(RESTIR_PT_FORCE_INVALID; test-only diagnostic, 1 = treat every temporal candidate as invalid), "
 	     "forceEmptySrc = %d (RESTIR_PT_FORCE_EMPTY_SRC; test-only diagnostic, 1 = treat every cross-pixel "
-	     "source reservoir as empty)\n",
-	     reprojOffset, forceInvalid, forceEmptySrc);
+	     "source reservoir as empty), visibility = %d (RESTIR_PT_VISIBILITY; 0 = skip visibleToSample on "
+	     "reused samples = GI2 negative-control equivalent)\n",
+	     reprojOffset, forceInvalid, forceEmptySrc, visibility);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -763,15 +767,16 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.reprojOffset     = reprojOffset;
 		pc.forceInvalid     = forceInvalid;
 		pc.forceEmptySrc    = forceEmptySrc;
+		pc.visibility       = visibility;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
 			     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
 			     "spatialNeighbors = %d, mCap = %d, reprojOffset = %d, forceInvalid = %d, "
-			     "forceEmptySrc = %d, sceneInfoAddress = %p\n",
+			     "forceEmptySrc = %d, visibility = %d, sceneInfoAddress = %p\n",
 			     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount,
 			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap, pc.reprojOffset,
-			     pc.forceInvalid, pc.forceEmptySrc, (void*)pc.sceneInfoAddress);
+			     pc.forceInvalid, pc.forceEmptySrc, pc.visibility, (void*)pc.sceneInfoAddress);
 
 		// M1-B self-check channel: the cumulative counters must start from 0.  The buffer is
 		// device-local (a mapped host buffer written by every temporal frame cost ~90 GB of PCIe
