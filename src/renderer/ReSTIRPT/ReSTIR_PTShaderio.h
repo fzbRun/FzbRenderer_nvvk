@@ -138,7 +138,11 @@ struct ReSTIR_PTPushConstant {
 	                       //     GI2 negative control equivalent (ReSTIR_GI2 <spatialVisibility value="0"/>).
 	int depth3;            // 64  1 = sample/merge the second segment (depth3 route A); 0 = depth2 only (test)
 	float rcLeScale;       // 68  test-only negative control: scales Le(x3) (1.0 = production)
-};                         // 72 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+	int rcMode;            // 72  test-only (RESTIR_PT_RC_MODE): 0 = reuse omega2 (production),
+	                       //     1 = E2: re-derive p2 at the CURRENT x2 and rescale the carried weight,
+	                       //     2 = E3: re-sample omega2 fresh at x2 every frame (structural negative control)
+	int pad5;              // 76  explicit padding: 80 B keeps sizeof % 8 == 0
+};                         // 80 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
@@ -193,7 +197,7 @@ static_assert(offsetof(PTDebugPixel, suffixAttemptFrames) == 100, "PTDebugPixel.
 static_assert(offsetof(PTDebugPixel, suffixHitFrames) == 104, "PTDebugPixel.suffixHitFrames");
 static_assert(offsetof(PTDebugPixel, hit2Frames) == 108, "PTDebugPixel.hit2Frames");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 72, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 80, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
@@ -211,6 +215,8 @@ static_assert(offsetof(ReSTIR_PTPushConstant, forceEmptySrc) == 56, "ReSTIR_PTPu
 static_assert(offsetof(ReSTIR_PTPushConstant, visibility) == 60, "ReSTIR_PTPushConstant.visibility");
 static_assert(offsetof(ReSTIR_PTPushConstant, depth3) == 64, "ReSTIR_PTPushConstant.depth3");
 static_assert(offsetof(ReSTIR_PTPushConstant, rcLeScale) == 68, "ReSTIR_PTPushConstant.rcLeScale");
+static_assert(offsetof(ReSTIR_PTPushConstant, rcMode) == 72, "ReSTIR_PTPushConstant.rcMode");
+static_assert(offsetof(ReSTIR_PTPushConstant, pad5) == 76, "ReSTIR_PTPushConstant.pad5");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif

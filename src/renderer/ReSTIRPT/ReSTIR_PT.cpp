@@ -73,6 +73,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	depth3 = readEnvInt("RESTIR_PT_DEPTH3", depth3) != 0 ? 1 : 0;
 	// Test-only negative control for the depth3 difference gate: Le(x3) scaled by this percentage.
 	rcLeScale = float(std::clamp(readEnvInt("RESTIR_PT_RC_LE_PCT", 100), 0, 10000)) / 100.0f;
+	rcMode = std::clamp(readEnvInt("RESTIR_PT_RC_MODE", rcMode), 0, 2);
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -104,8 +105,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "forceEmptySrc = %d (RESTIR_PT_FORCE_EMPTY_SRC; test-only diagnostic, 1 = treat every cross-pixel "
 	     "source reservoir as empty), visibility = %d (RESTIR_PT_VISIBILITY; 0 = skip visibleToSample on "
 	     "reused samples = GI2 negative-control equivalent), depth3 = %d (RESTIR_PT_DEPTH3; 0 = depth2 "
-	     "only), rcLeScale = %.3f (RESTIR_PT_RC_LE_PCT/100; test-only negative control)\n",
-	     reprojOffset, forceInvalid, forceEmptySrc, visibility, depth3, rcLeScale);
+	     "only), rcLeScale = %.3f (RESTIR_PT_RC_LE_PCT/100; test-only negative control), rcMode = %d "
+	     "(RESTIR_PT_RC_MODE; 1 = E2 recompute p2, 2 = E3 resample omega2)\n",
+	     reprojOffset, forceInvalid, forceEmptySrc, visibility, depth3, rcLeScale, rcMode);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -789,16 +791,17 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.visibility       = visibility;
 		pc.depth3           = depth3;
 		pc.rcLeScale        = rcLeScale;
+		pc.rcMode           = rcMode;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
 			     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
 			     "spatialNeighbors = %d, mCap = %d, reprojOffset = %d, forceInvalid = %d, "
-			     "forceEmptySrc = %d, visibility = %d, depth3 = %d, rcLeScale = %.3f, "
+			     "forceEmptySrc = %d, visibility = %d, depth3 = %d, rcLeScale = %.3f, rcMode = %d, "
 			     "sceneInfoAddress = %p\n",
 			     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount,
 			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap, pc.reprojOffset,
-			     pc.forceInvalid, pc.forceEmptySrc, pc.visibility, pc.depth3, pc.rcLeScale,
+			     pc.forceInvalid, pc.forceEmptySrc, pc.visibility, pc.depth3, pc.rcLeScale, pc.rcMode,
 			     (void*)pc.sceneInfoAddress);
 
 		// M1-B self-check channel: the cumulative counters must start from 0.  The buffer is

@@ -226,6 +226,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
 
                 bool candidateHit = false;
                 bool candidateIsDepth3 = false;  // the accepted candidate is a 2-vertex (indirect) path
+                float rcDensityScale = 1.0f;     // E2 only: p2_old/p2_new for the carried estimate
                 float3 fPrev = float3(0.0f);
                 if (candidateValid) {
                     dbg.attemptSave = 1u;
@@ -256,25 +257,40 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                         // re-evaluated on the new x3 -- never reuse the stored pHat.
                         if (pushConst.depth3 != 0 && (previous.rcFlags & ReSTIR_PT_RcHasSecond) != 0u) {
                             dbg.suffixAttemptFrames += 1u;
+                            // E3 (RESTIR_PT_RC_MODE=2, structural negative control): re-sample omega2 at
+                            // the current x2 instead of reusing the stored direction.  The carried weight
+                            // is deliberately left untouched, so this MUST move the difference gate.
+                            float3 suffixDir = previous.rcOutDir;
+                            bool suffixDirOk = true;
+                            if (pushConst.rcMode == 2) {
+                                CallablePayload resample = hit2;
+                                resample.randomSeed = canonical.rngState;
+                                resample.outgoing = -previous.omega;
+                                resample.isExt = true;
+                                BSDF_SAMPLE(resample);
+                                suffixDir = normalize(resample.incidence);
+                                suffixDirOk = (resample.pdf > 0.0f) && !any(isnan(suffixDir))
+                                              && !any(isinf(suffixDir));
+                            }
                             RayDesc suffixRay;
-                            suffixRay.Origin = hit2.hitPos + 1e-3f * previous.rcOutDir;
-                            suffixRay.Direction = previous.rcOutDir;
+                            suffixRay.Origin = hit2.hitPos + 1e-3f * suffixDir;
+                            suffixRay.Direction = suffixDir;
                             suffixRay.TMin = 0.001f;
                             suffixRay.TMax = INFINITE;
 
                             CallablePayload hit3;
                             hit3.randomSeed = canonical.rngState;
-                            hit3.outgoing = -previous.rcOutDir;
+                            hit3.outgoing = -suffixDir;
                             hit3.isExt = true;
                             int x3Mat = -1;
-                            if (!traceSurfacePT(suffixRay, hit3, x3Mat)
+                            if (!suffixDirOk || !traceSurfacePT(suffixRay, hit3, x3Mat)
                                 || !any(hit3.material.emissive * pushConst.rcLeScale > float3(0.0f))) {
                                 dbg.failMissFrames += 1u;  // suffix ray missed / hit a non-emitter
                             }
                             else {
                                 dbg.suffixHitFrames += 1u;
                                 const float cosX1 = dot(surface.hitNormal, previous.omega);
-                                const float cosX2 = dot(hit2.hitNormal, previous.rcOutDir);
+                                const float cosX2 = dot(hit2.hitNormal, suffixDir);
                                 if (cosX1 <= 0.0f || cosX2 <= 0.0f) {
                                     dbg.failBacksideFrames += 1u;
                                 }
@@ -282,7 +298,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                                     const float3 bsdf1 = getBSDF(surface.material, previous.omega,
                                                                   surface.hitNormal, surface.outgoing,
                                                                   surface.TBN, true);
-                                    const float3 bsdf2 = getBSDF(hit2.material, previous.rcOutDir,
+                                    const float3 bsdf2 = getBSDF(hit2.material, suffixDir,
                                                                  hit2.hitNormal, -previous.omega,
                                                                  hit2.TBN, true);
                                     fPrev = bsdf1 * cosX1 * bsdf2 * cosX2
@@ -290,6 +306,15 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                                     pHatCurPrev = luminancePT(fPrev);
                                     candidateHit = pHatCurPrev > 0.0f;
                                     candidateIsDepth3 = true;
+                                    // E2 (RESTIR_PT_RC_MODE=1): the carried estimate was built with the
+                                    // stored generating pdf p1*p2(old x2); reusing it with p2 recomputed at
+                                    // the CURRENT x2 rescales it by p2_old/p2_new.
+                                    if (pushConst.rcMode == 1) {
+                                        const float p2New = getPdf(hit2.material, suffixDir, hit2.hitNormal,
+                                                                   -previous.omega, hit2.TBN, true);
+                                        if (p2New > 0.0f && previous.rcP2 > 0.0f)
+                                            rcDensityScale = previous.rcP2 / p2New;
+                                    }
                                 }
                             }
                         }
@@ -356,7 +381,8 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 // sample's reservoir weight for the previous target, and its generating density is
                 // prev.pSource (the field that travels with omega).
                 float wPrev = mPrev * pHatCurPrev
-                              * (previous.pHat > 0.0f ? previous.weightSum / previous.pHat : 0.0f);
+                              * (previous.pHat > 0.0f ? previous.weightSum / previous.pHat : 0.0f)
+                              * rcDensityScale;
                 // No sample (invalid candidate): the same m_prev share is carried as a scalar.  The
                 // shade output equals weightSum (lum(radiance) == pHat), so O_prev = previous.weightSum
                 // is the previous frame's estimate in this renderer's unit; for a same-pixel reuse (J = 1
