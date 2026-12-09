@@ -77,7 +77,7 @@
 			<!-- 1 = 在 saveFrame 那一帧把 W/p_source/M/pHat 网格点读回成 restir_gi2_debug.txt；RESTIR_GI2_DEBUG_DUMP 可覆盖 -->
 			<debugDumpStride value = "32" />
 			<!-- dump 采样步长：32 = 约 920 网格点；2 = 25% 像素（230400 点）；1 = 整幅。RESTIR_GI2_DEBUG_DUMP_STRIDE 可覆盖 -->
-			<spatialNeighbors value = "0" />
+			<spatialNeighbors value = "4" />
 			<!-- 每像素空间复用的邻居数（0 = 关闭空间复用，退化为时间复用）；RESTIR_GI2_SPATIAL_NEIGHBORS 可覆盖 -->
 			<spatialRadius value = "20" />
 			<!-- 邻居偏移表的像素半径（只在 init 建表时生效，改它要重启）；RESTIR_GI2_SPATIAL_RADIUS 可覆盖 -->

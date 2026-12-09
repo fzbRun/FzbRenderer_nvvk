@@ -222,8 +222,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 const float3 wiPrev = toSample / sqrt(distSqToSample);
                 const float cosAtReceiverPrev = dot(wiPrev, hitNormal);
                 if (cosAtReceiverPrev > 0.0f && visibleToSample(hitPos, previousSample.position)) {
-                    const float3 bsdfPrev = getBSDF(materialCur, wiPrev, hitNormal,
-                                                    outgoing, TBNCur, true);  // isExt, as in initialMain
+                    const float3 bsdfPrev = getBSDF(materialCur, wiPrev, hitNormal, outgoing, TBNCur, true);  // isExt, as in initialMain
                     fPrev = bsdfPrev * cosAtReceiverPrev * previousSample.radiance;
                     // Phase C: the target carries the *current receiver's* cosine, via the same helper
                     // as the canonical / spatial targets.  Re-evaluated from the candidate's own
