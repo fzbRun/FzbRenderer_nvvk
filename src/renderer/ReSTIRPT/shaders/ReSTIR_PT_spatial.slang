@@ -21,6 +21,7 @@
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirDst;
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoirPrev_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirSrc;
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eNeighborOffsets, 1)]] StructuredBuffer<uint> neighborOffsetBuffer;
+[[vk::binding(ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT, 1)]] RWStructuredBuffer<PTDebugPixel, ScalarDataLayout> debugBuffer;
 
 // int8 pairs, two per 32 bit word: bits 0..7 = dx(2i), 8..15 = dy(2i), 16..23 = dx(2i+1), 24..31 = dy(2i+1).
 int2 getNeighborOffset(uint index) {
@@ -58,38 +59,38 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         return;
     }
 
-    // Defensive pairwise MIS, degenerate p_hat<-j == p_hat(y) (same pixel, same target):
-    //   m_c = (2k+1)/(1+k)^2, m_j = k/(1+k)^2, sum = 1 (junit-checked by spatial_mis_check.py).
-    const float C = 1.0f + float(k);
-    float mCanonical = (2.0f * float(k) + 1.0f) / (C * C);
-    float mCandidate = float(k) / (C * C);
-    if (pushConst.spatialMis != 0) {
-        // Negative control: the temporal confidence weights.  Sum = 1/(1+c) + k*c/(1+c) != 1 for k > 1.
-        const float c = min(canonical.M, float(pushConst.mCap));
-        mCanonical = 1.0f / (1.0f + c);
-        mCandidate = c / (1.0f + c);
-    }
-
-    PTReservoir outRes = canonical;
-    float weightSum = 0.0f;
-    if (canonical.pHat > 0.0f && canonical.pSource > 0.0f)
-        weightSum = mCanonical * canonical.pHat / canonical.pSource;
+    // Defensive pairwise MIS (paper Eq 38), |R| = 1, C = 1 + k, and **r = number of REJECTED slots**:
+    //   each valid slot's term   p_hat/(p_hat + k*p_hat) = 1/C
+    //   each rejected slot's term p_hat/(p_hat + 0)      = 1   <- the share goes back to the canonical
+    //   m_c = 1/C + (1/C)*[r*1 + (k-r)/C] = (1+r)/C + (k-r)/C^2 ,  m_j = k/C^2 for each valid slot
+    // (unit-checked for k=1..8 x r=0..k by build/logs/restir_pt/spatial_mis_check.py; all-valid reduces to
+    // (2k+1)/(1+k)^2 and all-rejected to 1).
+    //
+    // TWO PHASES on purpose: gather first, count r, then weight.  Computing m_c while accumulating would
+    // weight early candidates with a different C-effective and bias the RIS selection order.
+    const int kMax = ReSTIR_PT_MaxSpatialNeighbors;
+    PTReservoir cand[ReSTIR_PT_MaxSpatialNeighbors];
+    float candPhat[ReSTIR_PT_MaxSpatialNeighbors];
+    float candW[ReSTIR_PT_MaxSpatialNeighbors];
+    int accepted = 0;
+    int rejected = 0;
 
     uint seed = canonical.rngState;
     const uint start = min(uint(rand(seed) * float(ReSTIR_PT_NeighborOffsetCount)),
                            uint(ReSTIR_PT_NeighborOffsetCount - 1));
-    for (int j = 0; j < k; ++j) {
+    for (int j = 0; j < k && accepted < kMax; ++j) {
         const int2 off = getNeighborOffset((start + uint(j)) % uint(ReSTIR_PT_NeighborOffsetCount));
         const int2 np = int2(threadIndex) + off;
-        if (np.x < 0 || np.y < 0 || np.x >= pushConst.screenWidth || np.y >= pushConst.screenHeight)
-            continue;  // rejected slot: still counted in M (= C), contributes no weight
+        if (np.x < 0 || np.y < 0 || np.x >= pushConst.screenWidth || np.y >= pushConst.screenHeight) {
+            ++rejected;
+            continue;
+        }
         const PTReservoir nb = reservoirSrc[uint(np.y) * uint(pushConst.screenWidth) + uint(np.x)];
-        if (!(nb.pHat > 0.0f) || !(nb.pSource > 0.0f))
-            continue;
         const float lenSq = dot(nb.omega, nb.omega);
-        if (!(lenSq > 0.25f) || !(lenSq > 0.0f && lenSq < 2.25f))
+        if (!(nb.pHat > 0.0f) || !(nb.pSource > 0.0f) || !(lenSq > 0.25f) || !(lenSq < 2.25f)) {
+            ++rejected;
             continue;
-
+        }
         RayDesc ray;
         ray.Origin = surface.hitPos + 1e-3f * nb.omega;
         ray.Direction = nb.omega;
@@ -100,26 +101,49 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         hit.outgoing = -nb.omega;
         hit.isExt = true;
         int hitMat = -1;
-        if (!traceSurfacePT(ray, hit, hitMat))
-            continue;
-        if (!any(hit.material.emissive > float3(0.0f)))
-            continue;
         const float cos1 = dot(surface.hitNormal, nb.omega);
-        if (cos1 <= 0.0f)
+        float3 f = float3(0.0f);
+        float pHat = 0.0f;
+        if (cos1 > 0.0f && traceSurfacePT(ray, hit, hitMat) && any(hit.material.emissive > float3(0.0f))) {
+            const float3 bsdf = getBSDF(surface.material, nb.omega, surface.hitNormal, surface.outgoing,
+                                        surface.TBN, true);
+            f = bsdf * cos1 * hit.material.emissive;
+            pHat = luminancePT(f);
+        }
+        if (!(pHat > 0.0f)) {
+            ++rejected;
             continue;
-        const float3 bsdf = getBSDF(surface.material, nb.omega, surface.hitNormal, surface.outgoing,
-                                    surface.TBN, true);
-        const float3 f = bsdf * cos1 * hit.material.emissive;
-        const float pHat = luminancePT(f);
-        if (!(pHat > 0.0f))
-            continue;
+        }
+        cand[accepted] = nb;
+        cand[accepted].radiance = f;
+        cand[accepted].pHat = pHat;
+        candPhat[accepted] = pHat;
+        ++accepted;
+    }
+    if (pushConst.spatialMis == 2)
+        rejected = 0;  // negative control: pretend every slot was valid (must come out dark)
 
-        const float w = mCandidate * pHat / nb.pSource;
+    const float C = 1.0f + float(k);
+    const float mCanonical = (1.0f + float(rejected)) / C + float(k - rejected) / (C * C);
+    const float mCandidate = float(k) / (C * C);
+    float mCanonicalOut = mCanonical;
+    float mCandidateOut = mCandidate;
+    if (pushConst.spatialMis == 1) {
+        // Negative control 1: temporal confidence semantics.  Sum = 1/(1+c) + k*c/(1+c) != 1 for k > 1.
+        const float c = min(canonical.M, float(pushConst.mCap));
+        mCanonicalOut = 1.0f / (1.0f + c);
+        mCandidateOut = c / (1.0f + c);
+    }
+
+    PTReservoir outRes = canonical;
+    float weightSum = 0.0f;
+    if (canonical.pHat > 0.0f && canonical.pSource > 0.0f)
+        weightSum = mCanonicalOut * canonical.pHat / canonical.pSource;
+    for (int i = 0; i < accepted; ++i) {
+        const float w = mCandidateOut * candPhat[i] / cand[i].pSource;
         weightSum += w;
-        if (rand(seed) * weightSum < w) {  // RIS: keep the neighbour's sample, re-evaluated on our target
-            outRes = nb;
-            outRes.radiance = f;
-            outRes.pHat = pHat;
+        if (rand(seed) * weightSum < w) {
+            outRes = cand[i];
             outRes.hitCount = canonical.hitCount;
             outRes.hitPos = canonical.hitPos;
             outRes.matIdx = canonical.matIdx;
@@ -137,6 +161,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         outRes.pSource = 0.0f;
         outRes.rcFlags = 0u;
     }
+    debugBuffer[index].rSave = uint(rejected);
     reservoirDst[index] = outRes;
 }
 

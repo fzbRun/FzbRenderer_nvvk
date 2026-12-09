@@ -135,7 +135,7 @@ struct PTDebugPixel {
 	uint  fallbackFrames;                    //124  M1-A policy: frames where the cross-pixel source was empty and
 	                                         //     the merge fell back to this pixel's own previous reservoir
 	uint  crossGuardFrames;                  //128  GUARD: cross-pixel temporal candidates discarded
-	uint  padDbg2;                           //132  explicit padding: 136 B keeps sizeof % 8 == 0
+	uint  rSave;                             //132  M2: rejected neighbour slots of the save frame
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -234,7 +234,7 @@ static_assert(offsetof(PTDebugPixel, jEvalFrames) == 116, "PTDebugPixel.jEvalFra
 static_assert(offsetof(PTDebugPixel, jRejectFrames) == 120, "PTDebugPixel.jRejectFrames");
 static_assert(offsetof(PTDebugPixel, fallbackFrames) == 124, "PTDebugPixel.fallbackFrames");
 static_assert(offsetof(PTDebugPixel, crossGuardFrames) == 128, "PTDebugPixel.crossGuardFrames");
-static_assert(offsetof(PTDebugPixel, padDbg2) == 132, "PTDebugPixel.padDbg2");
+static_assert(offsetof(PTDebugPixel, rSave) == 132, "PTDebugPixel.rSave");
 
 static_assert(sizeof(ReSTIR_PTPushConstant) == 96, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
