@@ -57,11 +57,14 @@ private:
 	VkPipelineLayout passLayout = VK_NULL_HANDLE;
 	std::array<VkPipeline, 5> passPipelines{};
 
-	// S1d: set 1 (reservoir SSBO + host-visible staging).  set 0 stays the base class' pack.
-	nvvk::Buffer reservoirBuf{};
+	// M1-B: ping-pong reservoir pair + host-visible debug channel (m_prev self check).  set 0 stays
+	// the base class' pack; set 1 is {0 = TLAS, 1 = cur, 2 = prev, 3 = debug}, bound per frame parity.
+	nvvk::Buffer reservoirBufs[2]{};
 	nvvk::Buffer stagingBuf{};
+	nvvk::Buffer debugBuf{};
 	nvvk::DescriptorPack passDescPack;
 	VkDeviceSize reservoirBytes = 0;
+	VkDeviceSize debugBytes = 0;
 };
 
 }
