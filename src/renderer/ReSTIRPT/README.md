@@ -1,9 +1,10 @@
 # ReSTIR_PT
 
-**状态（2026-12-09，M0 第 ① 步）**：渲染器已注册（`src/renderer/Renderer.cpp` 4 行 + `rendererInfo/rendererInfo.xml`
-1 个 `<ReSTIR_PT>` 块）。当前**通过 `PathTracingRenderer` 基类出图**，`maxDepth`/`useNEE` 来自 xml；
-`shaders/` 下 5 个 pass（`createGBuffers` / `initial` / `temporal` / `spatial` / `shade`）只编译 + 建 pipeline，
-**尚未 dispatch**；temporal / spatial 复用未实现（M1 / M2）。
+**状态（2026-12-09，M0）**：`initial` / `shade` 两个 compute pass 已真正 dispatch；temporal / spatial 仍为空
+（M1 / M2，`render()` 在 frameIndex==0 打一行 "pass skipped"）。`initial` 用 RayQuery 打主光线 → x1 → BSDF
+采样一条方向 → x2，命中发光体才把 `f = bsdf·cos·emissive` 写进 reservoir；`shade` 输出 `f·W`（mode1）/
+`f/p_source`（mode0），并按基类规则做 1/(N+1) 渐进累积。**不再走** `PathTracingRenderer` 的 ray tracing 管线；
+set 0 = 基类 textures+outImage，set 1 = `{0 = TLAS（pathTracingCommon 硬编码）, 1 = PTReservoir}`。
 
 参考场景锁定 `restir_gi2_analytic`（单灯 + 闭式解），参考图口径见 `build/logs/restir_pt/VERIFY_M-1.md`。
 
@@ -34,6 +35,16 @@
     `return m_sets[setIndex]`，默认构造时 `m_sets` 是空 vector ⇒ 越界解引用（Release 实测
     `0xc0000005`，崩在 `createPassResources()`，日志停在 `compilePasses enter`）。
     "还没初始化"要判 `getLayout() == VK_NULL_HANDLE`，不能判 `getSet(0) == VK_NULL_HANDLE`。
+11. **set 1 的 binding 0 必须是 TLAS**：`feature/PathTracing/shaders/pathTracingCommon.slang:14` 把 `topLevelAS`
+    硬编码在 set 1 binding 0（`DynamicSetBindingPoints_PT::eTlas_PT`）；initial/shade include 它取 BSDF 和
+    RayQuery，所以 reservoir 只能放 binding 1（`ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT`）。
+12. **dump 列 12-14 不是单帧 `f·W`**：是 save 帧的**累积线性图**（`eImgRendered` 用 `nvvk::imageToLinear`
+    读回）。门1 比的是 4096 帧均值对闭式解；写成单帧 `f·W` 会让能量比差一个 ~1/P(hit) 的因子。
+13. **门1 的闭式解依赖 `light[0]` 启动日志**：`compare_energy.parse_light` 从 log 用正则抓
+    `light[0] ... pos/edge1/edge2/color/intensity`；`ReSTIR_PT::init` 按 SceneInfo 原样打印，改措辞会让
+    gate1 直接 FAIL(missing light[0])。
+14. **initial 的 `pHat = luminance(f)`，不是 f 本身**：`weightSum = pHat/p_source`、`W = weightSum/pHat =
+    1/p_source`；`pHat` 与 `weightSum` 若用不同量，mode0 ≠ mode1（门2 必挂）。
 
 ## M0 gate（纯 BSDF、只直射、`maxDepth=2`；不含复用）
 

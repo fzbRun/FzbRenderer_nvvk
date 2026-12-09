@@ -470,6 +470,11 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	}
 
+	// M0 deliberately does not run temporal / spatial reuse.  Log it once (frame 0) so a missing pass
+	// is visible as a decision rather than looking like a silently broken pipeline.
+	if (Application::frameIndex == 0)
+		LOGI("ReSTIR_PT: temporal pass skipped (not implemented in M0); spatial pass skipped (not implemented in M0)\n");
+
 	Renderer::postProcess(cmd);
 }
 

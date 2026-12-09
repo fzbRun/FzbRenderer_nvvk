@@ -10,11 +10,10 @@
 
 namespace FzbRenderer {
 
-// ReSTIR_PT, M0 step 1: the renderer is registered and produces an image through the
-// PathTracingRenderer base (maxDepth / useNEE come from rendererInfo.xml).  The five ReSTIR_PT
-// passes exist as compilable kernels and are linked into pipelines at init(), so a broken shader
-// fails at startup instead of at the first dispatch, but no pass is dispatched yet and no reuse
-// (temporal / spatial) is implemented.  That is the M0 gate, not this commit.
+// ReSTIR_PT, M0: one canonical path sample per pixel through a PTReservoir (initial), shaded as
+// f*W (mode 1) or f/p_source (mode 0); temporal/spatial reuse are still empty (M1/M2).  The base
+// class' ray tracing pipeline is not traced any more: the five compute passes replace it, with
+// set 0 = base textures+outImage and set 1 = TLAS (hardcoded by pathTracingCommon) + reservoir.
 class ReSTIR_PT : public PathTracingRenderer {
 public:
 	explicit ReSTIR_PT(pugi::xml_node& rendererNode);
