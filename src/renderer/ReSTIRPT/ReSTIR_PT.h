@@ -61,7 +61,8 @@ private:
 	// the base class' pack; set 1 is {0 = TLAS, 1 = cur, 2 = prev, 3 = debug}, bound per frame parity.
 	nvvk::Buffer reservoirBufs[2]{};
 	nvvk::Buffer stagingBuf{};
-	nvvk::Buffer debugBuf{};
+	nvvk::Buffer debugBuf{};       // device-local: written every temporal frame (no PCIe traffic)
+	nvvk::Buffer debugStagingBuf{};  // host-visible copy read back at the save frame only
 	nvvk::DescriptorPack passDescPack;
 	VkDeviceSize reservoirBytes = 0;
 	VkDeviceSize debugBytes = 0;

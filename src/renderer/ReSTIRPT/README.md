@@ -1,10 +1,12 @@
 # ReSTIR_PT
 
-**状态（2026-12-09，M0）**：`initial` / `shade` 两个 compute pass 已真正 dispatch；temporal / spatial 仍为空
-（M1 / M2，`render()` 在 frameIndex==0 打一行 "pass skipped"）。`initial` 用 RayQuery 打主光线 → x1 → BSDF
-采样一条方向 → x2，命中发光体才把 `f = bsdf·cos·emissive` 写进 reservoir；`shade` 输出 `f·W`（mode1）/
-`f/p_source`（mode0），并按基类规则做 1/(N+1) 渐进累积。**不再走** `PathTracingRenderer` 的 ray tracing 管线；
-set 0 = 基类 textures+outImage，set 1 = `{0 = TLAS（pathTracingCommon 硬编码）, 1 = PTReservoir}`。
+**状态（2026-12-09，M0 收口 + M1-B）**：`initial` / `temporal` / `shade` 三个 compute pass 已 dispatch（spatial 仍为空，
+M2）。`initial` RayQuery 主光线 → x1 → BSDF 采样一条 ω → x2，命中发光体写 `f = bsdf·cos·emissive`、`pHat=lum(f)`、
+`p_source=p_bsdf(ω)`、`omega=ω`；`temporal` 是**静态自像素严格版**（同像素、无重投影、J_t=1）Talbot merge：把上一帧
+final reservoir 的 ω 在当前 x1 重打 ray、按 `c=min(M_prev, mCap=20)` 重算 `m_prev` / `P_prev` / `P_cur`，`weightSum =
+w_c + w_prev`，出口 `M=min(M,mCap)`、`W=weightSum/pHat`；`shade` 输出 `f·W`（mode1）/ `f/p_source`（mode0），并按基类
+规则做 1/(N+1) 渐进累积。**不再走** `PathTracingRenderer` 的 ray tracing 管线；set 0 = 基类 textures+outImage，
+set 1 = `{0 = TLAS, 1 = cur reservoir, 2 = prev reservoir, 3 = debug}` × 2 个 parity set（按 `frameIndex & 1` 绑定）。
 
 参考场景锁定 `restir_gi2_analytic`（单灯 + 闭式解），参考图口径见 `build/logs/restir_pt/VERIFY_M-1.md`。
 
@@ -35,9 +37,11 @@ set 0 = 基类 textures+outImage，set 1 = `{0 = TLAS（pathTracingCommon 硬编
     `return m_sets[setIndex]`，默认构造时 `m_sets` 是空 vector ⇒ 越界解引用（Release 实测
     `0xc0000005`，崩在 `createPassResources()`，日志停在 `compilePasses enter`）。
     "还没初始化"要判 `getLayout() == VK_NULL_HANDLE`，不能判 `getSet(0) == VK_NULL_HANDLE`。
-11. **set 1 的 binding 0 必须是 TLAS**：`feature/PathTracing/shaders/pathTracingCommon.slang:14` 把 `topLevelAS`
-    硬编码在 set 1 binding 0（`DynamicSetBindingPoints_PT::eTlas_PT`）；initial/shade include 它取 BSDF 和
-    RayQuery，所以 reservoir 只能放 binding 1（`ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT`）。
+11. **set 1 的 binding 0 必须是 TLAS，且 1/2/3 固定为 cur/prev/debug**：`pathTracingCommon.slang:14` 把 `topLevelAS`
+    硬编码在 set 1 binding 0。M1-B 的 set1 = `{0 = TLAS, 1 = reservoir_cur, 2 = reservoir_prev, 3 = debug}`，两个
+    parity set 只把 binding 1/2 的物理 buffer 互换（`updatePassDescriptors()` 一次写好）。shader 里
+    `[[vk::binding(binding, set)]]` 的**第二个参数是 set 号**：写成 2/3 会让 prev/debug 静默绑定到不存在的 set
+    （读到 0、m_prev 全 0），第一版就踩过。
 12. **dump 列 12-14 不是单帧 `f·W`**：是 save 帧的**累积线性图**（`eImgRendered` 用 `nvvk::imageToLinear`
     读回）。门1 比的是 4096 帧均值对闭式解；写成单帧 `f·W` 会让能量比差一个 ~1/P(hit) 的因子。
 13. **门1 的闭式解依赖 `light[0]` 启动日志**：`compare_energy.parse_light` 从 log 用正则抓
@@ -52,6 +56,28 @@ set 0 = 基类 textures+outImage，set 1 = `{0 = TLAS（pathTracingCommon 硬编
     在基类 `init()` 后已定型（`updateTopLevelAS_nvvk` 对无动态实例的场景直接 return），不需要每帧更新；将来若
     加动态 AS 重建，必须在重建后重写 set1（或 ring 化）。
 17. **`spp` 在 M0 只是透传**：push constant 带 `spp`，但 initial/shade 没有 spp 循环（M0 固定 1 spp）。
+18. **M1-B dump 是 17 列**：前 16 列语义/顺序不变（append-only），第 17 列（0-based 16）= `m_prev`（save 帧；
+    `temporalReuse=0` 或该像素本帧未 merge 时为 0）。header 的 cols 写 17；`compare_energy.py` / `assert_dump.py`
+    需要同步认 17 列（verifier 写域）。
+19. **M1-B 静态控制：temporalReuse != 0 时 sub-pixel jitter 固定为像素中心**（initial 与 temporal 同一规则）。
+    这是"静态自像素"前提 `P_prev == P_cur` 成立的必要条件。`temporalReuse=0` 保留 M0 的每帧随机 jitter ——
+    门B2 要求 PNG SHA 与前 16 列逐像素等于 M0，靠的就是这条不共享。M1-A 恢复 jitter 时必须同时带重投影 + J_t。
+20. **m_prev 自检的语义**：`P_prev = p_hat_cur(ω_prev)`（当前 x1 重算）、`P_cur = 上一帧存的 p_hat`；恒等式
+    `m_prev == c/(1+c)` 只在 `P_prev == P_cur` 时成立。shader 逐像素逐帧统计 `|m_prev − c/(1+c)| > 1e-6` 的
+    violation 并累计，save 帧由 C++ 读回打 log。静态控制下 violations=0、max|diff| 仅 float 舍入（~1.5e-7）、
+    `premise mismatches` 应为 0。
+
+## 回归项（M0 收口后固定；改 pass / 同步 / 屏障前必须重跑）
+
+1. **确定性**：同配置（4096 帧 / saveFrame=4095 / debugDump=1 / `temporalReuse=0`）三次独立 run 的 dump + png
+   SHA256 必须相同。M0 收口基线：dump `569c6626…5c1505`、png `36b221d8…02bfa14`。口径保持"三次 SHA 相同 =
+   未观测到，≠ 已证明"。
+2. **X6/X8 同步不回归**：`writeDump` 的 compute→transfer 屏障（reservoir / debug / eImgRendered）与
+   `writeSnapshot` 前的 `vkDeviceWaitIdle` 必须保留；任一被删都可能让 SHA 在别的机器或驱动上漂。
+3. **门1/2/3**（`build/logs/restir_pt/m0_gates.py`）：门1 闭式解 ±1%、门2 mode0/mode1 cols12-14 max rel < 1e-5、
+   门3 两次独立 run SHA 相等 + UNFREED=0 + `debugDump=0` 无 dump。改 M0 估计器后必须重跑。
+4. **M1-B 门B1/B2/B3**：B1 `m_prev == c/(1+c)`（violations=0）；B2 `temporalReuse=0` 的 png SHA 等于 M0 基线
+   `36b221d8…02bfa14` 且 dump 前 16 列逐像素相等；B3 4096 vs 512 帧线性能量比 ∈ [0.99, 1.01]。
 
 ## M0 gate（纯 BSDF、只直射、`maxDepth=2`；不含复用）
 

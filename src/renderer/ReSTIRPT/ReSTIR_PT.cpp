@@ -152,18 +152,23 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 		return;
 	}
 	if (Application::allocator.createBuffer(debugBuf, debugBytes,
-	        VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+	        VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
+	        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0) != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: debug buffer creation failed\n");
+		return;
+	}
+	if (Application::allocator.createBuffer(debugStagingBuf, debugBytes, VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
 	        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
 	        VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT) != VK_SUCCESS) {
-		LOGE("ReSTIR_PT: debug buffer creation failed\n");
+		LOGE("ReSTIR_PT: debug staging buffer creation failed\n");
 		return;
 	}
 	if (stagingBuf.mapping)
 		std::memset(stagingBuf.mapping, 0, size_t(reservoirBytes));
-	if (debugBuf.mapping)
-		std::memset(debugBuf.mapping, 0, size_t(debugBytes));
-	LOGI("ReSTIR_PT: createPassResources: buffers created (staging mapping = %s, debug mapping = %s)\n",
-	     stagingBuf.mapping != nullptr ? "ok" : "null", debugBuf.mapping != nullptr ? "ok" : "null");
+	if (debugStagingBuf.mapping)
+		std::memset(debugStagingBuf.mapping, 0, size_t(debugBytes));
+	LOGI("ReSTIR_PT: createPassResources: buffers created (staging mapping = %s, debug staging mapping = %s)\n",
+	     stagingBuf.mapping != nullptr ? "ok" : "null", debugStagingBuf.mapping != nullptr ? "ok" : "null");
 
 	nvvk::DescriptorBindings bindings;
 	// set 1: binding 0 stays the TLAS (pathTracingCommon.slang hardcodes it); 1/2 are the M1-B ping-pong
@@ -202,8 +207,10 @@ void FzbRenderer::ReSTIR_PT::updatePassDescriptors() {
 	// Called once from createPassResources() (init and the resize rebuild).  There is deliberately no
 	// per-frame update: asManager.asBuilder.tlas is final after the base init() and the ping-pong pair
 	// only flips which physical buffer is bound at set index 0 / 1.
-	// TODO (dynamic AS): after a TLAS rebuild this must run again (or the sets must be ring-buffered);
-	// both parity sets would otherwise hold the stale handle.
+	// TODO (dynamic AS rebuild): AccelerationStructure.cpp:281 (updateTopLevelAS_nvvk) early-returns for
+	// scenes without dynamic instances, so the TLAS handle is stable today and one write is enough.
+	// After a real TLAS rebuild both parity sets would hold a stale handle: this function must run
+	// again (or the sets must be ring-buffered).
 	if (passDescPack.getSets().size() < 2)
 		return;
 	const VkDevice device = Application::app->getDevice();
@@ -246,6 +253,10 @@ void FzbRenderer::ReSTIR_PT::destroyPassResources() {
 		LOGI("ReSTIR_PT: destroyPassResources: free debug (%llu B)\n", (unsigned long long)debugBytes);
 		Application::allocator.destroyBuffer(debugBuf);
 	}
+	if (debugStagingBuf.buffer != VK_NULL_HANDLE) {
+		LOGI("ReSTIR_PT: destroyPassResources: free debug staging (%llu B)\n", (unsigned long long)debugBytes);
+		Application::allocator.destroyBuffer(debugStagingBuf);
+	}
 	reservoirBytes = 0;
 	debugBytes     = 0;
 }
@@ -256,10 +267,11 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	const uint32_t parity = uint32_t(frameNumber) & 1u;
 	const nvvk::Buffer& currentReservoir = reservoirBufs[parity];
 	if (currentReservoir.buffer == VK_NULL_HANDLE || stagingBuf.buffer == VK_NULL_HANDLE
-	    || stagingBuf.mapping == nullptr || debugBuf.mapping == nullptr || reservoirBytes == 0) {
+	    || stagingBuf.mapping == nullptr || debugBuf.buffer == VK_NULL_HANDLE
+	    || debugStagingBuf.mapping == nullptr || reservoirBytes == 0) {
 		LOGE("ReSTIR_PT: writeDump skipped (reservoir = %d, staging = %d, mapping = %d, debug = %d, bytes = %llu)\n",
 		     int(currentReservoir.buffer != VK_NULL_HANDLE), int(stagingBuf.buffer != VK_NULL_HANDLE),
-		     int(stagingBuf.mapping != nullptr), int(debugBuf.mapping != nullptr),
+		     int(stagingBuf.mapping != nullptr), int(debugBuf.buffer != VK_NULL_HANDLE),
 		     (unsigned long long)reservoirBytes);
 		return;
 	}
@@ -296,12 +308,21 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	                                            stagingBuf.buffer, 0, VK_WHOLE_SIZE };
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
 	                     &transferToHost, 0, nullptr);
-	// The debug channel is host visible and was written by the save frame's temporal pass: make those
-	// writes visible to the host read below (same pattern as the staging buffer).
-	const VkBufferMemoryBarrier debugToHost{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
-	                                         VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-	                                         debugBuf.buffer, 0, VK_WHOLE_SIZE };
-	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
+	// The debug channel is device-local (written by the save frame's temporal pass): copy it into its
+	// host staging buffer with the same compute -> transfer -> host pattern as the reservoir.
+	const VkBufferMemoryBarrier debugToTransfer{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+	                                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+	                                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, debugBuf.buffer, 0,
+	                                             VK_WHOLE_SIZE };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1,
+	                     &debugToTransfer, 0, nullptr);
+	const VkBufferCopy debugRegion{ 0, 0, debugBytes };
+	vkCmdCopyBuffer(cmd, debugBuf.buffer, debugStagingBuf.buffer, 1, &debugRegion);
+	const VkBufferMemoryBarrier debugToHost{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+	                                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+	                                         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+	                                         debugStagingBuf.buffer, 0, VK_WHOLE_SIZE };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
 	                     &debugToHost, 0, nullptr);
 	// Columns 12-14 must be the save frame's accumulated *linear* image (eImgRendered), not a single
 	// sample's f*W: the M0 gate compares the 4096-frame mean against the closed form.  Same helper the
@@ -319,10 +340,9 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	}
 	Application::app->submitAndWaitTempCmdBuffer(cmd);
 
-	// The debug channel is host visible but VMA may have picked non-coherent memory: after the GPU has
-	// finished writing it, invalidate the mapped range before the host reads it (same helper the base
-	// class' readbacks use).
-	const VkResult invalidateResult = Application::allocator.invalidateBuffer(debugBuf);
+	// The debug staging copy is host visible but VMA may have picked non-coherent memory: after the GPU
+	// has finished writing it, invalidate the mapped range before the host reads it.
+	const VkResult invalidateResult = Application::allocator.invalidateBuffer(debugStagingBuf);
 	if (invalidateResult != VK_SUCCESS)
 		LOGE("ReSTIR_PT: invalidateBuffer(debug) failed (%d)\n", int(invalidateResult));
 
@@ -347,7 +367,8 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 
 	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 17\n";
 	// M1-B self check channel: cumulative per-pixel violation counter + the save frame's m_prev.
-	const shaderio::PTDebugPixel* dbgPixels = reinterpret_cast<const shaderio::PTDebugPixel*>(debugBuf.mapping);
+	const shaderio::PTDebugPixel* dbgPixels =
+	    reinterpret_cast<const shaderio::PTDebugPixel*>(debugStagingBuf.mapping);
 	uint64_t violations = 0;
 	uint32_t maxDiffBits = 0;
 	uint32_t mergedPixels = 0;
@@ -604,10 +625,19 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap,
 			     (void*)pc.sceneInfoAddress);
 
-		// M1-B self-check channel: the cumulative counters must start from 0.  Only the temporal pass
-		// writes it, so a temporalReuse == 0 run keeps the whole channel at 0 (m_prev column stays 0).
-		if (Application::frameIndex == 0 && debugBuf.mapping != nullptr)
-			std::memset(debugBuf.mapping, 0, size_t(debugBytes));
+		// M1-B self-check channel: the cumulative counters must start from 0.  The buffer is
+		// device-local (a mapped host buffer written by every temporal frame cost ~90 GB of PCIe
+		// traffic over a 4096-frame run), so clear it on the command buffer instead.
+		if (Application::frameIndex == 0 && debugBuf.buffer != VK_NULL_HANDLE) {
+			vkCmdFillBuffer(cmd, debugBuf.buffer, 0, debugBytes, 0u);
+			const VkBufferMemoryBarrier fillToCompute{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+			                                           VK_ACCESS_TRANSFER_WRITE_BIT,
+			                                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+			                                           VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+			                                           debugBuf.buffer, 0, VK_WHOLE_SIZE };
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+			                     nullptr, 1, &fillToCompute, 0, nullptr);
+		}
 
 		// F-3: set 1 is written once in createPassResources(); only the ping-pong parity selects which
 		// physical reservoir buffer is bound as cur (even frames: set 0 A/B, odd frames: set 1 B/A).
