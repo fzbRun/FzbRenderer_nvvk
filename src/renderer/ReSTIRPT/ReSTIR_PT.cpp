@@ -86,7 +86,10 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
 	// M2: pixel radius of the neighbour offset table (1..127, GI2 clamping) and the test-only MIS switch.
 	spatialRadius = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_RADIUS", spatialRadius), 1, 127);
-	spatialMis    = readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis) != 0 ? 1 : 0;
+	// Three-valued on purpose: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) control,
+	// 2 = constant-weight control.  A "!= 0 ? 1 : 0" here silently collapsed 2 into 1 and made the
+	// two controls the same configuration (2026-12-09: that is why "two MIS gave one image").
+	spatialMis    = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis), 0, 2);
 	frameCap         = std::max(frameCap, 1);
 	// The base accumulates while maxFrameCount > 1 and replaces the image every frame at 1, which
 	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.
@@ -386,7 +389,12 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	const VkDevice device = Application::app->getDevice();
 	// The save frame dispatched into the parity buffer of that frameIndex (frameNumber here).
 	const uint32_t parity = uint32_t(frameNumber) & 1u;
-	const nvvk::Buffer& currentReservoir = reservoirBufs[parity];
+	// The dump must read the slot shade reads: the spatial output slot when the spatial pass ran,
+	// otherwise the temporal slot.  Reading reservoirBufs[parity] unconditionally made every k-gate
+	// number before 2026-12-09 measure the PRE-spatial reservoir (E-A: the image scales with the
+	// spatial gain while the dump weightSum did not move at all).
+	const uint32_t finalSlot = (spatialNeighbors > 0) ? (parity ^ 1u) : parity;
+	const nvvk::Buffer& currentReservoir = reservoirBufs[finalSlot];
 	if (currentReservoir.buffer == VK_NULL_HANDLE || stagingBuf.buffer == VK_NULL_HANDLE
 	    || stagingBuf.mapping == nullptr || debugBuf.buffer == VK_NULL_HANDLE
 	    || debugStagingBuf.mapping == nullptr || reservoirBytes == 0) {

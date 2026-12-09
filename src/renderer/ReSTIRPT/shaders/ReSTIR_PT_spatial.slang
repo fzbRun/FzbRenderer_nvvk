@@ -120,27 +120,49 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         candPhat[accepted] = pHat;
         ++accepted;
     }
-    if (pushConst.spatialMis == 2)
-        rejected = 0;  // negative control: pretend every slot was valid (must come out dark)
-
+    // Defensive generalized pairwise MIS (paper Eq 38), |R| = 1, C = 1 + k, evaluated with the REAL
+    // per-candidate target p_hat_j = candPhat[i] (the neighbour direction re-evaluated on our receiver).
+    // The earlier version assumed p_hat_j == p_hat_c and used constant weights; that OVER-weights weak
+    // candidates and brightened the image by up to +46% (k=3).  With the true p_hat_j:
+    //   m_c = (1 + sum_j p_hat_c/(p_hat_c + k*p_hat_j)) / C
+    //   m_j = (k/C) * p_hat_j/(p_hat_c + k*p_hat_j)
+    // and sum_i m_i == 1 identically; a rejected slot (p_hat_j = 0) gives m_c += 1/C and m_j = 0, i.e. the
+    // share returns to the canonical -- no separate r statistics needed.
     const float C = 1.0f + float(k);
-    const float mCanonical = (1.0f + float(rejected)) / C + float(k - rejected) / (C * C);
-    const float mCandidate = float(k) / (C * C);
-    float mCanonicalOut = mCanonical;
-    float mCandidateOut = mCandidate;
+    const float phatC = canonical.pHat;
+    float mCanonical = 1.0f / C;
+    if (phatC > 0.0f) {
+        float sumTerm = 0.0f;
+        for (int i = 0; i < accepted; ++i) {
+            const float pj = (pushConst.spatialMis == 2) ? phatC : candPhat[i];  // control 2: constant weights
+            const float den = phatC + float(k) * pj;
+            if (den > 0.0f)
+                sumTerm += phatC / den;
+        }
+        mCanonical = (1.0f + sumTerm) / C;
+    }
     if (pushConst.spatialMis == 1) {
-        // Negative control 1: temporal confidence semantics.  Sum = 1/(1+c) + k*c/(1+c) != 1 for k > 1.
+        // Control 1: temporal confidence semantics.  Sum = 1/(1+c) + k*c/(1+c) != 1 for k > 1.
         const float c = min(canonical.M, float(pushConst.mCap));
-        mCanonicalOut = 1.0f / (1.0f + c);
-        mCandidateOut = c / (1.0f + c);
+        mCanonical = 1.0f / (1.0f + c);
     }
 
     PTReservoir outRes = canonical;
     float weightSum = 0.0f;
     if (canonical.pHat > 0.0f && canonical.pSource > 0.0f)
-        weightSum = mCanonicalOut * canonical.pHat / canonical.pSource;
+        weightSum = mCanonical * canonical.pHat / canonical.pSource;
     for (int i = 0; i < accepted; ++i) {
-        const float w = mCandidateOut * candPhat[i] / cand[i].pSource;
+        float mJ = 0.0f;
+        if (pushConst.spatialMis == 1) {
+            const float c = min(canonical.M, float(pushConst.mCap));
+            mJ = c / (1.0f + c);
+        }
+        else {
+            const float pj = (pushConst.spatialMis == 2) ? phatC : candPhat[i];
+            const float den = phatC + float(k) * pj;
+            mJ = (den > 0.0f) ? (float(k) / C) * pj / den : 0.0f;
+        }
+        const float w = mJ * candPhat[i] / cand[i].pSource;
         weightSum += w;
         if (rand(seed) * weightSum < w) {
             outRes = cand[i];
