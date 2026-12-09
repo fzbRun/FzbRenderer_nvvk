@@ -25,6 +25,9 @@ NAMESPACE_SHADERIO_BEGIN()
 #define ReSTIR_PT_RcPathLenShift 8u
 // route B (DEPTH3_CONTRACT §7.4): J magnitude rejection window.  J outside [Jmin, Jmax] => the
 // candidate is INVALID (w_prev = 0), never clamped/scaled: clamping would bias, dropping does not.
+// M2: neighbour offset table size.  Must equal ReSTIR_GI2_NeighborOffsetCount (8192) so the ported
+// createNeighborOffsets() is a drop-in; checked at startup.
+#define ReSTIR_PT_NeighborOffsetCount 8192
 #define ReSTIR_PT_JMin (1.0f / 8.0f)
 #define ReSTIR_PT_JMax 8.0f
 
@@ -37,6 +40,7 @@ enum ReSTIR_PTSet1BindingPoints {
 	eReservoir_ReSTIR_PT     = 1,  // RWStructuredBuffer<PTReservoir>, current frame (canonical -> final)
 	eReservoirPrev_ReSTIR_PT = 2,  // RWStructuredBuffer<PTReservoir>, previous frame's final reservoir
 	eDebug_ReSTIR_PT         = 3,  // RWStructuredBuffer<PTDebugPixel>, m_prev self check channel
+	eNeighborOffsets         = 4,  // StructuredBuffer<uint>, M2 neighbour offsets (int8 pairs)
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -164,8 +168,10 @@ struct ReSTIR_PTPushConstant {
 	int allowCrossPixel;   // 80  GUARD (default 0): the temporal merge must never take a sample from a pixel
 	                       //     other than the one the camera reprojects to.  Only the test-only
 	                       //     REPROJ_OFFSET probe may enable it (RESTIR_PT_ALLOW_CROSS_PIXEL=1).
-	int pad6;              // 84  explicit padding: 88 B keeps sizeof % 8 == 0
-};                         // 88 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+	int pad6;              // 84  explicit padding
+	int spatialRadius;     // 88  M2: pixel radius of the neighbour offset table (1..127)
+	int spatialMis;        // 92  test-only: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) (control)
+};                         // 96 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
@@ -230,7 +236,7 @@ static_assert(offsetof(PTDebugPixel, fallbackFrames) == 124, "PTDebugPixel.fallb
 static_assert(offsetof(PTDebugPixel, crossGuardFrames) == 128, "PTDebugPixel.crossGuardFrames");
 static_assert(offsetof(PTDebugPixel, padDbg2) == 132, "PTDebugPixel.padDbg2");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 88, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 96, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
@@ -252,6 +258,8 @@ static_assert(offsetof(ReSTIR_PTPushConstant, rcMode) == 72, "ReSTIR_PTPushConst
 static_assert(offsetof(ReSTIR_PTPushConstant, rcJMode) == 76, "ReSTIR_PTPushConstant.rcJMode");
 static_assert(offsetof(ReSTIR_PTPushConstant, allowCrossPixel) == 80, "ReSTIR_PTPushConstant.allowCrossPixel");
 static_assert(offsetof(ReSTIR_PTPushConstant, pad6) == 84, "ReSTIR_PTPushConstant.pad6");
+static_assert(offsetof(ReSTIR_PTPushConstant, spatialRadius) == 88, "ReSTIR_PTPushConstant.spatialRadius");
+static_assert(offsetof(ReSTIR_PTPushConstant, spatialMis) == 92, "ReSTIR_PTPushConstant.spatialMis");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif

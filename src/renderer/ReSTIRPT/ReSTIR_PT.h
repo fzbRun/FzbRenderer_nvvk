@@ -28,6 +28,7 @@ public:
 
 private:
 	void compilePasses();
+	void createNeighborOffsets();  // M2: R2/int8-packed neighbour table (GI2 port)
 	void createPassResources();
 	void updatePassDescriptors();
 	void destroyPassResources();
@@ -79,6 +80,9 @@ private:
 	// (crossGuardFrames): feeding a neighbour's history into the temporal M accumulation is a bug that
 	// silently biases energy (withdrawn 2026-12-09: off8/off16 numbers are void for that reason).
 	int allowCrossPixel = 0;
+	// M2 spatial: neighbour offset table radius (px) and the test-only MIS-semantics switch.
+	int spatialRadius = 20;
+	int spatialMis = 0;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.
@@ -100,6 +104,7 @@ private:
 	nvvk::Buffer stagingBuf{};
 	nvvk::Buffer debugBuf{};       // device-local: written every temporal frame (no PCIe traffic)
 	nvvk::Buffer debugStagingBuf{};  // host-visible copy read back at the save frame only
+	nvvk::Buffer neighborOffsetBuf{};  // M2: 8192 int8-pair neighbour offsets (16 KiB)
 	nvvk::DescriptorPack passDescPack;
 	VkDeviceSize reservoirBytes = 0;
 	VkDeviceSize debugBytes = 0;

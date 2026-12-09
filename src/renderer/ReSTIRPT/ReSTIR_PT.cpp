@@ -84,6 +84,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
+	// M2: pixel radius of the neighbour offset table (1..127, GI2 clamping) and the test-only MIS switch.
+	spatialRadius = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_RADIUS", spatialRadius), 1, 127);
+	spatialMis    = readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis) != 0 ? 1 : 0;
 	frameCap         = std::max(frameCap, 1);
 	// The base accumulates while maxFrameCount > 1 and replaces the image every frame at 1, which
 	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.
@@ -167,6 +170,74 @@ void FzbRenderer::ReSTIR_PT::compileAndCreateShaders() {
 	compilePasses();
 }
 
+// M2 neighbour table: a drop-in port of ReSTIR_GI2::createNeighborOffsets (R2 / plastic-number sequence,
+// disk-clipped, scaled by <spatialRadius>, packed as int8 pairs, two per uint32).  The shader unpacks it in
+// getNeighborOffset() (ReSTIR_PT_spatial.slang).  Duplicates are possible for small radii (a radius-20 disk
+// has ~1250 integer positions), which only re-weights the selection, it does not bias it.
+void FzbRenderer::ReSTIR_PT::createNeighborOffsets() {
+	constexpr uint32_t kOffsetCount = ReSTIR_PT_NeighborOffsetCount;
+	static_assert(kOffsetCount % 2 == 0, "two int8 offsets are packed per 32 bit word");
+	static_assert(kOffsetCount == 8192, "must match ReSTIR_GI2_NeighborOffsetCount (8192)");
+
+	const double radius = double(std::clamp(spatialRadius, 1, 127));
+	std::vector<uint8_t> offsets(2 * kOffsetCount);
+	uint32_t written = 0;
+	uint32_t skippedSelf = 0;
+	uint32_t index = 0;
+	const uint32_t kMaxIterations = 64 * kOffsetCount;
+	while (written < kOffsetCount && index < kMaxIterations) {
+		const double u = std::fmod(0.5 + double(index) * 0.7548776662466927, 1.0);
+		const double v = std::fmod(0.5 + double(index) * 0.5698402909980532, 1.0);
+		++index;
+		const double x = 2.0 * u - 1.0;
+		const double y = 2.0 * v - 1.0;
+		if (x * x + y * y > 1.0) continue;  // disk clip
+		const int dx = std::clamp(int(std::lround(x * radius)), -127, 127);
+		const int dy = std::clamp(int(std::lround(y * radius)), -127, 127);
+		if (dx == 0 && dy == 0) { ++skippedSelf; continue; }  // never the pixel itself
+		offsets[2 * written + 0] = uint8_t(int8_t(dx));
+		offsets[2 * written + 1] = uint8_t(int8_t(dy));
+		++written;
+	}
+	if (written < kOffsetCount) {
+		LOGW("ReSTIR_PT: neighbour offset table filled only %u / %u entries (radius %d), padding with (0,0)\n",
+		     written, kOffsetCount, spatialRadius);
+		for (; written < kOffsetCount; ++written) {
+			offsets[2 * written + 0] = 0;
+			offsets[2 * written + 1] = 0;
+		}
+	}
+	std::vector<uint32_t> words(kOffsetCount / 2, 0u);
+	for (uint32_t i = 0; i < kOffsetCount / 2; ++i)
+		words[i] = uint32_t(offsets[4 * i + 0]) | (uint32_t(offsets[4 * i + 1]) << 8)
+		           | (uint32_t(offsets[4 * i + 2]) << 16) | (uint32_t(offsets[4 * i + 3]) << 24);
+
+	const VkDeviceSize tableBytes = VkDeviceSize(sizeof(uint32_t)) * words.size();
+	if (Application::allocator.createBuffer(neighborOffsetBuf, tableBytes, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
+	        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+	        VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
+	    != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: neighbour offset buffer creation failed\n");
+		return;
+	}
+	if (neighborOffsetBuf.mapping == nullptr) {
+		LOGE("ReSTIR_PT: neighbour offset buffer is not mapped; spatial reuse would read garbage\n");
+		return;
+	}
+	std::memcpy(neighborOffsetBuf.mapping, words.data(), size_t(tableBytes));
+	Application::allocator.flushBuffer(neighborOffsetBuf);
+	// First 8 offsets + the radius -> world scale, so a mistyped radius is visible without a dump.
+	const float mPerPx = 2.0f * std::tan(0.392699f) / 720.0f * 6.0f;  // 45 deg fov, 720p, 6 m
+	LOGI("ReSTIR_PT: neighbour offset table = %u offsets (R2 + disk clip), radius %d px, int8 pairs in %u "
+	     "words (%llu B), skipped self = %u; first 8: (%d,%d) (%d,%d) (%d,%d) (%d,%d); 1 px ~ %.4f m at 6 m, "
+	     "radius %d px ~ %.3f m\n",
+	     kOffsetCount, spatialRadius, (unsigned)words.size(),
+	     (unsigned long long)tableBytes, skippedSelf,
+	     int(int8_t(offsets[0])), int(int8_t(offsets[1])), int(int8_t(offsets[2])), int(int8_t(offsets[3])),
+	     int(int8_t(offsets[4])), int(int8_t(offsets[5])), int(int8_t(offsets[6])), int(int8_t(offsets[7])),
+	     mPerPx, spatialRadius, mPerPx * float(spatialRadius));
+}
+
 void FzbRenderer::ReSTIR_PT::createPassResources() {
 	if (reservoirBufs[0].buffer != VK_NULL_HANDLE)
 		return;
@@ -224,6 +295,10 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 	bindings.addBinding({ .binding = shaderio::ReSTIR_PTSet1BindingPoints::eReservoirPrev_ReSTIR_PT,
 	                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 	                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
+	bindings.addBinding({ .binding = shaderio::ReSTIR_PTSet1BindingPoints::eNeighborOffsets,
+	                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	                      .descriptorCount = 1,
+	                      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
 	bindings.addBinding({ .binding = shaderio::ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT,
 	                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 	                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
@@ -239,6 +314,7 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 	// init() (updateTopLevelAS_nvvk early-returns while the scene has no dynamic instances), so no
 	// per-frame descriptor update is needed.  TODO: if a dynamic AS rebuild is added, call
 	// updatePassDescriptors() again after the rebuild (or ring-buffer the set).
+	createNeighborOffsets();  // M2 table must exist before the descriptors reference it
 	updatePassDescriptors();
 	LOGI("ReSTIR_PT: reservoir pair %llu B each, set1 = {0 = TLAS, 1 = cur, 2 = prev, 3 = debug} x 2 parity "
 	     "sets (written once, not per frame)\n",
@@ -270,6 +346,9 @@ void FzbRenderer::ReSTIR_PT::updatePassDescriptors() {
 		write.append(
 		    passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eReservoirPrev_ReSTIR_PT, setIndex, 0, 1),
 		    prevInfo);
+		const VkDescriptorBufferInfo nbInfo{ neighborOffsetBuf.buffer, 0, VK_WHOLE_SIZE };
+		write.append(passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eNeighborOffsets, setIndex, 0, 1),
+		             nbInfo);
 		const VkDescriptorBufferInfo debugInfo{ debugBuf.buffer, 0, VK_WHOLE_SIZE };
 		write.append(passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT, setIndex, 0, 1),
 		             debugInfo);
@@ -813,6 +892,8 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.rcMode           = rcMode;
 		pc.rcJMode          = rcJMode;
 		pc.allowCrossPixel  = allowCrossPixel;
+		pc.spatialRadius    = spatialRadius;
+		pc.spatialMis       = spatialMis;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
@@ -866,6 +947,29 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 			                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 		}
 
+		// M2 spatial: reads this frame's temporal output (slot parity) and writes the OTHER slot
+		// (parity ^ 1), so the temporal pass never has to share a buffer with the spatial gather and no
+		// third reservoir buffer is needed.  Binding the mirrored parity set makes the spatial shader's
+		// "cur" binding the destination and its "prev" binding this frame's temporal result.
+		const bool spatialOn = spatialNeighbors > 0 && passPipelines[3] != VK_NULL_HANDLE;
+		if (spatialOn) {
+			VkDescriptorSet spatialSets[2] = { staticDescPack.getSet(0), passDescPack.getSet(parity ^ 1u) };
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, spatialSets, 0, nullptr);
+			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[3]);  // spatial
+			vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+			vkCmdDispatch(cmd, gx, gy, 1);
+			if (verbose != 0)
+				LOGI("ReSTIR_PT: spatial dispatched, pixel=%ux%u (groups %ux%u), k = %d, radius = %d, mis = %d\n",
+				     size.width, size.height, gx, gy, spatialNeighbors, spatialRadius, spatialMis);
+			nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+			                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		}
+		// Shade must read the frame's FINAL reservoir: the spatial output slot when spatial ran (it wrote
+		// parity ^ 1), otherwise the temporal/initial slot.  This is the "final buffer index" the switch
+		// combinations depend on (temporalReuse=0 / spatialNeighbors=0 must still read the right one).
+		const uint32_t shadeParity = spatialOn ? (parity ^ 1u) : parity;
+		VkDescriptorSet shadeSets[2] = { staticDescPack.getSet(0), passDescPack.getSet(shadeParity) };
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, shadeSets, 0, nullptr);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);  // shade
 		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vkCmdDispatch(cmd, gx, gy, 1);
