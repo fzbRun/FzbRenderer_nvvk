@@ -30,6 +30,10 @@
    命中普通面记 0）；`maxDepth=3` = 直射 + 1 次弹射。**加 NEE 之后**，`maxDepth=2` 才等价于“直射 + 1 次弹射”。
    别拿 GI2 的 `maxDepth` 语义直接搬过来。
 9. **M0 的 `shade` 只输出 `f(z)·W`**：不要再加一个 `directLight` 项（那是 GI2 的 x1 NEE，这里会双算）。
+10. **默认构造的 `nvvk::DescriptorPack` 不能直接 `getSet(0)`**：`DescriptorPack::getSet()` 直接
+    `return m_sets[setIndex]`，默认构造时 `m_sets` 是空 vector ⇒ 越界解引用（Release 实测
+    `0xc0000005`，崩在 `createPassResources()`，日志停在 `compilePasses enter`）。
+    "还没初始化"要判 `getLayout() == VK_NULL_HANDLE`，不能判 `getSet(0) == VK_NULL_HANDLE`。
 
 ## M0 gate（纯 BSDF、只直射、`maxDepth=2`；不含复用）
 

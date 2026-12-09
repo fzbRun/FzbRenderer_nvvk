@@ -41,6 +41,10 @@ private:
 	int temporalReuse = 0;
 	int spatialNeighbors = 0;
 	int seedBase = 0;
+	int spp = 1;
+	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
+	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.
+	int mode = 0;
 	int frameCap = 1;
 	// Automation: 1 = close the app right after the snapshot was written, so the logger flushes.
 	int exitAfterSave = 0;

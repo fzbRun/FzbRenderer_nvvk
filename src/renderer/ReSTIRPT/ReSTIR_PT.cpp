@@ -40,6 +40,8 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	temporalReuse    = readXmlInt(block, "temporalReuse", 0);
 	spatialNeighbors = readXmlInt(block, "spatialNeighbors", 0);
 	seedBase         = readXmlInt(block, "seedBase", 0);
+	spp              = readXmlInt(block, "spp", 1);
+	mode             = readXmlInt(block, "mode", 0);
 	frameCap         = readXmlInt(block, "maxFrames", 1);
 
 	ptSaveFrame      = readEnvInt("RESTIR_PT_SAVE_FRAME", ptSaveFrame);
@@ -73,6 +75,16 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 
 void FzbRenderer::ReSTIR_PT::init() {
 	LOGI("ReSTIR_PT::init: enter (ptSaveFrame = %d)\n", ptSaveFrame);
+
+	// X4: rendererInfo.xml is frozen, so the supported switch is the env var.  Out-of-range values
+	// are reported and clamped to the default instead of being handed to the shaders silently.
+	mode = readEnvInt("RESTIR_PT_MODE", mode);
+	if (mode != 0 && mode != 1) {
+		LOGE("ReSTIR_PT: RESTIR_PT_MODE = %d is out of range [0, 1], using mode = 0\n", mode);
+		mode = 0;
+	}
+	LOGI("ReSTIR_PT::init: mode = %d (0 = f/p_source, 1 = f*W), spp = %d\n", mode, spp);
+
 	PathTracingRenderer::init();
 	LOGI("ReSTIR_PT::init: base PathTracingRenderer::init done\n");
 
@@ -317,14 +329,37 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	// set 0 / layout so the tonemap + viewport descriptor chain stays the one the app owns.
 	if (passesReady && passPipelines[4] != VK_NULL_HANDLE && !passDescPack.getSets().empty()) {
 		const VkExtent2D size = gBuffers.getSize();
+		// X4: the pass shaders early-return when screenWidth / screenHeight are 0, and push constants
+		// are zero unless pushed.  Every dispatch therefore pushes the full 40 B struct first.
+		shaderio::ReSTIR_PTPushConstant pc{};
+		pc.screenWidth      = int(size.width);
+		pc.screenHeight     = int(size.height);
+		pc.frameIndex       = Application::frameIndex;
+		pc.maxFrameCount    = maxFrames;
+		pc.spp              = spp;
+		pc.temporalReuse    = temporalReuse;
+		pc.spatialNeighbors = spatialNeighbors;
+		pc.seedBase         = seedBase;
+		pc.mode             = mode;
+		LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
+		     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
+		     "spatialNeighbors = %d\n",
+		     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount, pc.seedBase,
+		     pc.spp, pc.temporalReuse, pc.spatialNeighbors);
+
 		VkDescriptorSet sets[2] = { staticDescPack.getSet(0), passDescPack.getSet(0) };
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, sets, 0, nullptr);
 		const uint32_t gx = (size.width + 15) / 16, gy = (size.height + 15) / 16;
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[1]);  // initial (empty)
+		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vkCmdDispatch(cmd, gx, gy, 1);
+		LOGI("ReSTIR_PT: initial dispatched, pixel=%ux%u (groups %ux%u), frameIndex = %d\n", size.width, size.height,
+		     gx, gy, Application::frameIndex);
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);  // shade (writes 0)
+		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vkCmdDispatch(cmd, gx, gy, 1);
+		LOGI("ReSTIR_PT: shade dispatched, pixel=%ux%u (groups %ux%u)\n", size.width, size.height, gx, gy);
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	}
 
