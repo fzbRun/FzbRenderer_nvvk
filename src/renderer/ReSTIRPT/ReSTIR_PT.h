@@ -44,6 +44,10 @@ private:
 	int temporalReuse = 0;
 	int spatialNeighbors = 0;
 	int seedBase = 0;
+	// M1-A offset diagnostic (RESTIR_PT_REPROJ_OFFSET, pixels, default 0): shifts the temporal source
+	// pixel in x so cross-pixel direction reuse can be measured on the static fixture.  Test only;
+	// 0 must stay byte-identical to the M1-A self-pixel behavior.
+	int reprojOffset = 0;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.

@@ -83,6 +83,10 @@ M2）。`initial` RayQuery 主光线 → x1 → BSDF 采样一条 ω → x2，�
     （保留 canonical，M=1），不计数为 attempted。动态物体/形变会让 prevViewProj 投影失效 —— 未支持，写 TODO。
 23. **M1-A 还保留 M1-B 的数据无关 merge**：`mergeFrame` 只由几何/时序决定；`M += M_prev` 无条件执行；
     候选无效时 `m_prev` 取确定性 fallback `c/(1+c)`、`w_prev=0`（不注入能量）。改这里会重现 B3 的 +1/N 瞬态。
+24. **`RESTIR_PT_REPROJ_OFFSET`（int px，默认 0）是 test-only 诊断**：把 temporal 的复用源像素 x 方向平移 N 像素
+    （静态相机/静态场景下 prevViewProj 恒为自像素，只有平移才能制造跨像素复用），越界仍走 bounds 跳过与计数；
+    `offset=0` 必须逐字节等于 M1-A 行为；startup log 打印实际值（`env reprojOffset`）。跨像素路径的
+    接受率/覆盖/块偏差数据见 `build/logs/restir_pt/M1A_OFFSET_RUNS.md`。
 
 ## 回归项（M0 收口后固定；改 pass / 同步 / 屏障前必须重跑）
 

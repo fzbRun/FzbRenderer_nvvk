@@ -111,6 +111,11 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float2 ndc = prevClip.xy / prevClip.w;
         const float2 imageSize = float2(float(pushConst.screenWidth), float(pushConst.screenHeight));
         prevPixel = int2(floor((ndc * 0.5f + 0.5f) * imageSize));
+        // M1-A offset experiment (RESTIR_PT_REPROJ_OFFSET, test only): shifting the reuse source pixel in
+        // x manufactures the cross-pixel parallax the static fixture lacks.  offset == 0 leaves prevPixel
+        // untouched (byte-identical to the self-pixel behavior); the shifted pixel goes through the same
+        // bounds check below, so an out-of-image source is counted as a bounds failure / skip.
+        prevPixel.x += pushConst.reprojOffset;
         if (prevPixel.x < 0 || prevPixel.y < 0 || prevPixel.x >= pushConst.screenWidth
             || prevPixel.y >= pushConst.screenHeight) {
             dbg.reprojFailBoundsFrames += 1u;

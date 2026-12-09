@@ -54,6 +54,12 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	frameCap         = readEnvInt("RESTIR_PT_MAX_FRAMES", frameCap);
 	exitAfterSave    = readEnvInt("RESTIR_PT_EXIT_AFTER_SAVE", exitAfterSave);
 	verbose          = readEnvInt("RESTIR_PT_VERBOSE", verbose);
+	// M1-A offset experiment: 0 = current (static self-pixel) behavior, >0 = reuse the previous-frame
+	// reservoir of the reprojected pixel shifted by that many pixels in x (cross-pixel direction reuse).
+	reprojOffset = readEnvInt("RESTIR_PT_REPROJ_OFFSET", reprojOffset);
+	// An offset of the same order as the image is meaningless; clamp so prevPixel.x + offset cannot
+	// overflow the int2 computation and the bounds counter stays the one explaining the skip.
+	reprojOffset = std::clamp(reprojOffset, -8192, 8192);
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -77,6 +83,11 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	LOGI("ReSTIR_PT: A reprojection fallback = prevViewProj (SceneInfo.prevViewProjMatrix); the PT base "
 	     "class has no velocity buffer, so dynamic instances are unsupported (TODO: velocity pass)\n");
 	LOGI("ReSTIR_PT: env exitAfterSave = %d, verbose = %d (RESTIR_PT_VERBOSE)\n", exitAfterSave, verbose);
+	// Test-only diagnostic: the offset shifts the temporal source pixel so the static fixture can
+	// exercise cross-pixel direction reuse; 0 must keep the M1-A self-pixel behavior bit-for-bit.
+	LOGI("ReSTIR_PT: env reprojOffset = %d px (RESTIR_PT_REPROJ_OFFSET; test-only diagnostic, 0 = the "
+	     "M1-A self-pixel behavior, >0 shifts the temporal source pixel in x)\n",
+	     reprojOffset);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -728,7 +739,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	    && (temporalReuse == 0 || passPipelines[2] != VK_NULL_HANDLE) && passDescPack.getSets().size() >= 2) {
 		const VkExtent2D size = gBuffers.getSize();
 		// X4: the pass shaders early-return when screenWidth / screenHeight are 0, and push constants
-		// are zero unless pushed.  Every dispatch therefore pushes the full 48 B struct first.
+		// are zero unless pushed.  Every dispatch therefore pushes the full push-constant struct first.
 		shaderio::ReSTIR_PTPushConstant pc{};
 		pc.screenWidth      = int(size.width);
 		pc.screenHeight     = int(size.height);
@@ -740,13 +751,14 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.seedBase         = seedBase;
 		pc.mode             = mode;
 		pc.mCap             = ReSTIR_PT_MCap;
+		pc.reprojOffset     = reprojOffset;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
 			     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
-			     "spatialNeighbors = %d, mCap = %d, sceneInfoAddress = %p\n",
+			     "spatialNeighbors = %d, mCap = %d, reprojOffset = %d, sceneInfoAddress = %p\n",
 			     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount,
-			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap,
+			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap, pc.reprojOffset,
 			     (void*)pc.sceneInfoAddress);
 
 		// M1-B self-check channel: the cumulative counters must start from 0.  The buffer is
@@ -803,15 +815,15 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	if (Application::frameIndex == 0) {
 		const VkExtent2D size = gBuffers.getSize();
 		LOGI("ReSTIR_PT: first frame dispatched, pixel=%ux%u, mode = %d, pushConstant = %zu B, temporalReuse = %d, "
-		     "mCap = %d\n",
+		     "mCap = %d, reprojOffset = %d px\n",
 		     size.width, size.height, mode, sizeof(shaderio::ReSTIR_PTPushConstant), temporalReuse,
-		     ReSTIR_PT_MCap);
+		     ReSTIR_PT_MCap, reprojOffset);
 		if (temporalReuse == 0)
 			LOGI("ReSTIR_PT: temporal pass skipped (temporalReuse=0); spatial pass skipped (not implemented in M0)\n");
 		else
 			LOGI("ReSTIR_PT: temporal pass enabled (M1-A direction identity, J=1, prevViewProj reprojection, "
-			     "mCap = %d); spatial pass skipped (not implemented in M0)\n",
-			     ReSTIR_PT_MCap);
+			     "mCap = %d, reprojOffset = %d px); spatial pass skipped (not implemented in M0)\n",
+			     ReSTIR_PT_MCap, reprojOffset);
 	}
 
 	Renderer::postProcess(cmd);

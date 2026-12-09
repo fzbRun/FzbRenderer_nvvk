@@ -114,7 +114,9 @@ struct ReSTIR_PTPushConstant {
 	int mode;              // 32  0 = f / p_source (no reservoir), 1 = f * W
 	int mCap;              // 36  M1-B: M cap, c = min(M_prev, mCap); replaces the M0 pad (size unchanged)
 	SceneInfo* sceneInfoAddress;  // 40  scene buffer address (same pattern as PathTracingPushConstant)
-};                         // 48 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+	int reprojOffset;      // 48  M1-A offset experiment: x shift (px) of the temporal source pixel; 0 = M1-A behavior
+	int pad3;              // 52  explicit padding: 56 B keeps sizeof % 8 == 0
+};                         // 56 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
@@ -161,7 +163,7 @@ static_assert(offsetof(PTDebugPixel, failMissFrames) == 84, "PTDebugPixel.failMi
 static_assert(offsetof(PTDebugPixel, failNonEmissiveFrames) == 88, "PTDebugPixel.failNonEmissiveFrames");
 static_assert(offsetof(PTDebugPixel, selectedFrames) == 92, "PTDebugPixel.selectedFrames");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 48, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 56, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
@@ -173,6 +175,8 @@ static_assert(offsetof(ReSTIR_PTPushConstant, seedBase) == 28, "ReSTIR_PTPushCon
 static_assert(offsetof(ReSTIR_PTPushConstant, mode) == 32, "ReSTIR_PTPushConstant.mode");
 static_assert(offsetof(ReSTIR_PTPushConstant, mCap) == 36, "ReSTIR_PTPushConstant.mCap");
 static_assert(offsetof(ReSTIR_PTPushConstant, sceneInfoAddress) == 40, "ReSTIR_PTPushConstant.sceneInfoAddress");
+static_assert(offsetof(ReSTIR_PTPushConstant, reprojOffset) == 48, "ReSTIR_PTPushConstant.reprojOffset");
+static_assert(offsetof(ReSTIR_PTPushConstant, pad3) == 52, "ReSTIR_PTPushConstant.pad3");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif
