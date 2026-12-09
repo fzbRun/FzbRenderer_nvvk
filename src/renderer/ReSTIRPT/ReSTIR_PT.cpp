@@ -135,7 +135,13 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 	     stagingBuf.mapping != nullptr ? "ok" : "null");
 
 	nvvk::DescriptorBindings bindings;
-	bindings.addBinding({ .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	// set 1: binding 0 stays the TLAS (pathTracingCommon.slang hardcodes it), binding 1 is the
+	// reservoir.  initial/shade include pathTracingCommon for RayQuery, so the order is fixed.
+	bindings.addBinding({ .binding = shaderio::ReSTIR_PTSet1BindingPoints::eTlas_ReSTIR_PT,
+	                      .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+	                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
+	bindings.addBinding({ .binding = shaderio::ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT,
+	                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 	                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
 	// NOTE: getSet(0) on a default-constructed pack indexes an empty vector (UB -> access violation),
 	// so the "not initialized yet" test must be getLayout().
@@ -144,12 +150,24 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 		LOGI("ReSTIR_PT: createPassResources: passDescPack.init = %d, layout = %p, sets = %zu\n",
 		     int(packResult), (void*)passDescPack.getLayout(), passDescPack.getSets().size());
 	}
-	nvvk::WriteSetContainer write{};
-	VkDescriptorBufferInfo bufferInfo{ reservoirBuf.buffer, 0, VK_WHOLE_SIZE };
-	write.append(passDescPack.makeWrite(0, 0, 0, 1), bufferInfo);
-	vkUpdateDescriptorSets(device, write.size(), write.data(), 0, nullptr);
-	LOGI("ReSTIR_PT: reservoir %llu B, set1 = {binding 0 = reservoir}\n",
+	updatePassDescriptors();
+	LOGI("ReSTIR_PT: reservoir %llu B, set1 = {0 = TLAS, 1 = reservoir}\n",
 	     (unsigned long long)reservoirBytes);
+}
+
+void FzbRenderer::ReSTIR_PT::updatePassDescriptors() {
+	// Called once from createPassResources() and again every frame: asManager.updateToplevelAS()
+	// may rebuild the TLAS, and the reservoir buffer is recreated on resize.  Both writes are cheap.
+	if (passDescPack.getSets().empty())
+		return;
+	const VkDevice device = Application::app->getDevice();
+	nvvk::WriteSetContainer write{};
+	write.append(passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eTlas_ReSTIR_PT, 0, 0, 1),
+	             asManager.asBuilder.tlas);
+	VkDescriptorBufferInfo bufferInfo{ reservoirBuf.buffer, 0, VK_WHOLE_SIZE };
+	write.append(passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT, 0, 0, 1),
+	             bufferInfo);
+	vkUpdateDescriptorSets(device, write.size(), write.data(), 0, nullptr);
 }
 
 void FzbRenderer::ReSTIR_PT::destroyPassResources() {
@@ -351,12 +369,13 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		}
 	}
 
-	// S1c: dispatch the shade pass (writes 0) instead of the base ray tracing.  Bind the base's
-	// set 0 / layout so the tonemap + viewport descriptor chain stays the one the app owns.
+	// M0: initial writes the canonical sample into the reservoir, shade turns it into outImage.
+	// The base class' ray tracing pipeline is not traced any more; set 0 (textures + outImage) and
+	// set 1 (TLAS + reservoir) are the descriptor chain the passes need.
 	if (passesReady && passPipelines[4] != VK_NULL_HANDLE && !passDescPack.getSets().empty()) {
 		const VkExtent2D size = gBuffers.getSize();
 		// X4: the pass shaders early-return when screenWidth / screenHeight are 0, and push constants
-		// are zero unless pushed.  Every dispatch therefore pushes the full 40 B struct first.
+		// are zero unless pushed.  Every dispatch therefore pushes the full 48 B struct first.
 		shaderio::ReSTIR_PTPushConstant pc{};
 		pc.screenWidth      = int(size.width);
 		pc.screenHeight     = int(size.height);
@@ -367,12 +386,15 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.spatialNeighbors = spatialNeighbors;
 		pc.seedBase         = seedBase;
 		pc.mode             = mode;
+		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
 		     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
-		     "spatialNeighbors = %d\n",
+		     "spatialNeighbors = %d, sceneInfoAddress = %p\n",
 		     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount, pc.seedBase,
-		     pc.spp, pc.temporalReuse, pc.spatialNeighbors);
+		     pc.spp, pc.temporalReuse, pc.spatialNeighbors, (void*)pc.sceneInfoAddress);
 
+		// TLAS + reservoir are refreshed every frame (asManager may rebuild the TLAS).
+		updatePassDescriptors();
 		VkDescriptorSet sets[2] = { staticDescPack.getSet(0), passDescPack.getSet(0) };
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, sets, 0, nullptr);
 		const uint32_t gx = (size.width + 15) / 16, gy = (size.height + 15) / 16;

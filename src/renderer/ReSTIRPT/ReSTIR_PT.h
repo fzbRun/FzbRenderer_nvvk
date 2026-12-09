@@ -30,6 +30,7 @@ public:
 private:
 	void compilePasses();
 	void createPassResources();
+	void updatePassDescriptors();
 	void destroyPassResources();
 	void writeDump(int frameNumber);
 	void destroyPasses();

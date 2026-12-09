@@ -16,6 +16,14 @@ NAMESPACE_SHADERIO_BEGIN()
 // M0 never uses it; the value is parsed and clamped on the C++ side already so the xml is stable.
 #define ReSTIR_PT_MaxSpatialNeighbors 8
 
+// Set 1 bindings of the ReSTIR_PT passes.  binding 0 must stay the TLAS because
+// feature/PathTracing/shaders/pathTracingCommon.slang hardcodes it
+// (DynamicSetBindingPoints_PT::eTlas_PT), and initial/shade include that header for RayQuery.
+enum ReSTIR_PTSet1BindingPoints {
+	eTlas_ReSTIR_PT      = 0,  // RaytracingAccelerationStructure (pathTracingCommon)
+	eReservoir_ReSTIR_PT = 1,  // RWStructuredBuffer<PTReservoir>
+};
+
 // ---------------------------------------------------------------------------------------------
 // M0 reservoir.  Deliberately NOT the final 96 B PTReservoir of the plan: the path-tree fields
 // (lobe label, reconnection vertex, prefix length) are added in M0/M1 with the pass that uses them.
@@ -23,15 +31,20 @@ NAMESPACE_SHADERIO_BEGIN()
 //
 // Dump column order: SINGLE SOURCE is build/logs/restir_pt/compare_energy.py (docstring + parser,
 // 16 columns, append-only).  Do not repeat the column list here; this comment only names the
-// reservoir fields that feed it (radiance -> cols 6-8, pHat -> 10, weightSum -> 9, hitCount -> 11).
+// reservoir fields that feed it (radiance -> cols 6-8, pHat -> 10, weightSum -> 9, hitCount -> 11,
+// hitPos -> 2-4, matIdx -> 5, pSource -> 15).
 // ---------------------------------------------------------------------------------------------
 struct PTReservoir {
-	float3 radiance;   //  0  f(z): the canonical sample's contribution (throughput * L)
+	float3 radiance;   //  0  f(z): the canonical sample's contribution numerator (not / p_source)
 	float  pHat;       // 12  target function value p_hat(y)
 	float  weightSum;  // 16  sum_i w_i (streaming lane, NOT W); mode1 divisor is pHat
 	float  M;          // 20  candidate count (in pass) / confidence (across frames)
 	uint   hitCount;   // 24  BSDF rays of this pixel that hit an emissive body (dump only, not imaged)
 	uint   rngState;   // 28  seed that reproduces the canonical sample
+	float  pSource;    // 32  solid-angle pdf of the canonical sample (NEVER an area pdf; no extra cos/r^2)
+	int    matIdx;     // 36  x1 (primary hit) material index; compare_energy.py uses it to mask the receiver
+	float3 hitPos;     // 40  x1 world position; compare_energy.py rebuilds the closed form from it
+	float  pad;        // 52  explicit padding: 56 B keeps sizeof % 8 == 0
 };
 CHECK_STRUCT_ALIGNMENT(PTReservoir)
 
@@ -48,22 +61,27 @@ struct ReSTIR_PTPushConstant {
 	int seedBase;          // 28
 	int mode;              // 32  0 = f / p_source (no reservoir), 1 = f * W
 	int pad;               // 36  explicit padding: 40 B keeps sizeof % 8 == 0
-};                         // 40 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+	SceneInfo* sceneInfoAddress;  // 40  scene buffer address (same pattern as PathTracingPushConstant)
+};                         // 48 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
 // The byte offsets above are the contract with Slang (scalar layout).  These compile time checks
 // are the C++ half of the "write both sides in the same round" rule.
 #ifdef __cplusplus
-static_assert(sizeof(PTReservoir) == 32, "PTReservoir sizeof changed");
+static_assert(sizeof(PTReservoir) == 56, "PTReservoir sizeof changed");
 static_assert(offsetof(PTReservoir, radiance) == 0, "PTReservoir.radiance");
 static_assert(offsetof(PTReservoir, pHat) == 12, "PTReservoir.pHat");
 static_assert(offsetof(PTReservoir, weightSum) == 16, "PTReservoir.weightSum");
 static_assert(offsetof(PTReservoir, M) == 20, "PTReservoir.M");
 static_assert(offsetof(PTReservoir, hitCount) == 24, "PTReservoir.hitCount");
 static_assert(offsetof(PTReservoir, rngState) == 28, "PTReservoir.rngState");
+static_assert(offsetof(PTReservoir, pSource) == 32, "PTReservoir.pSource");
+static_assert(offsetof(PTReservoir, matIdx) == 36, "PTReservoir.matIdx");
+static_assert(offsetof(PTReservoir, hitPos) == 40, "PTReservoir.hitPos");
+static_assert(offsetof(PTReservoir, pad) == 52, "PTReservoir.pad");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 40, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 48, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
@@ -74,6 +92,7 @@ static_assert(offsetof(ReSTIR_PTPushConstant, spatialNeighbors) == 24, "ReSTIR_P
 static_assert(offsetof(ReSTIR_PTPushConstant, seedBase) == 28, "ReSTIR_PTPushConstant.seedBase");
 static_assert(offsetof(ReSTIR_PTPushConstant, mode) == 32, "ReSTIR_PTPushConstant.mode");
 static_assert(offsetof(ReSTIR_PTPushConstant, pad) == 36, "ReSTIR_PTPushConstant.pad");
+static_assert(offsetof(ReSTIR_PTPushConstant, sceneInfoAddress) == 40, "ReSTIR_PTPushConstant.sceneInfoAddress");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif
