@@ -12,11 +12,14 @@
 //   m_prev = c * P_cur / (P_prev + c * P_cur),  m_c = 1 - m_prev
 //   w_prev = m_prev * P_prev * W_prev,          w_c = m_c * p_hat(canonical) * (1 / p_source)
 //   weightSum = w_c + w_prev, M = min(1 + M_prev, mCap), W = weightSum / p_hat(z)
-// On a static self-pixel frame P_prev == P_cur bit exactly, so m_prev == c/(1+c): the self check below
-// counts every frame whose |m_prev - c/(1+c)| > 1e-6 (cumulative, per pixel) for the CPU report.
-// A candidate that cannot produce a sample (no history / re-trace miss or ordinary surface / degenerate
-// omega) does NOT enter the merge: the canonical reservoir is passed through unchanged (M = 1), never
-// polluted with a zero weight.  hitCount is pixel-level and is never copied from a candidate.
+// Data-independent weights (M1-B fix): M is merged on EVERY frame (M += M_prev, GI2 semantics), and
+// m_prev falls back to the deterministic c/(1+c) when the candidate cannot produce a sample.  If m_prev
+// were zeroed on invalid candidates instead, m_c = 1 - m_prev would correlate with the previous output
+// (out_prev is large exactly when the candidate is valid), which is a biased merge: measured as a large
+// +1/N transient (frame 2 output +47%, 512-frame mean +15.8%).  The static-control self check below only
+// judges the identity m_prev == c/(1+c) on pixels where the premise P_prev == P_cur holds.
+// A pixel whose camera ray misses the scene (matIdx < 0) has no receiver x1, so it passes the canonical
+// reservoir through unchanged.  hitCount is pixel-level and is never copied from a candidate.
 #include "feature/PathTracing/shaders/pathTracingCommon.slang"
 #include "renderer/ReSTIRPT/shaders/ReSTIR_PT_common.slang"
 
@@ -40,72 +43,77 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
     dbg.pPrevMapped = 0.0f;
     dbg.merged = 0u;
 
-    // A usable history candidate: a finalized previous reservoir whose selected sample carries a BSDF
-    // proposal (p_source in (0,1): p_source == 1 is the camera-emissive terminal, not a BSDF sample).
-    // frameIndex 0 has no history and the ping-pong buffers are uninitialised, so it never merges.
-    const bool candidateUsable = (pushConst.frameIndex > 0) && (previous.M > 0.0f) && (previous.pHat > 0.0f)
-                                 && (previous.pSource > 0.0f) && (previous.pSource < 1.0f)
-                                 && !any(isnan(previous.omega)) && (dot(previous.omega, previous.omega) > 1e-6f)
-                                 && (canonical.matIdx >= 0);
+    // frameIndex 0 has no history (the ping-pong buffers are uninitialised), a background pixel has no
+    // receiver x1 to re-trace from.  Both are geometry/timing facts, not sample-content facts.
+    const bool mergeFrame = (pushConst.frameIndex > 0) && (canonical.matIdx >= 0) && (previous.M > 0.0f);
 
     float  mPrev = 0.0f;
     float  pHatCurPrev = 0.0f;
+    float  pPrevMapped = 0.0f;
     float3 fPrev = float3(0.0f);
 
-    if (candidateUsable) {
-        // Rebuild the current receiver x1.  The pinned sub-pixel (see ReSTIR_PT_common.slang) makes this
-        // the very same world point initialMain used, which is what the static self-pixel version assumes.
-        RayDesc primary = makeStaticPrimaryRayPT(threadIndex);
-        CallablePayload surface;
-        surface.randomSeed = canonical.rngState;
-        surface.outgoing = -primary.Direction;
-        surface.isExt = true;
-        int x1Mat = -1;
-        if (traceSurfacePT(primary, surface, x1Mat)) {
-            RayDesc candidateRay;
-            candidateRay.Origin = surface.hitPos + 1e-3f * previous.omega;
-            candidateRay.Direction = previous.omega;
-            candidateRay.TMin = 0.001f;
-            candidateRay.TMax = INFINITE;
+    if (mergeFrame) {
+        const float c = min(previous.M, float(pushConst.mCap));
+        pPrevMapped = previous.pHat;
 
-            CallablePayload hit2;
-            hit2.randomSeed = canonical.rngState;
-            hit2.outgoing = -previous.omega;
-            hit2.isExt = true;
-            int x2Mat = -1;
-            if (traceSurfacePT(candidateRay, hit2, x2Mat) && any(hit2.material.emissive > float3(0.0f))) {
-                const float cosX1 = dot(surface.hitNormal, previous.omega);
-                if (cosX1 > 0.0f) {
-                    const float3 bsdfPrev = getBSDF(surface.material, previous.omega, surface.hitNormal,
-                                                    surface.outgoing, surface.TBN, true);
-                    fPrev = bsdfPrev * cosX1 * hit2.material.emissive;
-                    pHatCurPrev = luminancePT(fPrev);
+        // Re-trace the previous candidate direction at the current receiver x1.  The pinned sub-pixel
+        // (see ReSTIR_PT_common.slang) makes this the very same world point initialMain used.
+        const bool canRetrace = (previous.pSource > 0.0f) && (previous.pSource < 1.0f)
+                                && !any(isnan(previous.omega)) && (dot(previous.omega, previous.omega) > 1e-6f);
+        if (canRetrace) {
+            RayDesc primary = makeStaticPrimaryRayPT(threadIndex);
+            CallablePayload surface;
+            surface.randomSeed = canonical.rngState;
+            surface.outgoing = -primary.Direction;
+            surface.isExt = true;
+            int x1Mat = -1;
+            if (traceSurfacePT(primary, surface, x1Mat)) {
+                RayDesc candidateRay;
+                candidateRay.Origin = surface.hitPos + 1e-3f * previous.omega;
+                candidateRay.Direction = previous.omega;
+                candidateRay.TMin = 0.001f;
+                candidateRay.TMax = INFINITE;
+
+                CallablePayload hit2;
+                hit2.randomSeed = canonical.rngState;
+                hit2.outgoing = -previous.omega;
+                hit2.isExt = true;
+                int x2Mat = -1;
+                if (traceSurfacePT(candidateRay, hit2, x2Mat) && any(hit2.material.emissive > float3(0.0f))) {
+                    const float cosX1 = dot(surface.hitNormal, previous.omega);
+                    if (cosX1 > 0.0f) {
+                        const float3 bsdfPrev = getBSDF(surface.material, previous.omega, surface.hitNormal,
+                                                        surface.outgoing, surface.TBN, true);
+                        fPrev = bsdfPrev * cosX1 * hit2.material.emissive;
+                        pHatCurPrev = luminancePT(fPrev);
+                    }
                 }
             }
         }
-    }
 
-    bool merge = false;
-    if (candidateUsable && pHatCurPrev > 0.0f) {
-        const float c = min(previous.M, float(pushConst.mCap));
-        const float pPrevMapped = previous.pHat;  // J_t = 1 in M1-B, so no division
-        const float denominator = pHatCurPrev + c * pPrevMapped;
-        if (pPrevMapped > 0.0f && denominator > 0.0f) {
-            mPrev = clamp((c * pPrevMapped) / denominator, 0.0f, 1.0f);
-        }
-        if (mPrev > 0.0f) {
-            merge = true;
+        // Talbot m_prev.  Under the static-control identity P_prev == P_cur this is exactly c/(1+c).
+        // When the candidate cannot produce a sample (P_prev or P_cur == 0) the weight must still be the
+        // deterministic c/(1+c): zeroing it would make m_c correlate with out_prev and bias the merge
+        // (see the file comment).  w_prev itself stays 0 in that case, so no ghost energy is added.
+        const float numerator = c * pPrevMapped;
+        const float denominator = pHatCurPrev + numerator;
+        if (pHatCurPrev > 0.0f && pPrevMapped > 0.0f && denominator > 0.0f) {
+            mPrev = clamp(numerator / denominator, 0.0f, 1.0f);
             // Self check (SPEC 4.2, static self-pixel): P_prev == P_cur => m_prev == c/(1+c).
             const float expected = c / (1.0f + c);
             const float diff = abs(mPrev - expected);
             if (diff > 1e-6f)
                 dbg.violations += 1u;
             dbg.maxDiffBits = max(dbg.maxDiffBits, asuint(diff));
+            dbg.merged = 1u;
+        }
+        else {
+            mPrev = c / (1.0f + c);
         }
     }
 
     PTReservoir merged;
-    if (merge) {
+    if (mergeFrame) {
         const float mC = 1.0f - mPrev;
         const float wC = mC * canonical.pHat * (canonical.pSource > 0.0f ? (1.0f / canonical.pSource) : 0.0f);
         const float wPrev = mPrev * pHatCurPrev * (previous.pHat > 0.0f ? previous.weightSum / previous.pHat : 0.0f);
@@ -131,7 +139,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
         merged.M += previous.M;
         uint randomSeed = canonical.rngState;
         const float replacementUniform = rand(randomSeed);
-        if (replacementUniform * merged.weightSum < wPrev) {
+        if (merged.weightSum > 0.0f && replacementUniform * merged.weightSum < wPrev) {
             merged.radiance = candidateSample.radiance;
             merged.pHat = candidateSample.pHat;
             merged.omega = candidateSample.omega;
@@ -150,13 +158,12 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
         }
     }
     else {
-        merged = canonical;  // no usable history: unchanged canonical reservoir (M = 1)
+        merged = canonical;  // no receiver / no history: unchanged canonical reservoir (M = 1)
     }
 
     dbg.mPrev = mPrev;
     dbg.pHatCurPrev = pHatCurPrev;
-    dbg.pPrevMapped = candidateUsable ? previous.pHat : 0.0f;
-    dbg.merged = merge ? 1u : 0u;
+    dbg.pPrevMapped = pPrevMapped;
     reservoirCur[index] = merged;
     debugBuffer[index] = dbg;
 }
