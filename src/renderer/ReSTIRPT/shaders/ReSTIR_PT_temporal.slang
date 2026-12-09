@@ -25,21 +25,38 @@
 //   m_prev = c * P_prev / (P_cur + c * P_prev),  m_c = 1 - m_prev
 //   w_prev = m_prev * P_cur * W_prev,           w_c = m_c * p_hat(canonical) * (1 / p_source_canonical)
 //   weightSum = w_c + w_prev, M = min(1 + M_prev, mCap), W = weightSum / p_hat(z)
-// Data-independent weights (M1-B fix, kept as-is): M is merged on EVERY frame with a candidate slot
-// (M += M_prev, GI2 semantics) and m_prev falls back to the deterministic c/(1+c) when the candidate
-// cannot produce a sample; w_prev is 0 then, so an invalid candidate never injects energy.  If m_prev
-// were zeroed on invalid candidates instead, m_c = 1 - m_prev would correlate with the previous output
-// (out_prev is large exactly when the candidate is valid), which is a biased merge: measured as a large
-// +1/N transient (frame 2 output +47%, 512-frame mean +15.8%).  The static-control self check below only
-// judges the identity m_prev == c/(1+c) on pixels where the premise P_prev == P_cur holds, i.e. the
-// reprojected pixel is this same pixel (cross-pixel / camera motion is outside the identity's proof).
-//
-// M1-A diag (2026-12-09, M1A_DIAG.md): RESTIR_PT_FORCE_INVALID=1 measured this fallback as the dominant
-// energy loss when the candidate is invalid (invalid-only 4096-frame energy = 1/21 = 0.048).  Simply
-// excluding invalid candidates from the MIS (m_c = 1) was tried and reverted: it fixes that probe but the
-// mixed valid/invalid path over-shoots (off0 +11.3%, M1-B B3 4096/512 = 0.588) because an invalid frame
-// writes a single-sample W (1/pSource) while M += M_prev keeps c at 20 for the next merge.  The correct
-// confidence bookkeeping is still an open decision; do not re-apply the one-sided change.
+// Invalid-candidate bookkeeping (M1-A closure, MERGE_BOOKKEEPING.md option (c)).  The MIS coefficients
+// stay data-independent: c = min(M_prev, mCap) only, m_prev = c/(1+c), m_c = 1 - m_prev, and M is merged
+// on EVERY frame with a candidate slot (M += M_prev, GI2 semantics) whether or not the candidate
+// produced a sample.  What changes is the candidate's *weight* when the previous reservoir exists but
+// cannot produce a sample: instead of w_prev = 0 (the old behavior, which still charged the canonical
+// sample the 1/(1+c) share and therefore lost 20/21 of the energy on every such frame:
+// RESTIR_PT_FORCE_INVALID=1 measured 4096-frame energy = 1/21 = 0.048; it now measures 1.000268 with
+// off0 unchanged byte for byte), the previous estimate is carried as a scalar,
+// w_prev = m_prev * previous.weightSum.  For a same-pixel reuse (J = 1, the sample direction is
+// unchanged) that scalar is exactly what the valid branch degenerates to when P_prev == P_cur, and it
+// makes the recursion O_t = m_c*s_c + m_prev*O_{t-1} hold with constant coefficients, i.e. a fixed point
+// E[O] = E[s_c] = I for any valid/invalid sequence -- no coefficient 1 <-> 1/(1+c) switching while the
+// previous estimate is non-zero (that was the biased "m_c = 1 on invalid" diag fix, 0a046fa) and no
+// full-weight single-sample passthrough while it is non-zero (the M=1 reset, which showed a 1/N
+// transient).
+// On such a frame the selected sample is the previous one (merged keeps previous.radiance/pHat/omega/
+// pSource) so the carried scalar is normalised by its own target (lum(f) == pHat => shade == weightSum);
+// this is also what keeps the reservoir alive when this frame's canonical sample is a miss (97.9% of the
+// frames on the analytic fixture), which would otherwise be zeroed by Finalize's pHat <= 0 clear.
+// Cross-pixel invalid candidates keep w_prev = 0: the scalar carry has no room for the shift, (x1_prev ->
+// x1) spatial bias must not leak into the A1 energy gate (depth3 reconnection owns that case).
+// Still open (2026-12-09, NOT addressed here): cross-pixel reuse is dark -- off2/off8 global
+// 0.740/0.431, identical to before this change, while off0 is 1.000268.  Half of it is the same
+// "canonical discounted 1/(1+c) with nothing to merge" on *empty* slots (51%/77% of the merge slots at
+// off2/off8, because the reprojected pixel's own reservoir was cleared); treating an empty slot as a
+// no-op merge is not a local switch either: it over-shoots (off0 1.0236, off2 1.4657, off8 1.9054) and
+// breaks B3 (4096/512 = 0.534), i.e. the estimate stops being stationary.  The other half is the
+// P_cur/pHat_prev target-ratio factor (replacing it with the bare scalar moves off2/off8 to
+// 0.804/0.547 only).  Both need the depth3 reconnection/shift mapping.
+// The static-control self check below only judges m_prev == c/(1+c) on pixels where the premise
+// P_prev == P_cur holds, i.e. the reprojected pixel is this same pixel (cross-pixel / camera motion is
+// outside the identity's proof).
 //
 // Reprojection validity is geometry/timing only (never sample content): frame 0, a background pixel
 // (matIdx < 0), a non-finite / behind-camera clip, a projected pixel outside the image, a previous pixel
@@ -159,7 +176,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                                         && !any(isinf(previous.omega)) && (omegaLengthSq > 0.25f)
                                         && (omegaLengthSq < 2.25f);
             // Candidate slot: geometry/timing only (B's data-independent M bookkeeping; M is merged even
-            // when the candidate cannot produce a sample).
+            // when the candidate cannot produce a sample, so m_prev stays a function of c alone).
             const bool mergeFrame = previous.M > 0.0f;
 
             if (mergeFrame) {
@@ -219,9 +236,9 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
 
                 // Talbot m_prev.  Under the static self-pixel identity P_prev == P_cur this is exactly
                 // c/(1+c).  When the candidate cannot produce a sample (P_prev or P_cur == 0) the weight
-                // must still be the deterministic c/(1+c): zeroing it would make m_c correlate with
-                // out_prev and bias the merge (see the file comment).  w_prev itself stays 0 in that
-                // case, so no ghost energy is added.
+                // is still the deterministic c/(1+c): zeroing it would make m_c correlate with out_prev
+                // and bias the merge (see the file comment).  The weight carried by that share is the
+                // scalar carry below, not 0.
                 const float numerator = c * pPrevMapped;
                 const float denominator = pHatCurPrev + numerator;
                 if (candidateHit && pPrevMapped > 0.0f && denominator > 0.0f) {
@@ -246,16 +263,30 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 const float mC = 1.0f - mPrev;
                 const float wC = mC * canonical.pHat
                                  * (canonical.pSource > 0.0f ? (1.0f / canonical.pSource) : 0.0f);
-                // W_prev = weightSum_prev / pHat_prev is the reused sample's reservoir weight; its
-                // generating density is prev.pSource (the sample field that travels with omega).
-                const float wPrev = mPrev * pHatCurPrev
-                                    * (previous.pHat > 0.0f ? previous.weightSum / previous.pHat : 0.0f);
+                // Candidate weight.  With a sample, W_prev = weightSum_prev / pHat_prev is the reused
+                // sample's reservoir weight for the previous target, and its generating density is
+                // prev.pSource (the field that travels with omega).
+                float wPrev = mPrev * pHatCurPrev
+                              * (previous.pHat > 0.0f ? previous.weightSum / previous.pHat : 0.0f);
+                // No sample (invalid candidate): the same m_prev share is carried as a scalar.  The
+                // shade output equals weightSum (lum(radiance) == pHat), so O_prev = previous.weightSum
+                // is the previous frame's estimate in this renderer's unit; for a same-pixel reuse (J = 1
+                // the sample direction is unchanged) this is the degenerate P_cur == P_prev form of the
+                // expression above.  Cross-pixel invalid stays 0 (see the file comment).
+                const bool scalarCarry = !candidateHit && !crossPixel && (previous.pHat > 0.0f)
+                                         && (previous.weightSum > 0.0f);
+                if (scalarCarry)
+                    wPrev = mPrev * previous.weightSum;
 
-                // The candidate sample with its target re-evaluated at the current receiver; hitCount stays
-                // the pixel-level value of this frame's canonical sample.
+                // The candidate sample with its target re-evaluated at the current receiver; hitCount
+                // stays the pixel-level value of this frame's canonical sample.  With a scalar carry and
+                // no re-traced sample the previous sample itself is carried (its radiance / pHat / omega
+                // / pSource), which keeps lum(radiance) == pHat so the shade normalisation stays exact.
                 PTReservoir candidateSample = previous;
-                candidateSample.radiance = fPrev;
-                candidateSample.pHat = pHatCurPrev;
+                if (candidateHit) {
+                    candidateSample.radiance = fPrev;
+                    candidateSample.pHat = pHatCurPrev;
+                }
                 candidateSample.hitCount = canonical.hitCount;
                 candidateSample.hitPos = canonical.hitPos;
                 candidateSample.matIdx = canonical.matIdx;
