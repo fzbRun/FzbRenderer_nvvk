@@ -44,9 +44,14 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	temporalReuse    = readEnvInt("RESTIR_PT_TEMPORAL_REUSE", temporalReuse);
 	spatialNeighbors = readEnvInt("RESTIR_PT_SPATIAL_NEIGHBORS", spatialNeighbors);
 	seedBase         = readEnvInt("RESTIR_PT_SEED_BASE", seedBase);
+	frameCap         = readEnvInt("RESTIR_PT_MAX_FRAMES", frameCap);
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
+	frameCap         = std::max(frameCap, 1);
+	// The base accumulates while maxFrameCount > 1 and replaces the image every frame at 1, which
+	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.
+	maxFrames = frameCap;
 
 	LOGI("ReSTIR_PT: M0 skeleton (no temporal / spatial reuse). maxFrames = %d, "
 	     "saveFrame = %d, debugDump = %d, temporalReuse = %d, spatialNeighbors = %d, seedBase = %d\n",
@@ -55,6 +60,11 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 
 void FzbRenderer::ReSTIR_PT::init() {
 	PathTracingRenderer::init();
+
+	// M-1 gate evidence: the scene must have exactly one active light so that PT's
+	// NEE_MAX_SAMPLE_NUM = 1 cannot drop one.
+	LOGI("ReSTIR_PT: renderer = ReSTIR_PT, numLights = %d\n", Application::sceneResource.sceneInfo.numLights);
+
 	compilePasses();
 }
 
