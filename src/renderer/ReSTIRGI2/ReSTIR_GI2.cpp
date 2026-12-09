@@ -2511,7 +2511,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 	const uint32_t gridStep = uint32_t(std::clamp(debugDumpStride, 1, 64));
 	const uint32_t gridWidth = (extent.width + gridStep - 1) / gridStep;
 	const uint32_t gridHeight = (extent.height + gridStep - 1) / gridStep;
-	char line[2048];   // 60 columns, Phase E + Step 2 attribution + anchor x1 + canonical pHat + canonical MIS
+	char line[2048];   // 61 columns, Phase E + Step 2 attribution + anchor x1 + canonical pHat + canonical MIS
 	uint32_t gridPointCount = 0;
 	// Statistics for the temporal MIS self check (SPEC 4.2): on a static scene every pixel that did
 	// merge a temporal candidate must report m_prev == c / (1 + c), i.e. 20/21 once c = min(M,20) = 20.
@@ -2562,7 +2562,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 				"%u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
 				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
 				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
-				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+				"%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
 				x, y, debugPixel.W, debugPixel.p_source, debugPixel.M, debugPixel.pHat,
 				debugPixel.misWeightPrev, debugPixel.misWeightCur, debugPixel.pHatCurPrev,
 				debugPixel.jacobianTemporal, debugPixel.linearColor.x, debugPixel.linearColor.y,
@@ -2582,7 +2582,7 @@ void ReSTIR_GI2::writeDebugDump(int dataFrame, const std::string& tag) {
 				debugPixel.pLeftCanon.x, debugPixel.pLeftCanon.y, debugPixel.pLeftCanon.z,
 				debugPixel.pLeftCanon.w,
 				debugPixel.jacobianCanon.x, debugPixel.jacobianCanon.y, debugPixel.jacobianCanon.z,
-				debugPixel.canonMis.x, debugPixel.canonMis.y, debugPixel.canonMis.z);
+				debugPixel.canonMis.x, debugPixel.canonMis.y, debugPixel.canonMis.z, debugPixel.canonMis.w);
 			file << line;
 			++gridPointCount;
 		}
