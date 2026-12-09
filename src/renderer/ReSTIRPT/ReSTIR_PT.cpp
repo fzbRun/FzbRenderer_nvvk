@@ -70,9 +70,12 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	LOGI("ReSTIR_PT: xml renderer type = \"%s\", scene = \"%s\"\n", rendererNode.attribute("type").value(),
 	     Application::sceneResource.scenePath.string().c_str());
 
-	LOGI("ReSTIR_PT: M0 skeleton (no temporal / spatial reuse). maxFrames = %d, "
-	     "saveFrame = %d, debugDump = %d, temporalReuse = %d, spatialNeighbors = %d, seedBase = %d\n",
+	LOGI("ReSTIR_PT: M1-A pass skeleton (temporal direction-identity reuse; spatial still empty). "
+	     "maxFrames = %d, saveFrame = %d, debugDump = %d, temporalReuse = %d, spatialNeighbors = %d, "
+	     "seedBase = %d\n",
 	     frameCap, ptSaveFrame, debugDump, temporalReuse, spatialNeighbors, seedBase);
+	LOGI("ReSTIR_PT: A reprojection fallback = prevViewProj (SceneInfo.prevViewProjMatrix); the PT base "
+	     "class has no velocity buffer, so dynamic instances are unsupported (TODO: velocity pass)\n");
 	LOGI("ReSTIR_PT: env exitAfterSave = %d, verbose = %d (RESTIR_PT_VERBOSE)\n", exitAfterSave, verbose);
 }
 
@@ -365,8 +368,8 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	LOGI("ReSTIR_PT: dump linear readback (result = %d, mapped = %d, rowPitch = %zu)\n", int(linearResult),
 	     int(linearMapped), linearRowPitch);
 
-	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 17\n";
-	// M1-B self check channel: cumulative per-pixel violation counter + the save frame's m_prev.
+	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 18\n";
+	// M1-B self check channel + M1-A acceptance/reprojection counters (see PTDebugPixel).
 	const shaderio::PTDebugPixel* dbgPixels =
 	    reinterpret_cast<const shaderio::PTDebugPixel*>(debugStagingBuf.mapping);
 	uint64_t violations = 0;
@@ -386,7 +389,9 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 			const shaderio::PTDebugPixel& d = dbgPixels[pixelIndex];
 			// Columns: single source is build/logs/restir_pt/compare_energy.py (0-based, append only).
 			// 0-1 x/y, 2-4 hitPos(x1), 5 matIdx(x1), 6-8 f(z), 9 W, 10 pHat, 11 hitCount,
-			// 12-14 linearColor (save frame's accumulated linear image), 15 p_source, 16 m_prev.
+			// 12-14 linearColor (save frame's accumulated linear image), 15 p_source, 16 m_prev,
+			// 17 accept (M1-A: 1 iff the previous direction, re-traced from the current x1, hit an
+			// emissive body with f_cur > 0; 0 when not attempted or the retrace failed).
 			const float W = r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f;
 			float       linearR = 0.0f, linearG = 0.0f, linearB = 0.0f;
 			if (linearBase != nullptr) {
@@ -408,9 +413,10 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 					++premiseMismatch;
 			}
 			std::snprintf(line, sizeof(line),
-			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g\n", x, y,
+			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u\n", x, y,
 			              r.hitPos.x, r.hitPos.y, r.hitPos.z, r.matIdx, r.radiance.x, r.radiance.y,
-			              r.radiance.z, W, r.pHat, r.hitCount, linearR, linearG, linearB, r.pSource, d.mPrev);
+			              r.radiance.z, W, r.pHat, r.hitCount, linearR, linearG, linearB, r.pSource, d.mPrev,
+			              d.acceptSave);
 			file << line;
 		}
 	}
@@ -440,11 +446,128 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	     "min(M_prev, %d)\n",
 	     mPrevMedian, mPrevMin > 1.0e38f ? 0.0f : mPrevMin, mPrevMax,
 	     mergedPixels ? 100.0f * float(atCap) / float(mergedPixels) : 0.0f, ReSTIR_PT_MCap);
+	// MA1/MA4 lines: attempted (A) is the acceptance-rate denominator, never P.
+	logM1AStats(dbgPixels, size.width, size.height);
 	std::error_code dumpEc;
 	const auto      dumpBytes = std::filesystem::file_size(path, dumpEc);
-	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 17, %llu B on disk, linear = %d, ec=%d)\n",
+	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 18, %llu B on disk, linear = %d, ec=%d)\n",
 	     path.string().c_str(), frameNumber, size.width, size.height, (unsigned long long)dumpBytes,
 	     int(linearMapped), int(dumpEc.value()));
+}
+
+// MA1 (acceptance) / MA4 (reprojection) counters, summed over the debug channel.  The "accept stats"
+// line is machine readable on purpose (the verifier's M1-A gate parses its four integers) and is not
+// gated by RESTIR_PT_VERBOSE: it is emitted once at the save frame by the dump or, with debugDump=0,
+// by logM1AStatsOnly().  attempted (A) -- not receiver (P) -- is the acceptance-rate denominator.
+void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels, uint32_t width,
+                                         uint32_t height) {
+	if (dbgPixels == nullptr) {
+		LOGE("ReSTIR_PT: m1a stats skipped (debug channel not mapped)\n");
+		return;
+	}
+	uint64_t receiverPixels = 0;  // P
+	uint64_t reprojOkPixels = 0;  // R
+	uint64_t attemptPixels = 0;   // A
+	uint64_t hitPixels = 0;       // H
+	uint64_t crossAttemptPixels = 0;
+	uint64_t crossHitPixels = 0;
+	uint64_t mergedPixels = 0;
+	uint64_t receiverFrames = 0;
+	uint64_t reprojOkFrames = 0;
+	uint64_t reprojDegenerateFrames = 0;
+	uint64_t reprojBoundsFrames = 0;
+	uint64_t reprojNoPrevReceiverFrames = 0;
+	uint64_t attemptFrames = 0;
+	uint64_t hitFrames = 0;
+	uint64_t candidateInvalidFrames = 0;
+	uint64_t failBacksideFrames = 0;
+	uint64_t failMissFrames = 0;
+	uint64_t failNonEmissiveFrames = 0;
+	uint64_t selectedFrames = 0;
+	const size_t pixelCount = size_t(width) * size_t(height);
+	for (size_t i = 0; i < pixelCount; ++i) {
+		const shaderio::PTDebugPixel& d = dbgPixels[i];
+		receiverPixels += d.receiverSave != 0 ? 1u : 0u;
+		reprojOkPixels += d.reprojOkSave != 0 ? 1u : 0u;
+		attemptPixels += d.attemptSave != 0 ? 1u : 0u;
+		hitPixels += d.acceptSave != 0 ? 1u : 0u;
+		crossAttemptPixels += d.crossAttemptSave != 0 ? 1u : 0u;
+		crossHitPixels += d.crossHitSave != 0 ? 1u : 0u;
+		mergedPixels += d.merged != 0 ? 1u : 0u;
+		receiverFrames += d.receiverFrames;
+		reprojOkFrames += d.reprojOkFrames;
+		reprojDegenerateFrames += d.reprojFailDegenerateFrames;
+		reprojBoundsFrames += d.reprojFailBoundsFrames;
+		reprojNoPrevReceiverFrames += d.reprojFailNoPrevReceiverFrames;
+		attemptFrames += d.attemptFrames;
+		hitFrames += d.hitFrames;
+		candidateInvalidFrames += d.candidateInvalidFrames;
+		failBacksideFrames += d.failBacksideFrames;
+		failMissFrames += d.failMissFrames;
+		failNonEmissiveFrames += d.failNonEmissiveFrames;
+		selectedFrames += d.selectedFrames;
+	}
+	const auto rate = [](uint64_t numerator, uint64_t denominator) {
+		return denominator != 0 ? double(numerator) / double(denominator) : 0.0;
+	};
+	LOGI("ReSTIR_PT: m1a accept stats: attempted=%llu hit=%llu reproj_inbounds=%llu receiver=%llu\n",
+	     (unsigned long long)attemptPixels, (unsigned long long)hitPixels, (unsigned long long)reprojOkPixels,
+	     (unsigned long long)receiverPixels);
+	LOGI("ReSTIR_PT: m1a accept split: self_attempted=%llu cross_attempted=%llu self_hit=%llu cross_hit=%llu "
+	     "merged=%llu candidate_invalid=%llu fail_backside=%llu fail_miss=%llu fail_nonemissive=%llu "
+	     "selected=%llu\n",
+	     (unsigned long long)(attemptPixels - crossAttemptPixels), (unsigned long long)crossAttemptPixels,
+	     (unsigned long long)(hitPixels - crossHitPixels), (unsigned long long)crossHitPixels,
+	     (unsigned long long)mergedPixels, (unsigned long long)candidateInvalidFrames,
+	     (unsigned long long)failBacksideFrames, (unsigned long long)failMissFrames,
+	     (unsigned long long)failNonEmissiveFrames, (unsigned long long)selectedFrames);
+	LOGI("ReSTIR_PT: m1a reprojection+acceptance run totals: receiver_frames=%llu "
+	     "reproj_inbounds_frames=%llu fail_degenerate=%llu fail_bounds=%llu fail_no_prev_receiver=%llu "
+	     "attempted_frames=%llu hit_frames=%llu acceptance=%.6f reprojection_success=%.6f\n",
+	     (unsigned long long)receiverFrames, (unsigned long long)reprojOkFrames,
+	     (unsigned long long)reprojDegenerateFrames, (unsigned long long)reprojBoundsFrames,
+	     (unsigned long long)reprojNoPrevReceiverFrames, (unsigned long long)attemptFrames,
+	     (unsigned long long)hitFrames, rate(hitFrames, attemptFrames), rate(reprojOkFrames, receiverFrames));
+	LOGI("ReSTIR_PT: save frame rates: acceptance=%.6f (hit/attempted), reprojection_success=%.6f "
+	     "(inbounds/receiver)\n",
+	     rate(hitPixels, attemptPixels), rate(reprojOkPixels, receiverPixels));
+}
+
+// debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are
+// still reported once at the save frame of a temporal run, so the stats do not depend on the dump switch.
+void FzbRenderer::ReSTIR_PT::logM1AStatsOnly(int frameNumber) {
+	if (temporalReuse == 0)
+		return;  // no temporal dispatch: the counters are identically zero, nothing to report
+	const VkDevice device = Application::app->getDevice();
+	if (debugBuf.buffer == VK_NULL_HANDLE || debugStagingBuf.buffer == VK_NULL_HANDLE
+	    || debugStagingBuf.mapping == nullptr || debugBytes == 0) {
+		LOGE("ReSTIR_PT: m1a stats-only skipped (debug = %d, staging = %d, mapping = %d, bytes = %llu)\n",
+		     int(debugBuf.buffer != VK_NULL_HANDLE), int(debugStagingBuf.buffer != VK_NULL_HANDLE),
+		     int(debugStagingBuf.mapping != nullptr), (unsigned long long)debugBytes);
+		return;
+	}
+	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
+	const VkBufferMemoryBarrier toTransfer{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+	                                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+	                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, debugBuf.buffer,
+	                                        0, VK_WHOLE_SIZE };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+	                     1, &toTransfer, 0, nullptr);
+	const VkBufferCopy debugRegion{ 0, 0, debugBytes };
+	vkCmdCopyBuffer(cmd, debugBuf.buffer, debugStagingBuf.buffer, 1, &debugRegion);
+	const VkBufferMemoryBarrier toHost{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+	                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+	                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+	                                    debugStagingBuf.buffer, 0, VK_WHOLE_SIZE };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &toHost,
+	                     0, nullptr);
+	Application::app->submitAndWaitTempCmdBuffer(cmd);
+	const VkResult invalidateResult = Application::allocator.invalidateBuffer(debugStagingBuf);
+	if (invalidateResult != VK_SUCCESS)
+		LOGE("ReSTIR_PT: invalidateBuffer(debug, stats-only) failed (%d)\n", int(invalidateResult));
+	LOGI("ReSTIR_PT: m1a stats only (debugDump=0, frame %d, no dump file written)\n", frameNumber);
+	logM1AStats(reinterpret_cast<const shaderio::PTDebugPixel*>(debugStagingBuf.mapping),
+	            gBuffers.getSize().width, gBuffers.getSize().height);
 }
 
 void FzbRenderer::ReSTIR_PT::compilePasses() {
@@ -567,6 +690,7 @@ void FzbRenderer::ReSTIR_PT::preRender() {
 		}
 		else {
 			LOGI("ReSTIR_PT: dump skipped (debugDump=0)\n");
+			logM1AStatsOnly(Application::frameIndex - 1);
 		}
 		writeSnapshot(Application::frameIndex - 1);
 		LOGI("ReSTIR_PT: snapshot step finished (exitAfterSave = %d)\n", exitAfterSave);
@@ -685,8 +809,8 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		if (temporalReuse == 0)
 			LOGI("ReSTIR_PT: temporal pass skipped (temporalReuse=0); spatial pass skipped (not implemented in M0)\n");
 		else
-			LOGI("ReSTIR_PT: temporal pass enabled (M1-B static self-pixel, mCap = %d); spatial pass skipped "
-			     "(not implemented in M0)\n",
+			LOGI("ReSTIR_PT: temporal pass enabled (M1-A direction identity, J=1, prevViewProj reprojection, "
+			     "mCap = %d); spatial pass skipped (not implemented in M0)\n",
 			     ReSTIR_PT_MCap);
 	}
 

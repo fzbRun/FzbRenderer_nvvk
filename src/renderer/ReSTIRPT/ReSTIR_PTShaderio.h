@@ -36,7 +36,8 @@ enum ReSTIR_PTSet1BindingPoints {
 // Scalar layout (GLSLForceScalarLayout = 1): float3 is 12 B / 4 B aligned, never 16 B.
 //
 // Dump column order: SINGLE SOURCE is build/logs/restir_pt/compare_energy.py (docstring + parser,
-// 17 columns since M1-B: the M0 16 columns are append-only and col 16 adds m_prev).  Do not repeat the
+// 18 columns since M1-A: the M0 16 columns and the M1-B m_prev are append-only and col 17 adds the
+// temporal candidate "accept" flag, which lives in PTDebugPixel.acceptSave below).  Do not repeat the
 // column list here; this comment only names the reservoir fields that feed it (radiance -> cols 6-8,
 // pHat -> 10, weightSum -> 9, hitCount -> 11, hitPos -> 2-4, matIdx -> 5, pSource -> 15; omega has no
 // column of its own -- it is the sample the p_source column belongs to).
@@ -57,16 +58,45 @@ struct PTReservoir {
 };
 CHECK_STRUCT_ALIGNMENT(PTReservoir)
 
-// M1-B m_prev self-check channel, one entry per pixel (set 1 binding 3).  The temporal pass writes it
-// every frame; the dump reads the save frame and the cumulative counters.  Not part of the reservoir:
-// m_prev is a per-frame MIS bookkeeping value, not reservoir state (the 17th dump column reads it).
+// m_prev self-check channel + M1-A acceptance / reprojection counters, one entry per pixel (set 1
+// binding 3).  The temporal pass writes it every frame; the dump reads the save frame and the run
+// cumulative counters.  Not part of the reservoir: m_prev is a per-frame MIS bookkeeping value, not
+// reservoir state (dump col 16 reads it), and the M1-A counters are diagnostics only.
+//
+// Two groups, never mixed:
+//   * `*Save`      -- 0/1 for the frame being dumped (col 17 = acceptSave);
+//   * `*Frames`    -- per-pixel count of frames with that event; summed on the host into the run totals.
+// "attempted" = MA1's A: the reprojected previous pixel holds a reusable direction sample
+// (M_prev>0 && pHat_prev>0 && pSource_prev>0 && |omega_prev| ~ 1).  "accept"/hit = MA1's H: A and the
+// same world direction, re-traced from the current x1, hits an emissive body with f_cur>0.  The
+// acceptance rate is H/A (never H/P) -- both are reported from these counters.
 struct PTDebugPixel {
-	uint  violations;    //  0  frames (per pixel) with |m_prev - c/(1+c)| > 1e-6, cumulative
-	uint  maxDiffBits;   //  4  asuint(max |m_prev - c/(1+c)|) over frames (floats are monotone for >= 0)
-	float mPrev;         //  8  m_prev of the save frame (0 when no candidate merged)
-	float pHatCurPrev;   // 12  p_hat_cur(omega_prev) recomputed at the current receiver (save frame)
-	float pPrevMapped;   // 16  stored previous p_hat (the pulled-back P_prev, save frame)
-	uint  merged;        // 20  1 when the save frame merged a temporal candidate
+	uint  violations;               //  0  frames (per pixel) with |m_prev - c/(1+c)| > 1e-6 (self pixel only)
+	uint  maxDiffBits;              //  4  asuint(max |m_prev - c/(1+c)|) over frames (floats monotone for >= 0)
+	float mPrev;                    //  8  m_prev of the save frame (0 when no temporal candidate merged)
+	float pHatCurPrev;              // 12  p_hat_cur(omega_prev) recomputed at the current receiver (save frame)
+	float pPrevMapped;              // 16  stored previous p_hat (the pulled-back P_prev, save frame)
+	uint  merged;                   // 20  1 when the save frame had a temporal candidate slot (mergeFrame)
+	// M1-A save-frame flags (feed dump col 17 and the "m1a accept stats" log line).
+	uint  acceptSave;               // 24  1 iff the save frame's temporal candidate was accepted (H) -> col 17
+	uint  attemptSave;              // 28  1 iff the save frame attempted reuse (A)
+	uint  reprojOkSave;             // 32  1 iff MA4 reprojection succeeded (in bounds + previous receiver)
+	uint  receiverSave;             // 36  1 iff the save frame had a receiver x1 (P)
+	uint  crossAttemptSave;         // 40  1 iff attemptSave and the reprojected pixel != current pixel
+	uint  crossHitSave;             // 44  1 iff acceptSave and cross pixel
+	// M1-A run-cumulative counters (per-pixel event counts, summed by the dump).
+	uint  receiverFrames;                    // 48  P frames: temporal frame with a receiver x1
+	uint  reprojOkFrames;                    // 52  reprojection geometry success (MA4 numerator)
+	uint  reprojFailDegenerateFrames;        // 56  non-finite clip / w <= 0 / receiver re-trace failed
+	uint  reprojFailBoundsFrames;            // 60  projected outside [0,w) x [0,h)
+	uint  reprojFailNoPrevReceiverFrames;    // 64  previous pixel had no receiver (matIdx < 0)
+	uint  attemptFrames;                     // 68  A frames
+	uint  hitFrames;                         // 72  H frames
+	uint  candidateInvalidFrames;            // 76  candidate slot but no reusable direction (e.g. no omega)
+	uint  failBacksideFrames;                // 80  H rejected: cos(theta_x1) <= 0
+	uint  failMissFrames;                    // 84  H rejected: re-traced ray missed the scene
+	uint  failNonEmissiveFrames;             // 88  H rejected: re-traced ray hit a non-emissive body
+	uint  selectedFrames;                    // 92  frames where Talbot resampling selected the temporal sample
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -104,13 +134,32 @@ static_assert(offsetof(PTReservoir, hitPos) == 40, "PTReservoir.hitPos");
 static_assert(offsetof(PTReservoir, pad) == 52, "PTReservoir.pad");
 static_assert(offsetof(PTReservoir, omega) == 56, "PTReservoir.omega");
 static_assert(offsetof(PTReservoir, pad2) == 68, "PTReservoir.pad2");
-static_assert(sizeof(PTDebugPixel) == 24, "PTDebugPixel sizeof changed");
+static_assert(sizeof(PTDebugPixel) == 96, "PTDebugPixel sizeof changed");
 static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
 static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");
 static_assert(offsetof(PTDebugPixel, mPrev) == 8, "PTDebugPixel.mPrev");
 static_assert(offsetof(PTDebugPixel, pHatCurPrev) == 12, "PTDebugPixel.pHatCurPrev");
 static_assert(offsetof(PTDebugPixel, pPrevMapped) == 16, "PTDebugPixel.pPrevMapped");
 static_assert(offsetof(PTDebugPixel, merged) == 20, "PTDebugPixel.merged");
+static_assert(offsetof(PTDebugPixel, acceptSave) == 24, "PTDebugPixel.acceptSave");
+static_assert(offsetof(PTDebugPixel, attemptSave) == 28, "PTDebugPixel.attemptSave");
+static_assert(offsetof(PTDebugPixel, reprojOkSave) == 32, "PTDebugPixel.reprojOkSave");
+static_assert(offsetof(PTDebugPixel, receiverSave) == 36, "PTDebugPixel.receiverSave");
+static_assert(offsetof(PTDebugPixel, crossAttemptSave) == 40, "PTDebugPixel.crossAttemptSave");
+static_assert(offsetof(PTDebugPixel, crossHitSave) == 44, "PTDebugPixel.crossHitSave");
+static_assert(offsetof(PTDebugPixel, receiverFrames) == 48, "PTDebugPixel.receiverFrames");
+static_assert(offsetof(PTDebugPixel, reprojOkFrames) == 52, "PTDebugPixel.reprojOkFrames");
+static_assert(offsetof(PTDebugPixel, reprojFailDegenerateFrames) == 56, "PTDebugPixel.reprojFailDegenerateFrames");
+static_assert(offsetof(PTDebugPixel, reprojFailBoundsFrames) == 60, "PTDebugPixel.reprojFailBoundsFrames");
+static_assert(offsetof(PTDebugPixel, reprojFailNoPrevReceiverFrames) == 64,
+              "PTDebugPixel.reprojFailNoPrevReceiverFrames");
+static_assert(offsetof(PTDebugPixel, attemptFrames) == 68, "PTDebugPixel.attemptFrames");
+static_assert(offsetof(PTDebugPixel, hitFrames) == 72, "PTDebugPixel.hitFrames");
+static_assert(offsetof(PTDebugPixel, candidateInvalidFrames) == 76, "PTDebugPixel.candidateInvalidFrames");
+static_assert(offsetof(PTDebugPixel, failBacksideFrames) == 80, "PTDebugPixel.failBacksideFrames");
+static_assert(offsetof(PTDebugPixel, failMissFrames) == 84, "PTDebugPixel.failMissFrames");
+static_assert(offsetof(PTDebugPixel, failNonEmissiveFrames) == 88, "PTDebugPixel.failNonEmissiveFrames");
+static_assert(offsetof(PTDebugPixel, selectedFrames) == 92, "PTDebugPixel.selectedFrames");
 
 static_assert(sizeof(ReSTIR_PTPushConstant) == 48, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");

@@ -1,12 +1,16 @@
 # ReSTIR_PT
 
-**状态（2026-12-09，M0 收口 + M1-B）**：`initial` / `temporal` / `shade` 三个 compute pass 已 dispatch（spatial 仍为空，
+**状态（2026-12-09，M0 收口 + M1-B + M1-A）**：`initial` / `temporal` / `shade` 三个 compute pass 已 dispatch（spatial 仍为空，
 M2）。`initial` RayQuery 主光线 → x1 → BSDF 采样一条 ω → x2，命中发光体写 `f = bsdf·cos·emissive`、`pHat=lum(f)`、
-`p_source=p_bsdf(ω)`、`omega=ω`；`temporal` 是**静态自像素严格版**（同像素、无重投影、J_t=1）Talbot merge：把上一帧
-final reservoir 的 ω 在当前 x1 重打 ray、按 `c=min(M_prev, mCap=20)` 重算 `m_prev` / `P_prev` / `P_cur`，`weightSum =
-w_c + w_prev`，出口 `M=min(M,mCap)`、`W=weightSum/pHat`；`shade` 输出 `f·W`（mode1）/ `f/p_source`（mode0），并按基类
-规则做 1/(N+1) 渐进累积。**不再走** `PathTracingRenderer` 的 ray tracing 管线；set 0 = 基类 textures+outImage，
-set 1 = `{0 = TLAS, 1 = cur reservoir, 2 = prev reservoir, 3 = debug}` × 2 个 parity set（按 `frameIndex & 1` 绑定）。
+`p_source=p_bsdf(ω)`、`omega=ω`；`temporal` 是 **M1-A 方向恒等版**（复用世界方向 ω，换接收点不改变方向/立体角测度
+⇒ **J≡1**，不需要 replay/PSS）：把当前 x1 经 `SceneInfo.prevViewProjMatrix` 投到上一帧像素（PT 基类**没有 velocity
+缓冲**，这是 prevViewProj fallback；静态几何/静态相机精确，动态实例不支持 → TODO），取该像素上一帧 final reservoir
+的 `omega/pSource/pHat/W/M`，沿 ω 在当前 x1 重打 ray、按 `c=min(M_prev, mCap=20)` 重算 `m_prev` / `P_prev` / `P_cur`，
+`weightSum = w_c + w_prev`，出口 `M=min(M,mCap)`、`W=weightSum/pHat`；**proposal 密度 = 上一帧存的 `pSource`（立体角）**，
+绝不能用当前 x1 的 BSDF pdf 当分母；候选无效时 `w_prev=0`（不注入能量）但 `M += M_prev` 仍执行（数据无关）。
+`shade` 输出 `f·W`（mode1）/ `f/p_source`（mode0），并按基类规则做 1/(N+1) 渐进累积。**不再走** `PathTracingRenderer`
+的 ray tracing 管线；set 0 = 基类 textures+outImage，set 1 = `{0 = TLAS, 1 = cur reservoir, 2 = prev reservoir, 3 = debug}`
+× 2 个 parity set（按 `frameIndex & 1` 绑定）。
 
 参考场景锁定 `restir_gi2_analytic`（单灯 + 闭式解），参考图口径见 `build/logs/restir_pt/VERIFY_M-1.md`。
 
@@ -56,16 +60,29 @@ set 1 = `{0 = TLAS, 1 = cur reservoir, 2 = prev reservoir, 3 = debug}` × 2 个 
     在基类 `init()` 后已定型（`updateTopLevelAS_nvvk` 对无动态实例的场景直接 return），不需要每帧更新；将来若
     加动态 AS 重建，必须在重建后重写 set1（或 ring 化）。
 17. **`spp` 在 M0 只是透传**：push constant 带 `spp`，但 initial/shade 没有 spp 循环（M0 固定 1 spp）。
-18. **M1-B dump 是 17 列**：前 16 列语义/顺序不变（append-only），第 17 列（0-based 16）= `m_prev`（save 帧；
-    `temporalReuse=0` 或该像素本帧未 merge 时为 0）。header 的 cols 写 17；`compare_energy.py` / `assert_dump.py`
-    需要同步认 17 列（verifier 写域）。
-19. **M1-B 静态控制：temporalReuse != 0 时 sub-pixel jitter 固定为像素中心**（initial 与 temporal 同一规则）。
-    这是"静态自像素"前提 `P_prev == P_cur` 成立的必要条件。`temporalReuse=0` 保留 M0 的每帧随机 jitter ——
-    门B2 要求 PNG SHA 与前 16 列逐像素等于 M0，靠的就是这条不共享。M1-A 恢复 jitter 时必须同时带重投影 + J_t。
-20. **m_prev 自检的语义**：`P_prev = p_hat_cur(ω_prev)`（当前 x1 重算）、`P_cur = 上一帧存的 p_hat`；恒等式
-    `m_prev == c/(1+c)` 只在 `P_prev == P_cur` 时成立。shader 逐像素逐帧统计 `|m_prev − c/(1+c)| > 1e-6` 的
-    violation 并累计，save 帧由 C++ 读回打 log。静态控制下 violations=0、max|diff| 仅 float 舍入（~1.5e-7）、
-    `premise mismatches` 应为 0。
+18. **dump 是 18 列（M1-A）**：前 16 列语义/顺序不变（append-only），第 17 列（0-based 16）= `m_prev`（save 帧），
+    第 18 列（0-based 17）= `accept`（0/1：上一帧方向经重投影后在当前 x1 重打命中发光体且 `f_cur>0`；未尝试/
+    越界/背面/miss/非发光 = 0；`temporalReuse=0` 时全 0）。header 的 cols 写 18；`compare_energy.py` /
+    `assert_dump.py` 由 verifier 同步认 16/17/18（legacy 警告）。
+19. **M1-A 的静态 provenance**：temporalReuse != 0 时 sub-pixel jitter 仍固定为像素中心（initial 与 temporal 同一规则），
+    run provenance 必须写死"static camera + static scene"。**恢复每帧 jitter / 支持动态实例**需要 velocity buffer
+    或重连 + J_t（M2/M3），不在 M1-A；`Scene.cpp` 的 `prevViewProjMatrix` 对纯相机运动 + 静态几何是精确的，
+    本 pass 仍按"x1 投到上一帧像素"实现。
+20. **m_prev 自检的语义**：`P_prev = pHat_prev`（上一帧目标值）、`P_cur = p_hat_cur(ω_prev)`（当前 x1 重算）；
+    恒等式 `m_prev == c/(1+c)` 只在 `P_prev == P_cur` 时成立。shader 逐像素逐帧统计 `|m_prev − c/(1+c)| > 1e-6` 的
+    violation 并累计，**只统计重投影到自像素（self-pixel）的候选**（跨像素没有该前提）；save 帧由 C++ 读回打 log。
+21. **`accept` 与 MA1 接受率的分母**：`accept=1` ⟺ MA1 的 H（`A` 中重打命中发光体且 `f_cur>0`）；MA1 的
+    `A`（attempted）= 上一帧对应像素有可复用方向样本（`M_prev>0 && pHat_prev>0 && pSource_prev>0 && |omega_prev|≈1`）。
+    **接受率 = H/A，不许用 receiver P 当分母**（否则被"上一帧没有可用方向"稀释）。`PTDebugPixel` 里
+    `attempted/hit/reproj_inbounds/receiver` 既存 save 帧 0/1 标志（dump col 17 = `acceptSave`）又有 per-pixel
+    逐帧累计计数（读回后求和），C++ 打两行机器可读日志：`m1a accept stats: attempted=.. hit=.. reproj_inbounds=..
+    receiver=..`（save 帧）与 `m1a reprojection+acceptance run totals: ...`（全程累计）；`debugDump=0` 时
+    `logM1AStatsOnly()` 只读回 debug 通道打同样的行（不写 dump 文件，保 X7）。
+22. **重投影失败分类**（只影响是否复用，不影响无偏性）：非有限 clip / `w<=0` / 主光线重打失败 = degenerate；
+    投到 `[0,w)×[0,h)` 外 = bounds；上一帧该像素 `matIdx<0` = no_prev_receiver。任一失败 ⇒ 该像素跳过 merge
+    （保留 canonical，M=1），不计数为 attempted。动态物体/形变会让 prevViewProj 投影失效 —— 未支持，写 TODO。
+23. **M1-A 还保留 M1-B 的数据无关 merge**：`mergeFrame` 只由几何/时序决定；`M += M_prev` 无条件执行；
+    候选无效时 `m_prev` 取确定性 fallback `c/(1+c)`、`w_prev=0`（不注入能量）。改这里会重现 B3 的 +1/N 瞬态。
 
 ## 回归项（M0 收口后固定；改 pass / 同步 / 屏障前必须重跑）
 
@@ -76,8 +93,13 @@ set 1 = `{0 = TLAS, 1 = cur reservoir, 2 = prev reservoir, 3 = debug}` × 2 个 
    `writeSnapshot` 前的 `vkDeviceWaitIdle` 必须保留；任一被删都可能让 SHA 在别的机器或驱动上漂。
 3. **门1/2/3**（`build/logs/restir_pt/m0_gates.py`）：门1 闭式解 ±1%、门2 mode0/mode1 cols12-14 max rel < 1e-5、
    门3 两次独立 run SHA 相等 + UNFREED=0 + `debugDump=0` 无 dump。改 M0 估计器后必须重跑。
-4. **M1-B 门B1/B2/B3**：B1 `m_prev == c/(1+c)`（violations=0）；B2 `temporalReuse=0` 的 png SHA 等于 M0 基线
-   `36b221d8…02bfa14` 且 dump 前 16 列逐像素相等；B3 4096 vs 512 帧线性能量比 ∈ [0.99, 1.01]。
+4. **M1-B 门B1/B2/B3**：B1 `m_prev == c/(1+c)`（violations=0，M1-A 起只统计 self-pixel 候选）；B2
+   `temporalReuse=0` 的 png SHA 等于 M0 基线 `36b221d8…02bfa14` 且 dump 前 16 列逐像素相等；B3 4096 vs 512 帧
+   线性能量比 ∈ [0.99, 1.01]。
+5. **M1-A A1–A4**（`build/logs/restir_pt/m1a/`；详见 `M1A_RUNS.md`）：A1 t1/4096 对闭式解全局 `Σours/ΣE` ∈
+   [0.99,1.01]、16×16 块中位只观察；A2 save 帧 `m1a accept stats` 的 H/A 与 `reproj_inbounds/receiver`
+   （分母必须是 A 与 P，不是彼此）；A3 同配置两次独立 t1/4096 run 的 PNG SHA 与 dump SHA 相等（dump 18 列）；
+   A4 `temporalReuse=0`/4096 的 PNG SHA 等于 M0 基线、dump 前 16 列与 M0 gate1 逐 token 相同、col16/col17 全 0。
 
 ## M0 gate（纯 BSDF、只直射、`maxDepth=2`；不含复用）
 

@@ -32,6 +32,8 @@ private:
 	void updatePassDescriptors();
 	void destroyPassResources();
 	void writeDump(int frameNumber);
+	void logM1AStats(const shaderio::PTDebugPixel* dbgPixels, uint32_t width, uint32_t height);
+	void logM1AStatsOnly(int frameNumber);
 	void destroyPasses();
 	void writeSnapshot(int frameNumber);
 
