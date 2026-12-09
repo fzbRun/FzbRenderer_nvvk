@@ -435,6 +435,49 @@ GI 的 canonical 每帧在整个半球重采样，`p̂=0` 只是命中率问题�
 
 ---
 
+## 12 编辑边界（硬约束）
+
+**默认：只允许修改 `src/renderer/ReSTIRPT/` 下的文件。** 这条是硬约束，不是建议——跨目录改动的连带影响
+（别的渲染器、公共 shader、CMake、xml 默认值）在这个仓库里已经造成过多次"改了 A 坏了 B"。
+
+### 12.1 唯一例外：注册新渲染器必须碰的两个公共文件
+
+| 文件 | 允许改什么 | 谁改 | 怎么改 |
+|---|---|---|---|
+| `src/renderer/Renderer.cpp` | **只新增 4 行 ASCII**：`#include`、enum 成员、`RendererTypeMap` 一项、`switch` 一个 case | **orchestrator 独占**（coder 不准碰） | 它是 **GBK**：只做最小范围插入，绝不整文件重写 |
+| `rendererInfo/rendererInfo.xml` | **只新增一个 `<ReSTIR_PT>` 块**（`spp` / `maxFrames` / `mode` / `saveFrame` / 复用开关 / `mCap`） | **orchestrator 独占** | 不改其它渲染器的块、不调 `<resolution>` 与 `<sceneXML>`（换场景用 env，或临时改后立刻还原） |
+
+除此之外**一律不动**，尤其：
+
+- `src/renderer/ReSTIRGI/`、`src/renderer/ReSTIRGI2/`（前者是缺陷样本，后者是 PT 的骨架参照，都只读）；
+- `src/common/**`、`src/feature/**`（含 `pathTracingCommon.slang` 的 `NEE_MAX_SAMPLE_NUM`）；
+- `third_party/**`、`.gitignore`、`CMakeLists.txt`（根 CMake 是 `GLOB_RECURSE`，新增文件不用改）；
+- 其它渲染器目录、`resources/**` 的既有场景（要造夹具就**新建** `resources/restir_pt_*`）。
+
+### 12.2 机械检查（每个 gate 都要跑，不靠自觉）
+
+```powershell
+git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk status --short
+git -C C:\Users\fangzanbo\Desktop\FzbRenderer_nvvk diff --name-only
+```
+
+判据：**出现的路径要么在 `src/renderer/ReSTIRPT/` 下，要么恰是上表那 2 个文件**。出现第三个路径 = FAIL，
+立即停并报告，不要"顺手改回来"（那会掩盖问题）。
+
+verifier 在 `VERIFY_M<n>.md` 里必须贴这两条命令的输出，reviewer 独立复核一次。
+
+### 12.3 例外怎么用才不出事
+
+1. **一次性**：4 行注册 + 1 个 xml 块在**同一个 commit** 里做完，之后不再回到这两个文件。
+2. **与功能改动分开提交**：注册那次 commit 不含任何算法改动，方便 `git revert` 单独回退。
+3. **先注册、后写 pass**：M0 之前就把名字占上（`ReSTIR_PT` 当前未被占用），后面所有调试都对着真实入口。
+4. 如果某一步**确实**需要动白名单外的文件（例如非改 `NEE_MAX_SAMPLE_NUM` 不可），**停下问人**，
+   不要自己开例外——这正是审计里 C1/C6 那类"一处改动、十处文档失效"的源头。
+
+> M-1（参考可信度）**天然满足**这条约束：本轮 0 行渲染器代码，产出全在 `build/logs/restir_pt/`。
+
+---
+
 ## 附录 A 与现有文档的分工
 
 | 文档 | 回答什么 |
