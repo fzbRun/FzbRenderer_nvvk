@@ -292,9 +292,17 @@ void FzbRenderer::ReSTIR_PT::preRender() {
 	// Same hook as ReSTIR_GI2: path tracing counts frameIndex from 0, so the frame that completes
 	// the requested number of samples is saveFrame + 1.
 	if (ptSaveFrame >= 0 && Application::frameIndex == ptSaveFrame + 1) {
-		LOGI("ReSTIR_PT: save hook at frameIndex = %d (ptSaveFrame = %d)\n", Application::frameIndex, ptSaveFrame);
-		writeDump(Application::frameIndex - 1);
-		LOGI("ReSTIR_PT: dump step finished, snapshot next\n");
+		LOGI("ReSTIR_PT: save hook at frameIndex = %d (ptSaveFrame = %d, debugDump = %d)\n",
+		     Application::frameIndex, ptSaveFrame, debugDump);
+		// X7: debugDump == 0 (the default) must have no dump side effect.  The "an all-zero dump is
+		// still written" rule only applies to a run that explicitly sets DEBUG_DUMP=1.
+		if (debugDump != 0) {
+			writeDump(Application::frameIndex - 1);
+			LOGI("ReSTIR_PT: dump step finished, snapshot next\n");
+		}
+		else {
+			LOGI("ReSTIR_PT: dump skipped (debugDump=0)\n");
+		}
 		writeSnapshot(Application::frameIndex - 1);
 		LOGI("ReSTIR_PT: snapshot step finished (exitAfterSave = %d)\n", exitAfterSave);
 		ptSaveFrame = -1;
