@@ -61,6 +61,12 @@ private:
 	// It has no consumer in M1-A (the candidate's own trace proves visibility), so both values are
 	// bit-identical today.
 	int visibility = 1;
+	// depth3 route A (RESTIR_PT_DEPTH3, default 1): 1 = sample the second segment in initial and merge
+	// its omega2 in temporal; 0 = depth2 only (the d2 arm of the d3-d2 difference gate).
+	int depth3 = 1;
+	// Test-only negative control (RESTIR_PT_RC_LE_PCT, default 100): scales Le(x3) in percent.  105
+	// must turn the depth3 difference gate red (DEPTH3_CONTRACT §5.2).
+	float rcLeScale = 1.0f;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.

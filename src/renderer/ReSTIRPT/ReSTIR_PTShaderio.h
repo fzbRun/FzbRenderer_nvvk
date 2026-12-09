@@ -18,6 +18,11 @@ NAMESPACE_SHADERIO_BEGIN()
 // M1-B: confidence cap of the temporal Talbot merge (same default as ReSTIR_GI2's <mCap> = 20).
 // c = min(M_prev, mCap); on a static self-pixel scene m_prev -> mCap/(1+mCap) = 20/21 once saturated.
 #define ReSTIR_PT_MCap 20
+// depth3 (route A): rcFlags bits.  hasSecond = the sample is a 2-vertex path (x2 non-emissive, x3
+// emissive); pathLen is the reservoir path length in *vertices after the camera* (2 = direct, 3 =
+// indirect), the value dump col 19 (pathDepth) will report.
+#define ReSTIR_PT_RcHasSecond 1u
+#define ReSTIR_PT_RcPathLenShift 8u
 
 // Set 1 bindings of the ReSTIR_PT passes.  binding 0 must stay the TLAS because
 // feature/PathTracing/shaders/pathTracingCommon.slang hardcodes it
@@ -55,6 +60,13 @@ struct PTReservoir {
 	float  pad;        // 52  M0 explicit padding: keeps the M0 field offsets
 	float3 omega;      // 56  M1-B: the sampled direction omega of this candidate (p_source is its pdf)
 	float  pad2;       // 68  explicit padding: 72 B keeps sizeof % 8 == 0
+	// depth3 (route A, DEPTH3_CONTRACT.md §0.3): the second segment's suffix, carried with the path
+	// sample.  Route A reuses the *direction* omega2 (J = 1), so x2 itself is never stored: the
+	// temporal pass rebuilds it from x1 + omega, and only omega2 / its generating pdf / the flags travel.
+	float3 rcOutDir;   // 72  omega2 = the BSDF-sampled direction at x2 (0,0,0) when there is no second segment
+	float  rcP2;       // 84  solid-angle pdf of omega2 at x2 (the GENERATING density; never recomputed at x2')
+	uint   rcFlags;    // 88  bit0 hasSecond (x2 non-emissive and x3 emissive); bits8-11 pathLen
+	float  pad3;       // 92  explicit padding: 96 B keeps sizeof % 8 == 0
 };
 CHECK_STRUCT_ALIGNMENT(PTReservoir)
 
@@ -97,6 +109,11 @@ struct PTDebugPixel {
 	uint  failMissFrames;                    // 84  H rejected: re-traced ray missed the scene
 	uint  failNonEmissiveFrames;             // 88  H rejected: re-traced ray hit a non-emissive body
 	uint  selectedFrames;                    // 92  frames where Talbot resampling selected the temporal sample
+	// depth3 (route A) support counters: does the second segment actually produce a light hit?
+	uint  hit2Save;                          // 96  1 iff the save frame's canonical sample has a second segment
+	uint  suffixAttemptFrames;               //100  canonical samples that reached a non-emissive x2 (suffix possible)
+	uint  suffixHitFrames;                   //104  reused suffixes whose re-traced x3 was emissive
+	uint  hit2Frames;                        //108  frames where the canonical sample has a second segment
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -119,15 +136,16 @@ struct ReSTIR_PTPushConstant {
 	int forceEmptySrc;     // 56  M1-A diagnostic: 1 = treat every cross-pixel source reservoir as empty
 	int visibility;        // 60  reuse visibility switch (1 = on, production; 0 = skip the shadow ray).
 	                       //     GI2 negative control equivalent (ReSTIR_GI2 <spatialVisibility value="0"/>).
-	                       //     Replaces the M1-A pad3, so the struct stays 64 B.
-};                         // 64 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+	int depth3;            // 64  1 = sample/merge the second segment (depth3 route A); 0 = depth2 only (test)
+	float rcLeScale;       // 68  test-only negative control: scales Le(x3) (1.0 = production)
+};                         // 72 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
 // The byte offsets above are the contract with Slang (scalar layout).  These compile time checks
 // are the C++ half of the "write both sides in the same round" rule.
 #ifdef __cplusplus
-static_assert(sizeof(PTReservoir) == 72, "PTReservoir sizeof changed");
+static_assert(sizeof(PTReservoir) == 96, "PTReservoir sizeof changed");
 static_assert(offsetof(PTReservoir, radiance) == 0, "PTReservoir.radiance");
 static_assert(offsetof(PTReservoir, pHat) == 12, "PTReservoir.pHat");
 static_assert(offsetof(PTReservoir, weightSum) == 16, "PTReservoir.weightSum");
@@ -140,7 +158,11 @@ static_assert(offsetof(PTReservoir, hitPos) == 40, "PTReservoir.hitPos");
 static_assert(offsetof(PTReservoir, pad) == 52, "PTReservoir.pad");
 static_assert(offsetof(PTReservoir, omega) == 56, "PTReservoir.omega");
 static_assert(offsetof(PTReservoir, pad2) == 68, "PTReservoir.pad2");
-static_assert(sizeof(PTDebugPixel) == 96, "PTDebugPixel sizeof changed");
+static_assert(offsetof(PTReservoir, rcOutDir) == 72, "PTReservoir.rcOutDir");
+static_assert(offsetof(PTReservoir, rcP2) == 84, "PTReservoir.rcP2");
+static_assert(offsetof(PTReservoir, rcFlags) == 88, "PTReservoir.rcFlags");
+static_assert(offsetof(PTReservoir, pad3) == 92, "PTReservoir.pad3");
+static_assert(sizeof(PTDebugPixel) == 112, "PTDebugPixel sizeof changed");
 static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
 static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");
 static_assert(offsetof(PTDebugPixel, mPrev) == 8, "PTDebugPixel.mPrev");
@@ -166,8 +188,12 @@ static_assert(offsetof(PTDebugPixel, failBacksideFrames) == 80, "PTDebugPixel.fa
 static_assert(offsetof(PTDebugPixel, failMissFrames) == 84, "PTDebugPixel.failMissFrames");
 static_assert(offsetof(PTDebugPixel, failNonEmissiveFrames) == 88, "PTDebugPixel.failNonEmissiveFrames");
 static_assert(offsetof(PTDebugPixel, selectedFrames) == 92, "PTDebugPixel.selectedFrames");
+static_assert(offsetof(PTDebugPixel, hit2Save) == 96, "PTDebugPixel.hit2Save");
+static_assert(offsetof(PTDebugPixel, suffixAttemptFrames) == 100, "PTDebugPixel.suffixAttemptFrames");
+static_assert(offsetof(PTDebugPixel, suffixHitFrames) == 104, "PTDebugPixel.suffixHitFrames");
+static_assert(offsetof(PTDebugPixel, hit2Frames) == 108, "PTDebugPixel.hit2Frames");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 64, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 72, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
@@ -183,6 +209,8 @@ static_assert(offsetof(ReSTIR_PTPushConstant, reprojOffset) == 48, "ReSTIR_PTPus
 static_assert(offsetof(ReSTIR_PTPushConstant, forceInvalid) == 52, "ReSTIR_PTPushConstant.forceInvalid");
 static_assert(offsetof(ReSTIR_PTPushConstant, forceEmptySrc) == 56, "ReSTIR_PTPushConstant.forceEmptySrc");
 static_assert(offsetof(ReSTIR_PTPushConstant, visibility) == 60, "ReSTIR_PTPushConstant.visibility");
+static_assert(offsetof(ReSTIR_PTPushConstant, depth3) == 64, "ReSTIR_PTPushConstant.depth3");
+static_assert(offsetof(ReSTIR_PTPushConstant, rcLeScale) == 68, "ReSTIR_PTPushConstant.rcLeScale");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif

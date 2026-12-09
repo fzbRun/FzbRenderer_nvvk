@@ -100,6 +100,11 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
     dbg.receiverSave = 0u;
     dbg.crossAttemptSave = 0u;
     dbg.crossHitSave = 0u;
+    // depth3 support observability (dump col 18): did THIS frame's canonical sample reach a second
+    // segment (x2 non-emissive, x3 emissive)?  The flag is produced by initial and travels in rcFlags,
+    // so the temporal pass only has to read it -- no extra ray, no seed drift.
+    dbg.hit2Save = (canonical.rcFlags & ReSTIR_PT_RcHasSecond) != 0u ? 1u : 0u;
+    dbg.hit2Frames += dbg.hit2Save;
 
     PTReservoir merged = canonical;
     float mPrev = 0.0f;
@@ -220,6 +225,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 pPrevMapped = previous.pHat;  // P_prev, J = 1
 
                 bool candidateHit = false;
+                bool candidateIsDepth3 = false;  // the accepted candidate is a 2-vertex (indirect) path
                 float3 fPrev = float3(0.0f);
                 if (candidateValid) {
                     dbg.attemptSave = 1u;
@@ -242,7 +248,54 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                         dbg.failMissFrames += 1u;
                     }
                     else if (!any(hit2.material.emissive > float3(0.0f))) {
-                        dbg.failNonEmissiveFrames += 1u;
+                        // depth3 route A (DEPTH3_CONTRACT §0.3): the x1 -> omega1 -> x2 segment landed on
+                        // an ordinary surface, so the reused sample may be a 2-vertex path.  Re-trace its
+                        // SUFFIX direction from THIS frame's x2: the anchor moved (x1 is rebuilt every
+                        // frame), but the reuse variable is the direction omega2, so J = 1 and the
+                        // generating density stays prev.pSource (== p1*p2).  The target p_hat MUST be
+                        // re-evaluated on the new x3 -- never reuse the stored pHat.
+                        if (pushConst.depth3 != 0 && (previous.rcFlags & ReSTIR_PT_RcHasSecond) != 0u) {
+                            dbg.suffixAttemptFrames += 1u;
+                            RayDesc suffixRay;
+                            suffixRay.Origin = hit2.hitPos + 1e-3f * previous.rcOutDir;
+                            suffixRay.Direction = previous.rcOutDir;
+                            suffixRay.TMin = 0.001f;
+                            suffixRay.TMax = INFINITE;
+
+                            CallablePayload hit3;
+                            hit3.randomSeed = canonical.rngState;
+                            hit3.outgoing = -previous.rcOutDir;
+                            hit3.isExt = true;
+                            int x3Mat = -1;
+                            if (!traceSurfacePT(suffixRay, hit3, x3Mat)
+                                || !any(hit3.material.emissive * pushConst.rcLeScale > float3(0.0f))) {
+                                dbg.failMissFrames += 1u;  // suffix ray missed / hit a non-emitter
+                            }
+                            else {
+                                dbg.suffixHitFrames += 1u;
+                                const float cosX1 = dot(surface.hitNormal, previous.omega);
+                                const float cosX2 = dot(hit2.hitNormal, previous.rcOutDir);
+                                if (cosX1 <= 0.0f || cosX2 <= 0.0f) {
+                                    dbg.failBacksideFrames += 1u;
+                                }
+                                else {
+                                    const float3 bsdf1 = getBSDF(surface.material, previous.omega,
+                                                                  surface.hitNormal, surface.outgoing,
+                                                                  surface.TBN, true);
+                                    const float3 bsdf2 = getBSDF(hit2.material, previous.rcOutDir,
+                                                                 hit2.hitNormal, -previous.omega,
+                                                                 hit2.TBN, true);
+                                    fPrev = bsdf1 * cosX1 * bsdf2 * cosX2
+                                            * (hit3.material.emissive * pushConst.rcLeScale);
+                                    pHatCurPrev = luminancePT(fPrev);
+                                    candidateHit = pHatCurPrev > 0.0f;
+                                    candidateIsDepth3 = true;
+                                }
+                            }
+                        }
+                        else {
+                            dbg.failNonEmissiveFrames += 1u;
+                        }
                     }
                     else {
                         const float cosX1 = dot(surface.hitNormal, previous.omega);
@@ -322,6 +375,13 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 if (candidateHit) {
                     candidateSample.radiance = fPrev;
                     candidateSample.pHat = pHatCurPrev;
+                    if (!candidateIsDepth3) {
+                        // The reused direction now terminates on the emissive x2, so the carried path is
+                        // one vertex shorter: the previous sample's suffix fields must not travel with it.
+                        candidateSample.rcOutDir = float3(0.0f);
+                        candidateSample.rcP2 = 0.0f;
+                        candidateSample.rcFlags = 2u << ReSTIR_PT_RcPathLenShift;
+                    }
                 }
                 candidateSample.hitCount = canonical.hitCount;
                 candidateSample.hitPos = canonical.hitPos;

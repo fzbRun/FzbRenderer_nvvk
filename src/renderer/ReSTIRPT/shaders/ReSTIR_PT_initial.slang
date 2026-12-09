@@ -43,6 +43,10 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     outRes.pad = 0.0f;
     outRes.omega = float3(0.0f);
     outRes.pad2 = 0.0f;
+    outRes.rcOutDir = float3(0.0f);
+    outRes.rcP2 = 0.0f;
+    outRes.rcFlags = 0u;
+    outRes.pad3 = 0.0f;
 
     // Same seed / jitter rule as the base path tracer raygen.  M1-B static control: when temporal
     // reuse is on, the jitter is pinned to the pixel centre so x1 stays fixed across frames (the
@@ -126,7 +130,49 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         outRes.radiance = surface.bsdf * cosX1 * hit2.material.emissive;
         outRes.pHat = luminancePT(outRes.radiance);
         outRes.weightSum = outRes.pHat > 0.0f ? outRes.pHat / surface.pdf : 0.0f;
+        outRes.rcFlags = 2u << ReSTIR_PT_RcPathLenShift;  // pathLen = 2 (direct)
         outRes.hitCount += 1u;  // counted only when the canonical BSDF ray hits an emissive body
+    }
+    else if (pushConst.depth3 != 0) {
+        // depth3 route A, second segment (DEPTH3_CONTRACT §0.3): x2 is an ordinary surface, so sample
+        // the BSDF once more at x2 and require x3 to be emissive.  Pure BSDF, NO NEE, NO MIS (§0.2).
+        // radiance = f1 * f2 (f2 = bsdf2 * cos2 * Le(x3)), p_source = p1 * p2 (product of the two
+        // solid-angle densities), omega2 / p2 travel in the reservoir for the temporal pass to reuse.
+        CallablePayload hit3 = hit2;
+        hit3.randomSeed = outRes.rngState;
+        hit3.outgoing = -sampledDir;
+        hit3.isExt = true;
+        BSDF_SAMPLE(hit3);  // NOTE: samples at x2; does NOT touch hit2 (kept for bsdf2 below)
+        const float3 dir2 = normalize(hit3.incidence);
+        if (hit3.pdf > 0.0f && !any(isnan(dir2)) && !any(isinf(dir2))) {
+            RayDesc suffixRay;
+            suffixRay.Origin = hit2.hitPos + 1e-3f * dir2;
+            suffixRay.Direction = dir2;
+            suffixRay.TMin = 0.001f;
+            suffixRay.TMax = INFINITE;
+
+            CallablePayload hit4;
+            hit4.randomSeed = hit3.randomSeed;
+            hit4.outgoing = -dir2;
+            hit4.isExt = true;
+            int x3MatIdx = -1;
+            if (traceSurfacePT(suffixRay, hit4, x3MatIdx)
+                && any(hit4.material.emissive * pushConst.rcLeScale > float3(0.0f))) {
+                const float cosX1 = abs(dot(surface.hitNormal, sampledDir));
+                const float cosX2 = abs(dot(hit2.hitNormal, dir2));
+                // f1 is surface.bsdf (the BSDF at x1 for sampledDir); f2 needs its own evaluation at x2.
+                const float3 bsdf2 = getBSDF(hit2.material, dir2, hit2.hitNormal, -sampledDir, hit2.TBN, true);
+                outRes.radiance = surface.bsdf * cosX1 * bsdf2 * cosX2
+                                  * (hit4.material.emissive * pushConst.rcLeScale);
+                outRes.pHat = luminancePT(outRes.radiance);
+                outRes.pSource = surface.pdf * hit3.pdf;
+                outRes.weightSum = outRes.pHat > 0.0f ? outRes.pHat / outRes.pSource : 0.0f;
+                outRes.rcOutDir = dir2;
+                outRes.rcP2 = hit3.pdf;
+                outRes.rcFlags = ReSTIR_PT_RcHasSecond | (3u << ReSTIR_PT_RcPathLenShift);
+                outRes.hitCount += 1u;  // the second-segment ray hit an emissive body
+            }
+        }
     }
     reservoirCur[index] = outRes;
 }

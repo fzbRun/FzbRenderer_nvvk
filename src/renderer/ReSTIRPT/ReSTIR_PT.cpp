@@ -69,6 +69,10 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// Reuse visibility switch: the ReSTIR_PT counterpart of GI2 <spatialVisibility value="0"/>.  No
 	// consumer in M1-A yet (see ReSTIR_PT.h), so 0 and 1 are bit-identical until depth3/M2 call it.
 	visibility = readEnvInt("RESTIR_PT_VISIBILITY", visibility) != 0 ? 1 : 0;
+	// depth3 route A: 1 = second segment + omega2 reuse (production), 0 = depth2 only (d2 arm of the gate).
+	depth3 = readEnvInt("RESTIR_PT_DEPTH3", depth3) != 0 ? 1 : 0;
+	// Test-only negative control for the depth3 difference gate: Le(x3) scaled by this percentage.
+	rcLeScale = float(std::clamp(readEnvInt("RESTIR_PT_RC_LE_PCT", 100), 0, 10000)) / 100.0f;
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
@@ -99,8 +103,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "(RESTIR_PT_FORCE_INVALID; test-only diagnostic, 1 = treat every temporal candidate as invalid), "
 	     "forceEmptySrc = %d (RESTIR_PT_FORCE_EMPTY_SRC; test-only diagnostic, 1 = treat every cross-pixel "
 	     "source reservoir as empty), visibility = %d (RESTIR_PT_VISIBILITY; 0 = skip visibleToSample on "
-	     "reused samples = GI2 negative-control equivalent)\n",
-	     reprojOffset, forceInvalid, forceEmptySrc, visibility);
+	     "reused samples = GI2 negative-control equivalent), depth3 = %d (RESTIR_PT_DEPTH3; 0 = depth2 "
+	     "only), rcLeScale = %.3f (RESTIR_PT_RC_LE_PCT/100; test-only negative control)\n",
+	     reprojOffset, forceInvalid, forceEmptySrc, visibility, depth3, rcLeScale);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -392,7 +397,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	LOGI("ReSTIR_PT: dump linear readback (result = %d, mapped = %d, rowPitch = %zu)\n", int(linearResult),
 	     int(linearMapped), linearRowPitch);
 
-	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 18\n";
+	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 19\n";
 	// M1-B self check channel + M1-A acceptance/reprojection counters (see PTDebugPixel).
 	const shaderio::PTDebugPixel* dbgPixels =
 	    reinterpret_cast<const shaderio::PTDebugPixel*>(debugStagingBuf.mapping);
@@ -416,6 +421,9 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 			// 12-14 linearColor (save frame's accumulated linear image), 15 p_source, 16 m_prev,
 			// 17 accept (M1-A: 1 iff the previous direction, re-traced from the current x1, hit an
 			// emissive body with f_cur > 0; 0 when not attempted or the retrace failed).
+			// 18 hit2 (depth3 route A: 1 iff the save frame's canonical sample reached the second
+			// segment, i.e. x2 non-emissive and x3 emissive; 0 otherwise.  Only meaningful when
+			// temporalReuse != 0, because the temporal pass is what publishes the flag.)
 			const float W = r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f;
 			float       linearR = 0.0f, linearG = 0.0f, linearB = 0.0f;
 			if (linearBase != nullptr) {
@@ -437,10 +445,10 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 					++premiseMismatch;
 			}
 			std::snprintf(line, sizeof(line),
-			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u\n", x, y,
+			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u %u\n", x, y,
 			              r.hitPos.x, r.hitPos.y, r.hitPos.z, r.matIdx, r.radiance.x, r.radiance.y,
 			              r.radiance.z, W, r.pHat, r.hitCount, linearR, linearG, linearB, r.pSource, d.mPrev,
-			              d.acceptSave);
+			              d.acceptSave, d.hit2Save);
 			file << line;
 		}
 	}
@@ -474,7 +482,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	logM1AStats(dbgPixels, size.width, size.height);
 	std::error_code dumpEc;
 	const auto      dumpBytes = std::filesystem::file_size(path, dumpEc);
-	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 18, %llu B on disk, linear = %d, ec=%d)\n",
+	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 19, %llu B on disk, linear = %d, ec=%d)\n",
 	     path.string().c_str(), frameNumber, size.width, size.height, (unsigned long long)dumpBytes,
 	     int(linearMapped), int(dumpEc.value()));
 }
@@ -508,6 +516,9 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t failMissFrames = 0;
 	uint64_t failNonEmissiveFrames = 0;
 	uint64_t selectedFrames = 0;
+	uint64_t hit2Pixels = 0;           // save-frame pixels whose canonical sample has a second segment
+	uint64_t suffixAttemptFrames = 0;  // depth3: reused suffixes re-traced
+	uint64_t suffixHitFrames = 0;      // depth3: reused suffixes whose new x3 was emissive
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
 		const shaderio::PTDebugPixel& d = dbgPixels[i];
@@ -530,6 +541,9 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		failMissFrames += d.failMissFrames;
 		failNonEmissiveFrames += d.failNonEmissiveFrames;
 		selectedFrames += d.selectedFrames;
+		hit2Pixels += d.hit2Save != 0 ? 1u : 0u;
+		suffixAttemptFrames += d.suffixAttemptFrames;
+		suffixHitFrames += d.suffixHitFrames;
 	}
 	const auto rate = [](uint64_t numerator, uint64_t denominator) {
 		return denominator != 0 ? double(numerator) / double(denominator) : 0.0;
@@ -552,9 +566,14 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	     (unsigned long long)reprojDegenerateFrames, (unsigned long long)reprojBoundsFrames,
 	     (unsigned long long)reprojNoPrevReceiverFrames, (unsigned long long)attemptFrames,
 	     (unsigned long long)hitFrames, rate(hitFrames, attemptFrames), rate(reprojOkFrames, receiverFrames));
+	// depth3 route A support observability: hit2 = the canonical sample reached a second segment (dump
+	// col 18).  hit2 == 0 on a depth3 run means the second segment never fires -- fix the plumbing
+	// before looking at any energy number (DEPTH3_CONTRACT §5.3).
 	LOGI("ReSTIR_PT: save frame rates: acceptance=%.6f (hit/attempted), reprojection_success=%.6f "
-	     "(inbounds/receiver)\n",
-	     rate(hitPixels, attemptPixels), rate(reprojOkPixels, receiverPixels));
+	     "(inbounds/receiver), hit2=%.6f (second segment / receiver), suffix_hit2=%.6f (suffix re-trace "
+	     "hit / suffix attempt)\n",
+	     rate(hitPixels, attemptPixels), rate(reprojOkPixels, receiverPixels), rate(hit2Pixels, receiverPixels),
+	     rate(suffixHitFrames, suffixAttemptFrames));
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are
@@ -768,15 +787,19 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.forceInvalid     = forceInvalid;
 		pc.forceEmptySrc    = forceEmptySrc;
 		pc.visibility       = visibility;
+		pc.depth3           = depth3;
+		pc.rcLeScale        = rcLeScale;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
 			     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
 			     "spatialNeighbors = %d, mCap = %d, reprojOffset = %d, forceInvalid = %d, "
-			     "forceEmptySrc = %d, visibility = %d, sceneInfoAddress = %p\n",
+			     "forceEmptySrc = %d, visibility = %d, depth3 = %d, rcLeScale = %.3f, "
+			     "sceneInfoAddress = %p\n",
 			     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount,
 			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap, pc.reprojOffset,
-			     pc.forceInvalid, pc.forceEmptySrc, pc.visibility, (void*)pc.sceneInfoAddress);
+			     pc.forceInvalid, pc.forceEmptySrc, pc.visibility, pc.depth3, pc.rcLeScale,
+			     (void*)pc.sceneInfoAddress);
 
 		// M1-B self-check channel: the cumulative counters must start from 0.  The buffer is
 		// device-local (a mapped host buffer written by every temporal frame cost ~90 GB of PCIe
