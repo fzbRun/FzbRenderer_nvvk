@@ -1,0 +1,98 @@
+<scene>
+	<!-- restir_pt_multibounce —— ReSTIR_PT depth3（直射 + 1 次弹射）的"有间接项"夹具（新建，未改任何既有场景）。
+	     灯：1 盏向下的 2x2 面光（z=3.2）；墙：BackWall(y=2.5) + SideWall(x=-2.5)，diffuse 0.85/0.50/0.30（带红偏，用于证明间接来自 x2 的材质）；
+	     地板：z=0 的 5x5 diffuse 0.75（接收面 / 相机可见）；挡板 Baffle：1x1 水平面 @ z=1.1，压在地板中央上方，投下真实遮挡。
+	     预期：地板亮区 direct 主导；挡板阴影区 direct≈0，仅靠"灯→墙→地板"的 1 次弹射点亮 —— 即 camera→x1(floor)→x2(wall，非发光)→x3(light)，
+	     正是 analytic 夹具上永不进入的 depth3 第二段。量级目标：地板 间接/直射 ≈ 5–20%；首轮实测后再写死（见 build/logs/restir_pt/CNT_FIXTURE.md）。
+	     plane mesh 为本仓库内建 1x1 面：局部 x,y∈[0,1]、z=0、法线 +z；transform = T*R*S，角度为度。
+	     灯功率断言：light.emissive(40)*intensity(1) == LightBSDF.emissive(40)。 -->
+	<sensor type="perspective">
+		<fov value="45"/>
+		<transform type = "lookAt">
+			<matrix value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+			<eye value = "0.7, -5.2, 2.4" />
+			<center value = "-0.1, 0.2, 0.6" />
+			<up value = "0.0, 0.0, 1.0" />
+		</transform>
+	</sensor>
+	<bsdfs>
+		<bsdf type="diffuse" id="FloorBSDF">
+			<albedo value="0.75, 0.75, 0.75, 1.0" />
+		</bsdf>
+		<bsdf type="diffuse" id="WallBSDF">
+			<albedo value="0.85, 0.50, 0.30, 1.0" />
+		</bsdf>
+		<bsdf type="diffuse" id="BaffleBSDF">
+			<albedo value="0.25, 0.25, 0.25, 1.0" />
+		</bsdf>
+		<bsdf type="diffuse" id="LightBSDF">
+			<albedo value="0.0, 0.0, 0.0, 1.0" />
+			<emissive value = "40, 40, 40" />
+		</bsdf>
+	</bsdfs>
+	<meshes>
+		<mesh type="plane" id="Plane">
+		</mesh>
+	</meshes>
+	<instances>
+		<!-- 接收面：z=0，x,y in [-2.5,2.5]，法线 +z -->
+		<instance id="Floor">
+			<transform name="to_world">
+				<translate value="-2.5, -2.5, 0" />
+				<scale value="5, 5, 1" />
+			</transform>
+			<meshRef id = "Plane" />
+			<materialRef id = "FloorBSDF" />
+		</instance>
+		<!-- 后墙：y=2.5，x in [-2.5,2.5]，z in [0,3]，法线 -y（朝房间内） -->
+		<instance id="BackWall">
+			<transform name="to_world">
+				<translate value="-2.5, 2.5, 0" />
+				<rotate value="90, 0, 0" />
+				<scale value="5, 3, 1" />
+			</transform>
+			<meshRef id = "Plane" />
+			<materialRef id = "WallBSDF" />
+		</instance>
+		<!-- 侧墙：x=-2.5，y in [-2.5,2.5]，z in [0,3]，法线 +x（朝房间内） -->
+		<instance id="SideWall">
+			<transform name="to_world">
+				<translate value="-2.5, -2.5, 0" />
+				<rotate value="90, 0, 90" />
+				<scale value="5, 3, 1" />
+			</transform>
+			<meshRef id = "Plane" />
+			<materialRef id = "WallBSDF" />
+		</instance>
+		<!-- 挡板：z=1.1，x,y in [-0.7,0.3]；挡灯不挡相机，在地板中央制造真实阴影 -->
+		<instance id="Baffle">
+			<transform name="to_world">
+				<translate value="-0.7, -0.7, 1.1" />
+				<scale value="1, 1, 1" />
+			</transform>
+			<meshRef id = "Plane" />
+			<materialRef id = "BaffleBSDF" />
+		</instance>
+		<!-- 面光发光面：z=3.2，x in [-1.2,0.8]，y in [-1.2,0.8]，旋转 180 度后法线 -z（朝下） -->
+		<instance id="CeilingLightInstance">
+			<transform name="to_world">
+				<translate value="0.8, -1.2, 3.2" />
+				<rotate value="0, 180, 0" />
+				<scale value="2, 2, 1" />
+			</transform>
+			<meshRef id = "Plane" />
+			<materialRef id = "LightBSDF" />
+		</instance>
+	</instances>
+
+	<lights>
+		<useSky value = "false" />
+		<backgroundColor value = "0.0, 0.0, 0.0" />
+		<light type="area" id="CeilingLight">
+			<emissive value = "40, 40, 40" />
+			<intensity value = "1.0" />
+			<SphericalRectangleSample value="true" />
+			<instanceRef id="CeilingLightInstance"/>
+		</light>
+	</lights>
+</scene>

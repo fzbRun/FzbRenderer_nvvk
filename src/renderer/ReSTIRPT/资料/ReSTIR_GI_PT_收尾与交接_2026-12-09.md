@@ -106,7 +106,9 @@ src/renderer/ReSTIRPT/
    - 三种失败（被挡 / cos≤0 / 距离退化）一律 `w=0` 但**不跳过 merge**；
    - **支撑覆盖**：path tree 是有限条路径，缺支撑的症状是"收敛到偏暗的固定值"，与 1/√N 方差要分清。
 3. **多跳夹具**：现有 analytic 夹具几何上没有间接（发光板 + 单接收面），depth3 的第二段永不触发，
-   **不能用它当 depth3 的门**。需要新建 `resources/restir_pt_multibounce_*` + 一份 PT 线性参考。
+   **不能用它当 depth3 的门**。已建 `resources/restir_pt_multibounce/`（1 盏 area 灯 40×40 + 挡板 + 墙，
+   预期路径 camera→x1(floor)→x2(wall)→x3(light)），但**参考图未产出、灯功率断言未跑、未与 PT 对过** ——
+   它是"可用的起点"，不是"已验证的夹具"。
 4. 加 NEE 留到 depth3 之后，且 **MIS 权重自己写**，不要复用 `pathTracingCommon` / `pathTracingNEEShaders`
    （那边 depth1 缺 p_b 份额，且是公共文件不能改）。
 
