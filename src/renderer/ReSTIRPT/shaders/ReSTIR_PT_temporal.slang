@@ -46,14 +46,18 @@
 // frames on the analytic fixture), which would otherwise be zeroed by Finalize's pHat <= 0 clear.
 // Cross-pixel invalid candidates keep w_prev = 0: the scalar carry has no room for the shift, (x1_prev ->
 // x1) spatial bias must not leak into the A1 energy gate (depth3 reconnection owns that case).
-// Still open (2026-12-09, NOT addressed here): cross-pixel reuse is dark -- off2/off8 global
-// 0.740/0.431, identical to before this change, while off0 is 1.000268.  Half of it is the same
-// "canonical discounted 1/(1+c) with nothing to merge" on *empty* slots (51%/77% of the merge slots at
-// off2/off8, because the reprojected pixel's own reservoir was cleared); treating an empty slot as a
-// no-op merge is not a local switch either: it over-shoots (off0 1.0236, off2 1.4657, off8 1.9054) and
-// breaks B3 (4096/512 = 0.534), i.e. the estimate stops being stationary.  The other half is the
-// P_cur/pHat_prev target-ratio factor (replacing it with the bare scalar moves off2/off8 to
-// 0.804/0.547 only).  Both need the depth3 reconnection/shift mapping.
+// Still open (2026-12-09, round 2): cross-pixel reuse is dark -- off2/off8 global 0.7396/0.4308, identical
+// to before the scalar carry (the branch is not reached there).  The loss sits in the *empty* candidate
+// slot, i.e. the reprojected source pixel's own reservoir was cleared by Finalize:
+// RESTIR_PT_FORCE_EMPTY_SRC=1, which makes every cross-pixel source look empty, reproduces the
+// invalid-only signature -- off8 0.0554 / off2 0.0499 global, block median 0.0484 / 0.0482 (= 1/21) --
+// while off0 stays bit-identical.  Fixing that slot the obvious way (w_prev = 0, canonical at full
+// weight, M = 1) was implemented and rejected: it turns the under-count into a 1/N over-shoot (off0
+// 1.9168 / 1.3555 / 1.0935 / 1.0236 at 64 / 256 / 1024 / 4096 frames, B3 64-vs-4096 = 0.534, off2
+// 1.4657, off8 1.9054), because the carried value is hit-conditioned while M = 1 gives it m_prev = 1/2
+// instead of 1/21.  Dropping the P_cur/pHat_prev factor as well gives 1.0236 / 1.1786 / 1.7136 (B3 still
+// 0.534), so that ratio is a second, smaller over-count.  A bookkeeping switch alone only moves the energy
+// between the two error signs; the shift/reconnection mapping (depth3) owns the rest.
 // The static-control self check below only judges m_prev == c/(1+c) on pixels where the premise
 // P_prev == P_cur holds, i.e. the reprojected pixel is this same pixel (cross-pixel / camera motion is
 // outside the identity's proof).
@@ -151,7 +155,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     if (reprojectionOk) {
         const uint prevIndex = uint(prevPixel.y) * uint(pushConst.screenWidth) + uint(prevPixel.x);
-        const PTReservoir previous = reservoirPrev[prevIndex];
+        PTReservoir previous = reservoirPrev[prevIndex];
         // The previous pixel must have had a receiver too, otherwise there is no target to reuse.
         if (previous.matIdx < 0) {
             dbg.reprojFailNoPrevReceiverFrames += 1u;
@@ -162,6 +166,13 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
 
             const bool crossPixel =
                 (prevPixel.x != int(threadIndex.x)) || (prevPixel.y != int(threadIndex.y));
+            // M1-A diagnostic (RESTIR_PT_FORCE_EMPTY_SRC, test only): make every cross-pixel candidate look
+            // like an empty source reservoir (pHat = weightSum = 0), i.e. exactly what a cleared previous
+            // pixel carries.  Same-pixel candidates are untouched, so off0 stays the self-pixel control.
+            if (pushConst.forceEmptySrc != 0 && crossPixel) {
+                previous.pHat = 0.0f;
+                previous.weightSum = 0.0f;
+            }
             // MA1's A: the reprojected reservoir holds a reusable direction sample (generating pdf > 0,
             // unit-length world direction).  Camera-direct-emissive pixels store omega = (0,0,0) and are
             // rejected here (they have no direction to reuse).
@@ -176,7 +187,12 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                                         && !any(isinf(previous.omega)) && (omegaLengthSq > 0.25f)
                                         && (omegaLengthSq < 2.25f);
             // Candidate slot: geometry/timing only (B's data-independent M bookkeeping; M is merged even
-            // when the candidate cannot produce a sample, so m_prev stays a function of c alone).
+            // when the previous reservoir is empty, so m_prev stays a function of c alone).  Making the
+            // empty slot a "no-op merge" (canonical at full weight, M = 1) was measured 2026-12-09 and
+            // rejected: it over-shoots as a 1/N transient -- off0 1.9168/1.3555/1.0935/1.0236 at
+            // 64/256/1024/4096 frames, B3 (64 vs 4096) = 0.534, off2 1.4657, off8 1.9054.  Reason: the
+            // carried value is hit-conditioned (huge), so restarting the confidence at M = 1 gives it
+            // m_prev = 1/2 instead of 1/21 and the image starts ~2x too bright.  See the file comment.
             const bool mergeFrame = previous.M > 0.0f;
 
             if (mergeFrame) {

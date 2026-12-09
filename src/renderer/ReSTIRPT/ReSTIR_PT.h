@@ -51,6 +51,10 @@ private:
 	// M1-A diagnostic (RESTIR_PT_FORCE_INVALID, default 0): 1 = treat every temporal candidate as
 	// invalid (w_prev = 0) to measure the invalid-candidate merge path on its own.  Test only.
 	int forceInvalid = 0;
+	// M1-A diagnostic (RESTIR_PT_FORCE_EMPTY_SRC, default 0): 1 = treat every cross-pixel source
+	// reservoir as empty (pHat = weightSum = 0) so the "source pixel has nothing to reuse" branch can be
+	// measured against the invalid-only probe (1/21).  Same-pixel candidates are unaffected.  Test only.
+	int forceEmptySrc = 0;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.
