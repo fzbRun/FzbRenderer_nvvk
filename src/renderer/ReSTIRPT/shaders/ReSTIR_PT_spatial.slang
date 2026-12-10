@@ -75,6 +75,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     float candW[ReSTIR_PT_MaxSpatialNeighbors];
     float candJ[ReSTIR_PT_MaxSpatialNeighbors];
     float candPj[ReSTIR_PT_MaxSpatialNeighbors];
+    int pullNonZeroDbg = 0;
     int accepted = 0;
     int rejected = 0;
 
@@ -186,8 +187,63 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     //                                        to the canonical -- that is what the defensive variant wants)
     // => m_c = (1 + accepted)/C = 1 and m_j = (k/C)*(p_hat_j/J)/(p_hat_c(y_j) + k*(p_hat_j/J)).
     const float kEff = float(accepted);
-    const float C = 1.0f + kEff;
-    float mCanonical = (1.0f + kEff) / C;  // == 1 under the conservative support test
+    const float C = 1.0f + float(k);   // paper L1468/L1478: M = 1 + k, rejected slots still occupy slots
+
+    // Eq 38 normalization needs p_hat_{<-j}(y_c): the canonical's sample evaluated in candidate j's domain
+    // (Eq 35 / L983; same target function, different y; NO re-trace).  A slot whose pull cannot be
+    // computed contributes the L234/L993 zero => term 1 (share back to the canonical).
+    // APPROXIMATION (documented): the neighbour receiver's normal/material are not in the reservoir, so
+    // its BSDF is evaluated with OUR receiver's material/TBN -- exact on a planar fixture, TODO store them.
+    float pullSum = float(k - accepted);   // rejected slots: term = 1 each
+    if ((canonical.rcFlags & ReSTIR_PT_RcHasSecond) != 0u) {
+        const float3 x2c = canonical.rcPos;
+        const float3 n2c = canonical.rcNormal;
+        for (int i = 0; i < accepted; ++i) {
+            const float3 nbPos = cand[i].hitPos;
+            const float3 toC = x2c - surface.hitPos;
+            const float3 toB = x2c - nbPos;
+            const float dC2 = dot(toC, toC);
+            const float dB2 = dot(toB, toB);
+            float term = 1.0f;
+            if (dC2 > 1e-8f && dB2 > 1e-8f) {
+                const float3 wy = toC * rsqrt(dC2);
+                const float3 wb = toB * rsqrt(dB2);
+                const float cT = dot(n2c, -wy);
+                const float cB = dot(n2c, -wb);
+                const float cOutC = dot(n2c, canonical.rcOutDir);
+                const bool visOk = (pushConst.visibility == 0) || visibleToSample(nbPos, x2c);
+                if (cT > 0.0f && cB > 0.0f && cOutC > 0.0f && visOk) {
+                    const float3 dirPre = wb;
+                    const float cos1Pre = dot(surface.hitNormal, dirPre);
+                    if (cos1Pre > 0.0f) {
+                        float3 t2c, b2c;
+                        orthonormalBasis(n2c, t2c, b2c);
+                        const BSDFMaterial matC = pushConst.sceneInfoAddress[0].materials[canonical.rcMatIdx];
+                        const float3 bsdf1Pre = getBSDF(surface.material, dirPre, surface.hitNormal,
+                                                        -dirPre, surface.TBN, true);
+                        const float3 bsdf2Pre = getBSDF(matC, canonical.rcOutDir, n2c, -dirPre,
+                                                        float3x3(t2c, b2c, n2c), true);
+                        const float phatPre = luminancePT(bsdf1Pre * cos1Pre * bsdf2Pre * cOutC
+                                                          * canonical.rcSuffixRad);
+                        const float Jp = cT * dB2 / (cB * dC2);
+                        if (Jp > 0.0f && isfinite(Jp)) {
+                            const float pull = phatPre / Jp;
+                            const float denP = canonical.pHat + kEff * pull;
+                            if (pull > 0.0f && isfinite(pull) && denP > 0.0f) {
+                                term = canonical.pHat / denP;
+                                ++pullNonZeroDbg;
+                            }
+                        }
+                    }
+                }
+            }
+            pullSum += term;
+        }
+    }
+    else {
+        pullSum += float(accepted);   // no second segment on the canonical: every pull is 0 => term 1
+    }
+    float mCanonical = (1.0f + pullSum) / C;
     if (pushConst.spatialMis == 1) {
         const float c = min(canonical.M, float(pushConst.mCap));
         mCanonical = 1.0f / (1.0f + c);
@@ -198,7 +254,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     if (canonical.pHat > 0.0f && canonical.pSource > 0.0f)
         weightSum = mCanonical * canonical.pHat / canonical.pSource;
     for (int i = 0; i < accepted; ++i) {
-        // m_j at y = y_j (single y: both p_hat values refer to the candidate's sample).
         const float pjPull = (candJ[i] > 0.0f) ? candPj[i] / candJ[i] : 0.0f;
         const float den = candPhat[i] + kEff * pjPull;
         float mJ = (den > 0.0f) ? (kEff / C) * pjPull / den : 0.0f;
