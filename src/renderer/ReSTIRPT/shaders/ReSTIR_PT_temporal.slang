@@ -470,7 +470,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 // is still the deterministic c/(1+c): zeroing it would make m_c correlate with out_prev
                 // and bias the merge (see the file comment).  The weight carried by that share is the
                 // scalar carry below, not 0.
-                const float numerator = c * pPrevMapped;
+                const float numerator = pPrevMapped;  // B-accounting: M/c is a relative weight (L1594), never divides W or m
                 const float denominator = pHatCurPrev + numerator;
                 if (candidateHit && pPrevMapped > 0.0f && denominator > 0.0f) {
                     mPrev = clamp(numerator / denominator, 0.0f, 1.0f);
