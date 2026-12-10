@@ -151,3 +151,33 @@ RayDesc makeStaticPrimaryRayPT(uint2 threadIndex) {
 }
 
 #endif
+
+// ---- S0a: fixed-quota BSDF sampling (replay prerequisite) ----------------------------------------
+// BSDF_SAMPLE (pathTracingCommon.slang, OUTSIDE the edit boundary) consumes a material-dependent number
+// of rand() draws -- measured: Diffuse 2 / Conductor 0 / Dielectric 1 / RoughConductor 2 /
+// RoughDielectric 3 / RoughPlastic 3.  A replay is only bit-reproducible if the stream position after a
+// hop depends on the hop index alone, so every hop is padded to a fixed quota of 3 draws, plus one
+// separate draw for the (future) lobe choice.
+#define ReSTIR_PT_SampleQuota 3u
+
+uint bsdfSampleQuota(BSDFMaterial mat) {
+    if (mat.type == MaterialType::Diffuse) return 2u;
+    if (mat.type == MaterialType::Conductor) return 0u;
+    if (mat.type == MaterialType::Dielectric) return 1u;
+    if (mat.type == MaterialType::RoughConductor) return 2u;
+    if (mat.type == MaterialType::RoughDielectric) return 3u;
+    if (mat.type == MaterialType::RoughPlastic) return 3u;
+    return 0u;
+}
+
+// One hop: exactly 1 (lobe) + 3 (BSDF) random draws, independent of the material.
+void sampleLobe_PT(inout CallablePayload payload) {
+    rand(payload.randomSeed);  // fixed 1: reserved for the lobe selector
+}
+
+void sampleBSDF_PT(inout CallablePayload payload) {
+    const uint used = bsdfSampleQuota(payload.material);
+    BSDF_SAMPLE(payload);  // consumes `used`
+    for (uint i = used; i < ReSTIR_PT_SampleQuota; ++i)
+        rand(payload.randomSeed);  // pad to the fixed quota
+}

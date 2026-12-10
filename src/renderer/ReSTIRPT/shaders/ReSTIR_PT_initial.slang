@@ -103,7 +103,8 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     }
 
     // x1: sample one BSDF direction (cosine hemisphere / GGX / mirror, per material type).
-    BSDF_SAMPLE(surface);
+    sampleLobe_PT(surface);
+	sampleBSDF_PT(surface);
     outRes.rngState = surface.randomSeed;
     const float3 sampledDir = normalize(surface.incidence);
     if (!(surface.pdf > 0.0f) || any(isnan(sampledDir)) || any(isinf(sampledDir))) {
@@ -146,7 +147,8 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         hit3.randomSeed = outRes.rngState;
         hit3.outgoing = -sampledDir;
         hit3.isExt = true;
-        BSDF_SAMPLE(hit3);  // NOTE: samples at x2; does NOT touch hit2 (kept for bsdf2 below)
+        sampleLobe_PT(hit3);
+	sampleBSDF_PT(hit3);  // NOTE: samples at x2; does NOT touch hit2 (kept for bsdf2 below)
         const float3 dir2 = normalize(hit3.incidence);
         if (hit3.pdf > 0.0f && !any(isnan(dir2)) && !any(isinf(dir2))) {
             RayDesc suffixRay;
