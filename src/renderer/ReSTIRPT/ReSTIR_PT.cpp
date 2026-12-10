@@ -494,7 +494,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	LOGI("ReSTIR_PT: dump linear readback (result = %d, mapped = %d, rowPitch = %zu)\n", int(linearResult),
 	     int(linearMapped), linearRowPitch);
 
-	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 20\n";
+	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 21\n";
 	// M1-B self check channel + M1-A acceptance/reprojection counters (see PTDebugPixel).
 	const shaderio::PTDebugPixel* dbgPixels =
 	    reinterpret_cast<const shaderio::PTDebugPixel*>(debugStagingBuf.mapping);
@@ -520,6 +520,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 			// emissive body with f_cur > 0; 0 when not attempted or the retrace failed).
 			// 18 hit2 (depth3: 1 iff the save frame's canonical sample reached the second segment)
 			// 19 J    (route B: the accepted candidate's shift Jacobian of the save frame; 0 = none)
+			// 20 |omega| (length of the stored reused direction; must be 1 +- 1e-3 -- S4 check)
 			const float W = r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f;
 			float       linearR = 0.0f, linearG = 0.0f, linearB = 0.0f;
 			if (linearBase != nullptr) {
@@ -541,10 +542,11 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 					++premiseMismatch;
 			}
 			std::snprintf(line, sizeof(line),
-			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u %u %.9g\n", x, y,
+			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u %u %.9g %.9g\n", x, y,
 			              r.hitPos.x, r.hitPos.y, r.hitPos.z, r.matIdx, r.radiance.x, r.radiance.y,
 			              r.radiance.z, W, r.pHat, r.hitCount, linearR, linearG, linearB, r.pSource, d.mPrev,
-			              d.acceptSave, d.hit2Save, __builtin_bit_cast(float, d.jSaveBits));
+			              d.acceptSave, d.hit2Save, __builtin_bit_cast(float, d.jSaveBits),
+			              std::sqrt(double(r.omega.x * r.omega.x + r.omega.y * r.omega.y + r.omega.z * r.omega.z)));
 			file << line;
 		}
 	}
@@ -578,7 +580,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	logM1AStats(dbgPixels, size.width, size.height);
 	std::error_code dumpEc;
 	const auto      dumpBytes = std::filesystem::file_size(path, dumpEc);
-	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 20, %llu B on disk, linear = %d, ec=%d)\n",
+	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 21, %llu B on disk, linear = %d, ec=%d)\n",
 	     path.string().c_str(), frameNumber, size.width, size.height, (unsigned long long)dumpBytes,
 	     int(linearMapped), int(dumpEc.value()));
 }

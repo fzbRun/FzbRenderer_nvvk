@@ -87,25 +87,31 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         }
         const PTReservoir nb = reservoirSrc[uint(np.y) * uint(pushConst.screenWidth) + uint(np.x)];
         const float lenSq = dot(nb.omega, nb.omega);
-        if (!(nb.pHat > 0.0f) || !(nb.pSource > 0.0f) || !(lenSq > 0.25f) || !(lenSq < 2.25f)) {
+        // S4: the reused direction MUST be unit length.  The old band (0.25, 2.25) silently accepted
+        // |omega| up to 1.5, and cos1 = dot(n, nb.omega) without a normalize then scaled f (hence p_hat
+        // and w) by |omega| -- a uniform brightness bias.  Band is now 1 +- 1e-2 and the direction is
+        // normalized explicitly before every use.
+        const bool omegaUnit = abs(lenSq - 1.0f) <= 1e-2f;
+        if (!(nb.pHat > 0.0f) || !(nb.pSource > 0.0f) || !omegaUnit) {
             ++rejected;
             continue;
         }
+        const float3 omegaN = nb.omega * rsqrt(lenSq);
         RayDesc ray;
-        ray.Origin = surface.hitPos + 1e-3f * nb.omega;
-        ray.Direction = nb.omega;
+        ray.Origin = surface.hitPos + 1e-3f * omegaN;
+        ray.Direction = omegaN;
         ray.TMin = 0.001f;
         ray.TMax = INFINITE;
         CallablePayload hit;
         hit.randomSeed = canonical.rngState;
-        hit.outgoing = -nb.omega;
+        hit.outgoing = -omegaN;
         hit.isExt = true;
         int hitMat = -1;
-        const float cos1 = dot(surface.hitNormal, nb.omega);
+        const float cos1 = dot(surface.hitNormal, omegaN);
         float3 f = float3(0.0f);
         float pHat = 0.0f;
         if (cos1 > 0.0f && traceSurfacePT(ray, hit, hitMat) && any(hit.material.emissive > float3(0.0f))) {
-            const float3 bsdf = getBSDF(surface.material, nb.omega, surface.hitNormal, surface.outgoing,
+            const float3 bsdf = getBSDF(surface.material, omegaN, surface.hitNormal, surface.outgoing,
                                         surface.TBN, true);
             f = bsdf * cos1 * hit.material.emissive;
             pHat = luminancePT(f);
@@ -115,6 +121,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             continue;
         }
         cand[accepted] = nb;
+        cand[accepted].omega = omegaN;
         cand[accepted].radiance = f;
         cand[accepted].pHat = pHat;
         candPhat[accepted] = pHat;
