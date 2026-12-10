@@ -120,6 +120,10 @@ d_min / delta 不过 → `replayPath_PT` 兜底并计 `failReplay`）。temporal
 - **scalar carry（EMA）已删除**：无有效候选时旧代码给 `m_prev = c/(1+c)` 且 `w_prev = m_prev·weightSum`，
   等于把上一帧整幅估计当成一个新候选。按 Eq 36 归一化，`p̂_prev = 0 ⇒ m_prev = 0、m_c = 1`；
   旧写法是时间平滑（EMA），不是 MIS，会焊死时间相关性（离散度 1.69× 的来源之一）。
+**rcDensityScale 取值表（2026-12-10 审计）**：`ReSTIR_PT_temporal.slang:323` 声明 `float rcDensityScale = 1.0f;`，
+**全文件没有任何赋值**，只在 :511 作为 `wPrev` 的乘子。因此自像素 / 跨像素 / 重连(route B) / replay
+四条路径**全部恒为 1.0**（注释里写的 "E2 only: p2_old/p2_new" 从未实现）。E2 的
+`W_new = wPrev/merged.pHat = W_prev·rcDensityScale` 因此严格等于 `W_prev`。
 每阶段都必须先过前一阶段的判据；D1/D2 是回归门，D3 是结构性门，D4 只查健康度。
 纯 BSDF 下 depth≥4 的贡献约 1e-6（每跳乘 πF），**不要指望 depth 8 改变画面**。
 
