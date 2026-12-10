@@ -204,7 +204,7 @@ struct ReSTIR_PTPushConstant {
 	int spatialMis;        // 92  test-only: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) (control)
 	int replayCheck;       // 96  test-only (RESTIR_PT_REPLAY_CHECK, default 0): replay the base path from
 	                       //     its own x1 and compare vertex-by-vertex (S1b-1 self-check, no RNG change)
-	int pad7;              //100  explicit padding (sizeof % 8 == 0)
+	int misForce;          //100  test-only MIS extremes: 0 = production, 1 = m_prev=0, 2 = m_prev=1 (candidate hit only)
 };                         //104 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
@@ -306,7 +306,7 @@ static_assert(offsetof(ReSTIR_PTPushConstant, maxPathLength) == 84, "ReSTIR_PTPu
 static_assert(offsetof(ReSTIR_PTPushConstant, spatialRadius) == 88, "ReSTIR_PTPushConstant.spatialRadius");
 static_assert(offsetof(ReSTIR_PTPushConstant, spatialMis) == 92, "ReSTIR_PTPushConstant.spatialMis");
 static_assert(offsetof(ReSTIR_PTPushConstant, replayCheck) == 96, "ReSTIR_PTPushConstant.replayCheck");
-static_assert(offsetof(ReSTIR_PTPushConstant, pad7) == 100, "ReSTIR_PTPushConstant.pad7");
+static_assert(offsetof(ReSTIR_PTPushConstant, misForce) == 100, "ReSTIR_PTPushConstant.misForce");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif

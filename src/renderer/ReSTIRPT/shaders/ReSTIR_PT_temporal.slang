@@ -495,6 +495,11 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     mPrev = 0.0f;
                 }
 
+                // Test-only MIS extremes (RESTIR_PT_MIS_FORCE): 1 = canonical only, 2 = candidate only
+                // (where a candidate produced a sample).  Never a production default.
+                if (pushConst.misForce == 1) mPrev = 0.0f;
+                else if (pushConst.misForce == 2 && candidateHit) mPrev = 1.0f;
+
                 const float mC = 1.0f - mPrev;
                 const float wC = mC * canonical.pHat
                                  * (canonical.pSource > 0.0f ? (1.0f / canonical.pSource) : 0.0f);

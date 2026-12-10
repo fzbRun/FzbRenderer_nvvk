@@ -76,6 +76,9 @@ private:
 	// gate measured 1.0249 vs reuse-off (control 1.0005), so production stays on 0 until the shift / M
 	// bookkeeping is fixed; 0 = direction-carry control arm (J = 1); 2 = E3 re-sample omega2.
 	int rcMode = 0;
+	// S1b-2 binary search (RESTIR_PT_MIS_FORCE, default 0): 1 = m_prev=0 (canonical only),
+	// 2 = m_prev=1 where a candidate hit (E2).  Test-only, never a production default.
+	int misForce = 0;
 	// Test-only J negative controls (RESTIR_PT_RC_JMODE): 0 = production, 1 = J:=1, 2 = |cos|,
 	// 3 = J sign flipped.  Each must turn the depth3 difference gate red (DEPTH3_CONTRACT §7.5).
 	int rcJMode = 0;
