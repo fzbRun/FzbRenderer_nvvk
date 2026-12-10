@@ -468,7 +468,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 // Talbot m_prev, B accounting: m_prev = p_hat_prev / (p_hat_c + p_hat_prev); c does not
                 // enter m (it lives in W via weightSum).  No valid candidate => p_hat_prev = 0 => m_prev
                 // = 0 and the canonical keeps the full share (no scalar/EMA carry).
-                const float numerator = pPrevMapped;  // B-accounting: M/c is a relative weight (L1594), never divides W or m
+                const float numerator = c * pPrevMapped;  // Eq 4.7: confidence c belongs in m (L2686); m_c = 1 - m_prev
                 const float denominator = pHatCurPrev + numerator;
                 if (candidateHit && pPrevMapped > 0.0f && denominator > 0.0f) {
                     mPrev = clamp(numerator / denominator, 0.0f, 1.0f);
