@@ -74,6 +74,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     float candPhat[ReSTIR_PT_MaxSpatialNeighbors];
     float candW[ReSTIR_PT_MaxSpatialNeighbors];
     float candJ[ReSTIR_PT_MaxSpatialNeighbors];
+    float candPj[ReSTIR_PT_MaxSpatialNeighbors];
     int accepted = 0;
     int rejected = 0;
 
@@ -164,6 +165,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         // W_j = weightSum_j / p_hat_old.  Using the re-evaluated p_hat here scaled w by
         // p_hat_old/p_hat_new and also polluted the RIS selection (+1.6% on the multibounce arm).
         candW[accepted] = (nb.pHat > 0.0f) ? nb.weightSum / nb.pHat : 0.0f;
+        candPj[accepted] = nb.pHat;  // the neighbour's target at its own sample (Eq 35 pull-back)
         cand[accepted] = nb;
         cand[accepted].radiance = f;
         cand[accepted].pHat = pHat;
@@ -173,73 +175,43 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         ++accepted;
     }
 
-    // Defensive generalized pairwise MIS (paper Eq 38), |R| = 1, C = 1 + k, evaluated with the REAL
-    // per-candidate target p_hat_j = candPhat[i] (the neighbour direction re-evaluated on our receiver).
-    // The earlier version assumed p_hat_j == p_hat_c and used constant weights; that OVER-weights weak
-    // candidates and brightened the image by up to +46% (k=3).  With the true p_hat_j:
-    //   m_c = (1 + sum_j p_hat_c/(p_hat_c + k*p_hat_j)) / C
-    //   m_j = (k/C) * p_hat_j/(p_hat_c + k*p_hat_j)
-    // and sum_i m_i == 1 identically; a rejected slot (p_hat_j = 0) gives m_c += 1/C and m_j = 0, i.e. the
-    // share returns to the canonical -- no separate r statistics needed.
-    // C counts only the SCORED slots: rejected slots are not scored, so they must not dilute the
-    // canonical's share (contract 8.8c).  With no accepted candidate C = 1 and m_c = 1, i.e. the
-    // pass is a no-op -- that is what the analytic fixture (no second segment at all) checks.
+    // Eq 38 with the Eq 35 pull-back, evaluated per term at a SINGLE y (audit rule §9.1):
+    //   p_hat_{<-j}(y) = p_hat_j(T_j^{-1}(y)) * |dT_j^{-1}/dY_j|, 0 outside T_j(supp X_j).
+    //
+    // m_j  at y = y_j:   p_hat(y_j) = candPhat[j]            (our target at the candidate's sample)
+    //                    p_hat_{<-j}(y_j) = candPj[j] / J      (neighbour target pulled back, x 1/J)
+    // m_c  at y = y_c:   p_hat(y_c) = canonical.pHat
+    //                    p_hat_{<-j}(y_c) = 0  (conservative support test: y_c is not in T_j(supp X_j);
+    //                                        the term becomes p_c/(p_c + 0) = 1, i.e. the share returns
+    //                                        to the canonical -- that is what the defensive variant wants)
+    // => m_c = (1 + accepted)/C = 1 and m_j = (k/C)*(p_hat_j/J)/(p_hat_c(y_j) + k*(p_hat_j/J)).
     const float kEff = float(accepted);
     const float C = 1.0f + kEff;
-    const float phatC = canonical.pHat;
-    float mCanonical = 1.0f / C;
-    if (phatC > 0.0f) {
-        float sumTerm = 0.0f;
-        for (int i = 0; i < accepted; ++i) {
-            const float pj = (pushConst.spatialMis == 2) ? phatC : candPhat[i];  // control 2: constant weights
-            const float den = phatC + kEff * pj;
-            if (den > 0.0f)
-                sumTerm += phatC / den;
-        }
-        mCanonical = (1.0f + sumTerm) / C;
-    }
+    float mCanonical = (1.0f + kEff) / C;  // == 1 under the conservative support test
     if (pushConst.spatialMis == 1) {
-        // Control 1: temporal confidence semantics.  Sum = 1/(1+c) + k*c/(1+c) != 1 for k > 1.
         const float c = min(canonical.M, float(pushConst.mCap));
         mCanonical = 1.0f / (1.0f + c);
     }
 
-    // Bisect switches (no MIS algebra involved): 3 = canonical only (m_c = 1, m_j = 0), the spatial pass
-    // must then be a byte-identical pass-through of the initial/M0 output; 4 = neighbours only
-    // (m_c = 0, m_j = 1) which isolates the candidate's W / p_hat / density plumbing.
-    if (pushConst.spatialMis == 3)
-        mCanonical = 1.0f;
     PTReservoir outRes = canonical;
     float weightSum = 0.0f;
     if (canonical.pHat > 0.0f && canonical.pSource > 0.0f)
         weightSum = mCanonical * canonical.pHat / canonical.pSource;
     for (int i = 0; i < accepted; ++i) {
-        float mJ = 0.0f;
+        // m_j at y = y_j (single y: both p_hat values refer to the candidate's sample).
+        const float pjPull = (candJ[i] > 0.0f) ? candPj[i] / candJ[i] : 0.0f;
+        const float den = candPhat[i] + kEff * pjPull;
+        float mJ = (den > 0.0f) ? (kEff / C) * pjPull / den : 0.0f;
         if (pushConst.spatialMis == 1) {
             const float c = min(canonical.M, float(pushConst.mCap));
             mJ = c / (1.0f + c);
         }
-        else {
-            const float pj = (pushConst.spatialMis == 2) ? phatC : candPhat[i];
-            const float den = phatC + kEff * pj;
-            mJ = (den > 0.0f) ? (kEff / C) * pj / den : 0.0f;
-        }
-        if (pushConst.spatialMis == 3)
-            mJ = 0.0f;
-        else if (pushConst.spatialMis == 4)
-            mJ = 1.0f;
-        // paper: w_i = m_i * p_hat(y) * W_i * |dT/dX| with W_i the SOURCE reservoir's weight; the
-        // demarginalised generating density is pSource/J and is stored with the sample.
-        const float nW = candW[i];
-        const float w = mJ * candPhat[i] * nW * candJ[i];
+        const float w = mJ * candPhat[i] * candW[i] * candJ[i];
         weightSum += w;
         if (rand(seed) * weightSum < w) {
             outRes = cand[i];
-            dbg.jSaveBits = asuint(candJ[i]);  // dump col 19 = the SELECTED candidate's J only
             outRes.pSource = (candJ[i] > 0.0f) ? cand[i].pSource / candJ[i] : cand[i].pSource;
-            outRes.hitCount = canonical.hitCount;
-            outRes.hitPos = canonical.hitPos;
-            outRes.matIdx = canonical.matIdx;
+            dbg.jSaveBits = asuint(candJ[i]);
         }
     }
 
