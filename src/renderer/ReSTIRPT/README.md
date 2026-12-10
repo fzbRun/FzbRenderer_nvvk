@@ -14,6 +14,24 @@ M2）。`initial` RayQuery 主光线 → x1 → BSDF 采样一条 ω → x2，�
 
 参考场景锁定 `restir_gi2_analytic`（单灯 + 闭式解），参考图口径见 `build/logs/restir_pt/VERIFY_M-1.md`。
 
+## 参考图规范（硬规则，不得例外）
+
+**参考一律用 `type=PathTracing` + `useNEE=false` + `maxDepth=3`。**
+
+| 配置 | 实际传输阶数 |
+|---|---|
+| 纯 BSDF + maxDepth=2 | 只直射 |
+| **纯 BSDF + maxDepth=3** | **直射 + 1 弹射** ← 本渲染器 depth3 对照的就是这个 |
+| NEE + maxDepth=2 | 直射 + 1 弹射（与上一行等价，实测比值 1.0047） |
+| **NEE + maxDepth=3** | 直射 + 2 弹射（**多一跳，禁止**） |
+
+- 开 NEE 时 `maxDepth` 的物理含义整体 **+1**，所以"NEE + 3"永远比 PT 的 depth3 深一跳。
+- 参考文件名必须带 `_bsdf-d<N>`，把阶数写进文件名；**不带后缀的参考图视为无效**。
+- 跑参考前先执行 `tools/check_ref_config.ps1`，它不通过就不许跑。
+- 每次跑参考，把 `rendererInfo.xml` 这三行贴进报告：`<renderer type>` / `<maxDepth>` / `<useNEE>`。
+- **PT 自己的深度不由 xml 的 `maxDepth` 决定**：`ReSTIR_PT` 用 `RESTIR_PT_DEPTH3`（0/1）与 `maxPathLength`，
+  xml 的 `maxDepth` 只影响 `PathTracingRenderer`。别把两者混为一谈。
+
 ## Gotchas
 
 1. **`maxDepth` / `useNEE` 是 `<renderer>` 的直接子节点，不在 `<ReSTIR_PT>` 块里。**
