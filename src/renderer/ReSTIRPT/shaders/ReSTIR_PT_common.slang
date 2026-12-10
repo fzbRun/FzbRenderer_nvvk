@@ -154,20 +154,40 @@ RayDesc makeStaticPrimaryRayPT(uint2 threadIndex) {
 
 // ---- S0a: fixed-quota BSDF sampling (replay prerequisite) ----------------------------------------
 // BSDF_SAMPLE (pathTracingCommon.slang, OUTSIDE the edit boundary) consumes a material-dependent number
-// of rand() draws -- measured: Diffuse 2 / Conductor 0 / Dielectric 1 / RoughConductor 2 /
-// RoughDielectric 3 / RoughPlastic 3.  A replay is only bit-reproducible if the stream position after a
-// hop depends on the hop index alone, so every hop is padded to a fixed quota of 3 draws, plus one
-// separate draw for the (future) lobe choice.
+// of rand() draws.  A replay is only bit-reproducible if the stream position after a hop depends on the
+// hop index alone, so every hop is padded to a fixed quota of 3 draws, plus one separate draw for the
+// (future) lobe choice.
 #define ReSTIR_PT_SampleQuota 3u
 
-uint bsdfSampleQuota(BSDFMaterial mat) {
+// Per-(material type, delta branch) draw count of BSDF_SAMPLE: the table the S0a (1) gate compares
+// against.  The hop-tagged S0a runs measured Diffuse 2 / RoughConductor 2 / RoughPlastic 3 (single
+// valued per type); the two dielectric TIR splits are the public sampler's code paths (the measured
+// scenes never hit a dielectric at x1/x2).  `deltaBranch` = the sample takes the material's delta
+// branch: Conductor is delta-only, and for the two dielectric types it is the total-internal-reflection
+// branch, which draws no Fresnel roulette number.
+//   Diffuse 2 | Conductor 0 | Dielectric TIR 0 / else 1 | RoughConductor 2
+//   RoughDielectric TIR 2 / else 3 | RoughPlastic 3
+uint bsdfSampleQuota(BSDFMaterial mat, bool deltaBranch) {
     if (mat.type == MaterialType::Diffuse) return 2u;
     if (mat.type == MaterialType::Conductor) return 0u;
-    if (mat.type == MaterialType::Dielectric) return 1u;
+    if (mat.type == MaterialType::Dielectric) return deltaBranch ? 0u : 1u;
     if (mat.type == MaterialType::RoughConductor) return 2u;
-    if (mat.type == MaterialType::RoughDielectric) return 3u;
+    if (mat.type == MaterialType::RoughDielectric) return deltaBranch ? 2u : 3u;
     if (mat.type == MaterialType::RoughPlastic) return 3u;
     return 0u;
+}
+
+// Exact number of rand() draws consumed between two RNG states.  rand() is a pure state step (pcg),
+// so replaying it forward recovers the count uniquely.  The padding below has to use this instead of
+// the table because RoughDielectric decides its TIR branch *after* its two GGX draws -- i.e. after
+// any quota would have had to be chosen -- so only the read-back count is exact for every (type, delta).
+uint rngDrawCount(uint startSeed, uint endSeed) {
+    uint s = startSeed;
+    for (uint k = 0u; k <= 8u; ++k) {
+        if (s == endSeed) return k;
+        rand(s);
+    }
+    return 0xFFFFFFFFu;
 }
 
 // One hop: exactly 1 (lobe) + 3 (BSDF) random draws, independent of the material.
@@ -175,9 +195,11 @@ void sampleLobe_PT(inout CallablePayload payload) {
     rand(payload.randomSeed);  // fixed 1: reserved for the lobe selector
 }
 
-void sampleBSDF_PT(inout CallablePayload payload) {
-    const uint used = bsdfSampleQuota(payload.material);
-    BSDF_SAMPLE(payload);  // consumes `used`
+uint sampleBSDF_PT(inout CallablePayload payload) {
+    const uint startSeed = payload.randomSeed;
+    BSDF_SAMPLE(payload);
+    const uint used = rngDrawCount(startSeed, payload.randomSeed);
     for (uint i = used; i < ReSTIR_PT_SampleQuota; ++i)
         rand(payload.randomSeed);  // pad to the fixed quota
+    return used;
 }
