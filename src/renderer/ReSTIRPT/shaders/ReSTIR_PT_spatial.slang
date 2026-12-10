@@ -172,7 +172,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         cand[accepted].pHat = pHat;
         cand[accepted].omega = nb.rcOutDir;
         candPhat[accepted] = pHat;
-        candJ[accepted] = J;
+        candJ[accepted] = (pushConst.spatialMis == 5) ? 1.0f : J;  // C arm: force J = 1
         ++accepted;
     }
 
@@ -186,7 +186,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     //                                        the term becomes p_c/(p_c + 0) = 1, i.e. the share returns
     //                                        to the canonical -- that is what the defensive variant wants)
     // => m_c = (1 + accepted)/C = 1 and m_j = (k/C)*(p_hat_j/J)/(p_hat_c(y_j) + k*(p_hat_j/J)).
-    const float kEff = float(accepted);
+    // Paper L1468/L1478: M = 1 + k, and every formula uses M-1 = k (ALL non-canonical slots, rejected
+    // ones included: their p_hat_{<-j} = 0 makes m_j = 0 and their m_c term = 1).  Using `accepted`
+    // here (the old code) was wrong whenever accepted < k.
+    const float kEff = float(k);
     const float C = 1.0f + float(k);   // paper L1468/L1478: M = 1 + k, rejected slots still occupy slots
 
     // Eq 38 normalization needs p_hat_{<-j}(y_c): the canonical's sample evaluated in candidate j's domain
@@ -262,6 +265,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float pjPull = (candJ[i] > 0.0f) ? candPj[i] / candJ[i] : 0.0f;
         const float den = candPhat[i] + kEff * pjPull;
         float mJ = (den > 0.0f) ? (kEff / C) * pjPull / den : 0.0f;
+        if (pushConst.spatialMis == 6) mJ = 0.0f;  // D arm: canonical only
         if (pushConst.spatialMis == 1) {
             const float c = min(canonical.M, float(pushConst.mCap));
             mJ = c / (1.0f + c);
