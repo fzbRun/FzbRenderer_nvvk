@@ -89,7 +89,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// Three-valued on purpose: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) control,
 	// 2 = constant-weight control.  A "!= 0 ? 1 : 0" here silently collapsed 2 into 1 and made the
 	// two controls the same configuration (2026-12-09: that is why "two MIS gave one image").
-	spatialMis    = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis), 0, 2);
+	spatialMis    = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis), 0, 4);
 	frameCap         = std::max(frameCap, 1);
 	// The base accumulates while maxFrameCount > 1 and replaces the image every frame at 1, which
 	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.

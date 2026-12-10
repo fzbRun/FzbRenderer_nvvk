@@ -147,6 +147,11 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         mCanonical = 1.0f / (1.0f + c);
     }
 
+    // Bisect switches (no MIS algebra involved): 3 = canonical only (m_c = 1, m_j = 0), the spatial pass
+    // must then be a byte-identical pass-through of the initial/M0 output; 4 = neighbours only
+    // (m_c = 0, m_j = 1) which isolates the candidate's W / p_hat / density plumbing.
+    if (pushConst.spatialMis == 3)
+        mCanonical = 1.0f;
     PTReservoir outRes = canonical;
     float weightSum = 0.0f;
     if (canonical.pHat > 0.0f && canonical.pSource > 0.0f)
@@ -162,6 +167,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             const float den = phatC + float(k) * pj;
             mJ = (den > 0.0f) ? (float(k) / C) * pj / den : 0.0f;
         }
+        if (pushConst.spatialMis == 3)
+            mJ = 0.0f;
+        else if (pushConst.spatialMis == 4)
+            mJ = 1.0f;
         const float w = mJ * candPhat[i] / cand[i].pSource;
         weightSum += w;
         if (rand(seed) * weightSum < w) {
