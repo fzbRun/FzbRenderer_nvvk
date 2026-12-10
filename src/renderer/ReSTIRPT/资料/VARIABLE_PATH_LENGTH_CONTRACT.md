@@ -4,6 +4,13 @@
 L1064/L1942/Eq53-54 PSS 下 replay 的 J≡1、L1806-1810 重连顶点唯一且预计算、L1870-1884 d_min/roughness 退回 replay）。
 NEE 本轮不引入；不碰 initial 主循环、不改 reservoir 布局、不碰 MIS/spatial。
 
+**S0b 语义（2026-12-10 定稿）**：push constant 的 `depth3`(0/1) 换成 `maxPathLength`（段数，默认 3，
+保持现基线；范围 2..8）。camera→x1 是第 1 段，因此 **BSDF 跳数 = maxPathLength − 1**
+（`maxPathLength=2` ≡ 原 `depth3=0`，`=3` ≡ 原 `depth3=1`）。`depth3` 降级为派生标志
+（`maxPathLength >= 3`），temporal/spatial 读它不变。`rcPos/rcNormal/rcOutDir/rcSuffixRad` 与
+`RcHasSecond` **只在第 3 段命中发光体（恰好一个间接顶点）时写入**；其它终止形状（直击、更深命中、
+miss、长度截断）`rcFlags = 0`、`rc*` 不写。
+
 ## 1 PSS 可行性清单（决定 replay 能不能成立）
 
 | # | initial 里"用方向/几何做决策"的点 | 现状 | 改成"用随机数决策"的方案 | 可行性 |

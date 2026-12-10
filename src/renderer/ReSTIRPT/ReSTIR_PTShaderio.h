@@ -186,7 +186,10 @@ struct ReSTIR_PTPushConstant {
 	int allowCrossPixel;   // 80  GUARD (default 0): the temporal merge must never take a sample from a pixel
 	                       //     other than the one the camera reprojects to.  Only the test-only
 	                       //     REPROJ_OFFSET probe may enable it (RESTIR_PT_ALLOW_CROSS_PIXEL=1).
-	int pad6;              // 84  explicit padding
+	int maxPathLength;     // 84  S0b: path length in SEGMENTS, camera -> x1 being segment 1.  The initial
+	                       //     loop runs maxPathLength - 1 BSDF hops; 2 = old depth2, 3 = old depth3.
+	                       //     Clamped to [2, 8].  The derived `depth3` (offset 64) stays the route-A
+	                       //     enable flag (maxPathLength >= 3) so temporal/spatial read no new switch.
 	int spatialRadius;     // 88  M2: pixel radius of the neighbour offset table (1..127)
 	int spatialMis;        // 92  test-only: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) (control)
 };                         // 96 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
@@ -285,7 +288,7 @@ static_assert(offsetof(ReSTIR_PTPushConstant, rcLeScale) == 68, "ReSTIR_PTPushCo
 static_assert(offsetof(ReSTIR_PTPushConstant, rcMode) == 72, "ReSTIR_PTPushConstant.rcMode");
 static_assert(offsetof(ReSTIR_PTPushConstant, rcJMode) == 76, "ReSTIR_PTPushConstant.rcJMode");
 static_assert(offsetof(ReSTIR_PTPushConstant, allowCrossPixel) == 80, "ReSTIR_PTPushConstant.allowCrossPixel");
-static_assert(offsetof(ReSTIR_PTPushConstant, pad6) == 84, "ReSTIR_PTPushConstant.pad6");
+static_assert(offsetof(ReSTIR_PTPushConstant, maxPathLength) == 84, "ReSTIR_PTPushConstant.maxPathLength");
 static_assert(offsetof(ReSTIR_PTPushConstant, spatialRadius) == 88, "ReSTIR_PTPushConstant.spatialRadius");
 static_assert(offsetof(ReSTIR_PTPushConstant, spatialMis) == 92, "ReSTIR_PTPushConstant.spatialMis");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.

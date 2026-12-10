@@ -110,98 +110,98 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         return;
     }
 
-    // x1: sample one BSDF direction (cosine hemisphere / GGX / mirror, per material type).
-    sampleLobe_PT(surface);
-	const uint hop1Used = sampleBSDF_PT(surface);
-    if (hop1Used == 0xFFFFFFFFu)
-        debugBuffer[index].rngOverflow += 1u;
-    else if (hop1Used > ReSTIR_PT_SampleQuota)
-        debugBuffer[index].quotaOverflow += 1u;
-    outRes.rngState = surface.randomSeed;
-    const float3 sampledDir = normalize(surface.incidence);
-    if (!(surface.pdf > 0.0f) || any(isnan(sampledDir)) || any(isinf(sampledDir))) {
-        reservoirCur[index] = outRes;
-        return;
-    }
-    // M1-B: omega and p_source always describe the same sampled direction.
-    outRes.pSource = surface.pdf;
-    outRes.omega = sampledDir;
+    // S0b: pure-BSDF path loop.  maxPathLength counts SEGMENTS (camera -> x1 is segment 1), so there
+    // are maxPathLength - 1 BSDF hops, each consuming exactly 1 (lobe) + 3 (BSDF) draws.  A path ends
+    // when a segment hits an emissive body (a light vertex terminates the pure-BSDF path), when a
+    // segment misses, or when maxPathLength is reached.  radiance = beta * Le, pSource = pdfProd.
+    // The multiplication order is kept identical to the pre-S0b depth2/depth3 code so the analytic
+    // S0a baseline stays bit-equal, and so does every path whose BSDF samples are all valid.
+    const int maxHops = max(pushConst.maxPathLength - 1, 1);
+    float3 beta = float3(1.0f);
+    float pdfProd = 1.0f;
+    uint rng = outRes.rngState;
+    CallablePayload cur = surface;  // vertex the current hop starts from (x1 on the first iteration)
+    // BSDF_SAMPLE early-outs (invalid GGX micro-normal / back-facing half vector) leave bsdf/pdf/
+    // incidence untouched; without an explicit value the stale read is undefined (the pre-S0b code
+    // happened to trace it).  Zero them so an invalid sample reads as NaN direction and ends the path.
+    cur.bsdf = float3(0.0f);
+    cur.pdf = 0.0f;
+    cur.incidence = float3(0.0f);
+    int curMat = x1MatIdx;
+    float3 incoming = primaryRay.Direction;
 
-    RayDesc bsdfRay;
-    bsdfRay.Origin = surface.hitPos + 0.001f * sampledDir;
-    bsdfRay.Direction = sampledDir;
-    bsdfRay.TMin = 0.001f;
-    bsdfRay.TMax = INFINITE;
-
-    CallablePayload hit2;
-    hit2.randomSeed = surface.randomSeed;
-    hit2.outgoing = -sampledDir;
-    hit2.isExt = true;
-    int x2MatIdx = -1;
-    if (!traceSurfacePT(bsdfRay, hit2, x2MatIdx)) {
-        reservoirCur[index] = outRes;  // miss: M0 has no sky / environment term
-        return;
-    }
-    if (any(hit2.material.emissive > float3(0.0f))) {
-        const float cosX1 = abs(dot(surface.hitNormal, sampledDir));
-        outRes.radiance = surface.bsdf * cosX1 * hit2.material.emissive;
-        outRes.pHat = luminancePT(outRes.radiance);
-        outRes.weightSum = outRes.pHat > 0.0f ? outRes.pHat / surface.pdf : 0.0f;
-        outRes.rcFlags = 2u << ReSTIR_PT_RcPathLenShift;  // pathLen = 2 (direct)
-        outRes.hitCount += 1u;  // counted only when the canonical BSDF ray hits an emissive body
-    }
-    else if (pushConst.depth3 != 0) {
-        // depth3 route A, second segment (DEPTH3_CONTRACT §0.3): x2 is an ordinary surface, so sample
-        // the BSDF once more at x2 and require x3 to be emissive.  Pure BSDF, NO NEE, NO MIS (§0.2).
-        // radiance = f1 * f2 (f2 = bsdf2 * cos2 * Le(x3)), p_source = p1 * p2 (product of the two
-        // solid-angle densities), omega2 / p2 travel in the reservoir for the temporal pass to reuse.
-        CallablePayload hit3 = hit2;
-        hit3.randomSeed = outRes.rngState;
-        hit3.outgoing = -sampledDir;
-        hit3.isExt = true;
-        sampleLobe_PT(hit3);
-	const uint hop2Used = sampleBSDF_PT(hit3);  // NOTE: samples at x2; does NOT touch hit2 (kept for bsdf2 below)
-        if (hop2Used == 0xFFFFFFFFu)
+    for (int hop = 1; hop <= maxHops; ++hop) {
+        CallablePayload sample = cur;
+        sample.randomSeed = rng;
+        sample.outgoing = -incoming;
+        sample.isExt = true;
+        sampleLobe_PT(sample);
+        const uint used = sampleBSDF_PT(sample);
+        if (used == 0xFFFFFFFFu)
             debugBuffer[index].rngOverflow += 1u;
-        else if (hop2Used > ReSTIR_PT_SampleQuota)
+        else if (used > ReSTIR_PT_SampleQuota)
             debugBuffer[index].quotaOverflow += 1u;
-        const float3 dir2 = normalize(hit3.incidence);
-        if (hit3.pdf > 0.0f && !any(isnan(dir2)) && !any(isinf(dir2))) {
-            RayDesc suffixRay;
-            suffixRay.Origin = hit2.hitPos + 1e-3f * dir2;
-            suffixRay.Direction = dir2;
-            suffixRay.TMin = 0.001f;
-            suffixRay.TMax = INFINITE;
-
-            CallablePayload hit4;
-            hit4.randomSeed = hit3.randomSeed;
-            hit4.outgoing = -dir2;
-            hit4.isExt = true;
-            int x3MatIdx = -1;
-            if (traceSurfacePT(suffixRay, hit4, x3MatIdx)
-                && any(hit4.material.emissive * pushConst.rcLeScale > float3(0.0f))) {
-                const float cosX1 = abs(dot(surface.hitNormal, sampledDir));
-                const float cosX2 = abs(dot(hit2.hitNormal, dir2));
-                // f1 is surface.bsdf (the BSDF at x1 for sampledDir); f2 needs its own evaluation at x2.
-                const float3 bsdf2 = getBSDF(hit2.material, dir2, hit2.hitNormal, -sampledDir, hit2.TBN, true);
-                outRes.radiance = surface.bsdf * cosX1 * bsdf2 * cosX2
-                                  * (hit4.material.emissive * pushConst.rcLeScale);
-                outRes.pHat = luminancePT(outRes.radiance);
-                outRes.pSource = surface.pdf * hit3.pdf;
-                outRes.weightSum = outRes.pHat > 0.0f ? outRes.pHat / outRes.pSource : 0.0f;
-                outRes.rcOutDir = dir2;
-                outRes.rcP2 = hit3.pdf;
-                outRes.rcFlags = ReSTIR_PT_RcHasSecond | (3u << ReSTIR_PT_RcPathLenShift);
-                // route B needs the vertex itself: x2 position/normal/material for the reconnection, and
-                // the suffix radiance (x3 is never stored).  x1_base is not stored -- the temporal pass
-                // reads it from the previous reservoir's hitPos.
-                outRes.rcPos = hit2.hitPos;
-                outRes.rcNormal = hit2.hitNormal;
-                outRes.rcSuffixRad = hit4.material.emissive * pushConst.rcLeScale;
-                outRes.rcMatIdx = x2MatIdx;
-                outRes.hitCount += 1u;  // the second-segment ray hit an emissive body
-            }
+        rng = sample.randomSeed;
+        if (hop == 1)
+            outRes.rngState = rng;  // baseline stores the post-hop-1 state even when the sample is invalid
+        const float3 dir = normalize(sample.incidence);
+        if (!(sample.pdf > 0.0f) || any(isnan(dir)) || any(isinf(dir)))
+            break;  // hop 1 keeps pSource = omega = 0; later hops keep the committed p1 / omega1
+        if (hop == 1) {
+            // The receiver's reusable direction is always the first BSDF direction (temporal contract).
+            outRes.pSource = sample.pdf;
+            outRes.omega = dir;
         }
+        pdfProd *= sample.pdf;
+        // f at this vertex: hop 1 uses BSDF_SAMPLE's bsdf; later hops re-evaluate with getBSDF (the
+        // exact depth3 evaluation), which keeps the L=3 baseline bit-identical.
+        const float3 f = (hop == 1) ? sample.bsdf
+                                    : getBSDF(cur.material, dir, cur.hitNormal, -incoming, cur.TBN, true);
+        beta = beta * f * abs(dot(cur.hitNormal, dir));
+
+        RayDesc ray;
+        ray.Origin = cur.hitPos + 0.001f * dir;
+        ray.Direction = dir;
+        ray.TMin = 0.001f;
+        ray.TMax = INFINITE;
+
+        CallablePayload next;
+        next.randomSeed = rng;
+        next.outgoing = -dir;
+        next.isExt = true;
+        next.bsdf = float3(0.0f);
+        next.pdf = 0.0f;
+        next.incidence = float3(0.0f);
+        int nextMatIdx = -1;
+        if (!traceSurfacePT(ray, next, nextMatIdx))
+            break;  // miss: no environment / sky term
+        // rcLeScale is the depth3 negative control and only ever applied to Le(x3), so keep it there.
+        const float  leScale = (hop == 2) ? pushConst.rcLeScale : 1.0f;
+        const float3 le = next.material.emissive * leScale;
+        if (any(le > float3(0.0f))) {
+            outRes.radiance = beta * le;
+            outRes.pHat = luminancePT(outRes.radiance);
+            outRes.pSource = pdfProd;
+            outRes.weightSum = outRes.pHat > 0.0f ? outRes.pHat / outRes.pSource : 0.0f;
+            outRes.hitCount += 1u;
+            // rc* only describes "exactly one indirect vertex": segment 3 hit the light with x2 an
+            // ordinary surface.  Every other terminal shape (direct hit, deeper hit, miss, length
+            // limit) leaves rcFlags = 0 and rc* unwritten, so temporal can never read a second
+            // segment that does not exist.
+            if (hop == 2) {
+                outRes.rcOutDir = dir;
+                outRes.rcP2 = sample.pdf;
+                outRes.rcFlags = ReSTIR_PT_RcHasSecond | (3u << ReSTIR_PT_RcPathLenShift);
+                outRes.rcPos = cur.hitPos;
+                outRes.rcNormal = cur.hitNormal;
+                outRes.rcSuffixRad = le;
+                outRes.rcMatIdx = curMat;
+            }
+            break;
+        }
+        cur = next;
+        curMat = nextMatIdx;
+        incoming = dir;
     }
     reservoirCur[index] = outRes;
 }

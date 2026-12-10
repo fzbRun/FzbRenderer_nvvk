@@ -62,8 +62,12 @@ private:
 	// It has no consumer in M1-A (the candidate's own trace proves visibility), so both values are
 	// bit-identical today.
 	int visibility = 1;
-	// depth3 route A (RESTIR_PT_DEPTH3, default 1): 1 = sample the second segment in initial and merge
-	// its omega2 in temporal; 0 = depth2 only (the d2 arm of the d3-d2 difference gate).
+	// S0b: path length in SEGMENTS (camera -> x1 is segment 1), RESTIR_PT_MAX_PATH_LENGTH, default 3.
+	// The initial loop runs maxPathLength - 1 BSDF hops: 2 = old depth2, 3 = old depth3 (baseline).
+	// Clamped to [2, 8].  The legacy RESTIR_PT_DEPTH3 env still maps 0 -> 2 / 1 -> 3.
+	int maxPathLength = 3;
+	// depth3 route A (derived: maxPathLength >= 3): 1 = merge the second segment's omega2 in temporal;
+	// 0 = depth2 only.  temporal/spatial read this flag, so it must stay consistent with maxPathLength.
 	int depth3 = 1;
 	// Test-only negative control (RESTIR_PT_RC_LE_PCT, default 100): scales Le(x3) in percent.  105
 	// must turn the depth3 difference gate red (DEPTH3_CONTRACT §5.2).

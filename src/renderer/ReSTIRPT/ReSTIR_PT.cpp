@@ -69,8 +69,16 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// Reuse visibility switch: the ReSTIR_PT counterpart of GI2 <spatialVisibility value="0"/>.  No
 	// consumer in M1-A yet (see ReSTIR_PT.h), so 0 and 1 are bit-identical until depth3/M2 call it.
 	visibility = readEnvInt("RESTIR_PT_VISIBILITY", visibility) != 0 ? 1 : 0;
-	// depth3 route A: 1 = second segment + omega2 reuse (production), 0 = depth2 only (d2 arm of the gate).
-	depth3 = readEnvInt("RESTIR_PT_DEPTH3", depth3) != 0 ? 1 : 0;
+	// S0b: maxPathLength counts SEGMENTS (camera -> x1 is segment 1), so the initial loop runs
+	// maxPathLength - 1 BSDF hops.  2 = old depth2, 3 = old depth3 (baseline).  The legacy
+	// RESTIR_PT_DEPTH3 env still maps 0 -> 2 / 1 -> 3 so the old d2/d3 arms reproduce bit for bit.
+	{
+		const int legacyDepth3 = readEnvInt("RESTIR_PT_DEPTH3", -1);
+		if (legacyDepth3 >= 0)
+			maxPathLength = legacyDepth3 != 0 ? 3 : 2;
+		maxPathLength = std::clamp(readEnvInt("RESTIR_PT_MAX_PATH_LENGTH", maxPathLength), 2, 8);
+		depth3 = maxPathLength >= 3 ? 1 : 0;
+	}
 	// Test-only negative control for the depth3 difference gate: Le(x3) scaled by this percentage.
 	rcLeScale = float(std::clamp(readEnvInt("RESTIR_PT_RC_LE_PCT", 100), 0, 10000)) / 100.0f;
 	rcMode = std::clamp(readEnvInt("RESTIR_PT_RC_MODE", rcMode), 0, 2);
@@ -117,11 +125,12 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "(RESTIR_PT_FORCE_INVALID; test-only diagnostic, 1 = treat every temporal candidate as invalid), "
 	     "forceEmptySrc = %d (RESTIR_PT_FORCE_EMPTY_SRC; test-only diagnostic, 1 = treat every cross-pixel "
 	     "source reservoir as empty), visibility = %d (RESTIR_PT_VISIBILITY; 0 = skip visibleToSample on "
-	     "reused samples = GI2 negative-control equivalent), depth3 = %d (RESTIR_PT_DEPTH3; 0 = depth2 "
-	     "only), rcLeScale = %.3f (RESTIR_PT_RC_LE_PCT/100; test-only negative control), rcMode = %d "
+	     "reused samples = GI2 negative-control equivalent), maxPathLength = %d (RESTIR_PT_MAX_PATH_LENGTH, "
+	     "segments; hops = maxPathLength - 1), depth3 = %d (derived: maxPathLength >= 3), rcLeScale = %.3f "
+	     "(RESTIR_PT_RC_LE_PCT/100; test-only negative control), rcMode = %d "
 	     "(RESTIR_PT_RC_MODE; 0 = route B reconnect+J, 1 = route A direction reuse, 2 = resample omega2), "
 	     "rcJMode = %d (RESTIR_PT_RC_JMODE; 1 = J:=1, 2 = |cos|, 3 = -J; test-only negative controls)\n",
-	     reprojOffset, forceInvalid, forceEmptySrc, visibility, depth3, rcLeScale, rcMode, rcJMode);
+	     reprojOffset, forceInvalid, forceEmptySrc, visibility, maxPathLength, depth3, rcLeScale, rcMode, rcJMode);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -913,6 +922,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.forceEmptySrc    = forceEmptySrc;
 		pc.visibility       = visibility;
 		pc.depth3           = depth3;
+		pc.maxPathLength    = maxPathLength;
 		pc.rcLeScale        = rcLeScale;
 		pc.rcMode           = rcMode;
 		pc.rcJMode          = rcJMode;
@@ -924,12 +934,12 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
 			     "frameIndex = %d, maxFrameCount = %d, seedBase = %d, spp = %d, temporalReuse = %d, "
 			     "spatialNeighbors = %d, mCap = %d, reprojOffset = %d, forceInvalid = %d, "
-			     "forceEmptySrc = %d, visibility = %d, depth3 = %d, rcLeScale = %.3f, rcMode = %d, "
-			     "sceneInfoAddress = %p\n",
+			     "forceEmptySrc = %d, visibility = %d, depth3 = %d, maxPathLength = %d, rcLeScale = %.3f, "
+			     "rcMode = %d, sceneInfoAddress = %p\n",
 			     sizeof(pc), pc.mode, pc.screenWidth, pc.screenHeight, pc.frameIndex, pc.maxFrameCount,
 			     pc.seedBase, pc.spp, pc.temporalReuse, pc.spatialNeighbors, pc.mCap, pc.reprojOffset,
-			     pc.forceInvalid, pc.forceEmptySrc, pc.visibility, pc.depth3, pc.rcLeScale, pc.rcMode,
-			     (void*)pc.sceneInfoAddress);
+			     pc.forceInvalid, pc.forceEmptySrc, pc.visibility, pc.depth3, pc.maxPathLength, pc.rcLeScale,
+			     pc.rcMode, (void*)pc.sceneInfoAddress);
 
 		// M1-B self-check channel: the cumulative counters must start from 0.  The buffer is
 		// device-local (a mapped host buffer written by every temporal frame cost ~90 GB of PCIe
