@@ -82,7 +82,7 @@ NEE 字段（`rcCached` 及将来的 lightSample）**只占位不实现**。
 | 阶段 | 前置 | 判据 |
 |---|---|---|
 | **S0（本轮）采样器 + 变长路径、复用全关** | 边界内实现 `sampleBSDF_PT/sampleLobe_PT` + 每跳固定配额 | ① 插桩"每跳随机数消耗"是**单值分布**（replay 的机械前提）；② maxDepth=2 **逐字节** = 现 depth2；③ maxDepth=3 与现 depth3 **逐字节相同（或 ≤1%）**；④ maxDepth=8 无 NaN、无 firefly、方差随帧下降（**不设能量门**） |
-| S1 replay 复用（temporal 先） | S0 ①②③④ 全过 | **D3**：同 seed 从同一 origin 重放 ⇒ **逐位相同**路径（结构性，不依赖收敛） |
+| S1 replay 复用（temporal 先） | S0 ①②③④ 全过 | **D3**：**R1** 同 `(y1, initSeed, k)` 重放两次 ⇒ 逐位相同；**R2** 从 base 自己的 x1 重放 ⇒ 逐位复现 base path（PSS 的"单位元"检验）。注意：从别的 y1 重放**不会**得到 base path——只复制随机数，几何不同，方向自然不同。 |
 | S1 maxDepth=2 | S0 | **D1**：画面逐字节等于现 depth2（PNG SHA 相同） |
 | S2 replay 复用（spatial 接 replay） | S1 过 | **D2**：与现 depth3 逐字节相同（或 ≤1%），证明变长化没改语义 |
 | S3（并入 S0 的 ④） | S0 | **D4**：无 NaN、无 firefly（top 0.1% 像素 < 5% 能量）、方差随帧下降；**不设能量门** |

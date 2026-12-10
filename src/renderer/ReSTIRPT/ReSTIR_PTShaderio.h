@@ -18,6 +18,9 @@ NAMESPACE_SHADERIO_BEGIN()
 // M1-B: confidence cap of the temporal Talbot merge (same default as ReSTIR_GI2's <mCap> = 20).
 // c = min(M_prev, mCap); on a static self-pixel scene m_prev -> mCap/(1+mCap) = 20/21 once saturated.
 #define ReSTIR_PT_MCap 20
+// S1b: maximum path length in segments (S0b clamps maxPathLength to [2, 8]); replayPath_PT's fixed
+// vertex array is sized by it.
+#define ReSTIR_PT_MaxPathLength 8
 // depth3 (route A): pathFlags bits.  hasSecond = the sample is a 2-vertex path (x2 non-emissive, x3
 // emissive); pathLen is the reservoir path length in *vertices after the camera* (2 = direct, 3 =
 // indirect), the value dump col 19 (pathDepth) will report.
@@ -156,8 +159,11 @@ struct PTDebugPixel {
 	// ReSTIR_PT_SampleQuota (3) is too small for some (type, delta) pair: raise it and re-measure.
 	uint  rngOverflow;                       //160  hops where rngDrawCount could not resolve the count
 	uint  quotaOverflow;                     //164  hops where the read-back count exceeded the quota
-	uint  s0aPad0;                           //168  keep sizeof % 8 == 0
-	uint  s0aPad1;                           //172
+	// S1b-1 replay self-check (RESTIR_PT_REPLAY_CHECK; all 0 when the switch is off):
+	uint  replayMaxErrBits;                  //168  asuint(max |replay - base| over all vertices) of the save frame
+	uint  replayMismatch;                    //172  1 iff any vertex was invalid/mismatched or maxErr > 1e-6
+	uint  replayR1Mismatch;                  //176  1 iff the two same-parameter replays differ bitwise (R1)
+	uint  s1bPad;                            //180  keep sizeof % 8 == 0
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -196,7 +202,10 @@ struct ReSTIR_PTPushConstant {
 	                       //     enable flag (maxPathLength >= 3) so temporal/spatial read no new switch.
 	int spatialRadius;     // 88  M2: pixel radius of the neighbour offset table (1..127)
 	int spatialMis;        // 92  test-only: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) (control)
-};                         // 96 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
+	int replayCheck;       // 96  test-only (RESTIR_PT_REPLAY_CHECK, default 0): replay the base path from
+	                       //     its own x1 and compare vertex-by-vertex (S1b-1 self-check, no RNG change)
+	int pad7;              //100  explicit padding (sizeof % 8 == 0)
+};                         //104 B -- CHECK_STRUCT_ALIGNMENT is static_assert(sizeof % 8 == 0),
                            //        defined in src/common/Shader/nvvk/io_gltf.h:26
 CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 
@@ -223,7 +232,7 @@ static_assert(offsetof(PTReservoir, rngState) == 104, "PTReservoir.rngState");
 static_assert(offsetof(PTReservoir, matIdx) == 108, "PTReservoir.matIdx");
 static_assert(offsetof(PTReservoir, hitPos) == 112, "PTReservoir.hitPos");
 static_assert(offsetof(PTReservoir, hitCount) == 124, "PTReservoir.hitCount");
-static_assert(sizeof(PTDebugPixel) == 176, "PTDebugPixel sizeof changed");
+static_assert(sizeof(PTDebugPixel) == 184, "PTDebugPixel sizeof changed");
 static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
 static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");
 static_assert(offsetof(PTDebugPixel, mPrev) == 8, "PTDebugPixel.mPrev");
@@ -267,10 +276,12 @@ static_assert(offsetof(PTDebugPixel, rejAlpha) == 152, "PTDebugPixel.rejAlpha");
 static_assert(offsetof(PTDebugPixel, rejNoSuffix) == 156, "PTDebugPixel.rejNoSuffix");
 static_assert(offsetof(PTDebugPixel, rngOverflow) == 160, "PTDebugPixel.rngOverflow");
 static_assert(offsetof(PTDebugPixel, quotaOverflow) == 164, "PTDebugPixel.quotaOverflow");
-static_assert(offsetof(PTDebugPixel, s0aPad0) == 168, "PTDebugPixel.s0aPad0");
-static_assert(offsetof(PTDebugPixel, s0aPad1) == 172, "PTDebugPixel.s0aPad1");
+static_assert(offsetof(PTDebugPixel, replayMaxErrBits) == 168, "PTDebugPixel.replayMaxErrBits");
+static_assert(offsetof(PTDebugPixel, replayMismatch) == 172, "PTDebugPixel.replayMismatch");
+static_assert(offsetof(PTDebugPixel, replayR1Mismatch) == 176, "PTDebugPixel.replayR1Mismatch");
+static_assert(offsetof(PTDebugPixel, s1bPad) == 180, "PTDebugPixel.s1bPad");
 
-static_assert(sizeof(ReSTIR_PTPushConstant) == 96, "ReSTIR_PTPushConstant sizeof changed");
+static_assert(sizeof(ReSTIR_PTPushConstant) == 104, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenHeight) == 4, "ReSTIR_PTPushConstant.screenHeight");
 static_assert(offsetof(ReSTIR_PTPushConstant, frameIndex) == 8, "ReSTIR_PTPushConstant.frameIndex");
@@ -294,6 +305,8 @@ static_assert(offsetof(ReSTIR_PTPushConstant, allowCrossPixel) == 80, "ReSTIR_PT
 static_assert(offsetof(ReSTIR_PTPushConstant, maxPathLength) == 84, "ReSTIR_PTPushConstant.maxPathLength");
 static_assert(offsetof(ReSTIR_PTPushConstant, spatialRadius) == 88, "ReSTIR_PTPushConstant.spatialRadius");
 static_assert(offsetof(ReSTIR_PTPushConstant, spatialMis) == 92, "ReSTIR_PTPushConstant.spatialMis");
+static_assert(offsetof(ReSTIR_PTPushConstant, replayCheck) == 96, "ReSTIR_PTPushConstant.replayCheck");
+static_assert(offsetof(ReSTIR_PTPushConstant, pad7) == 100, "ReSTIR_PTPushConstant.pad7");
 // Vulkan guarantees at least 128 B of push constant; this renderer must stay below 256 B.
 static_assert(sizeof(ReSTIR_PTPushConstant) <= 256, "push constant exceeds 256 B");
 #endif

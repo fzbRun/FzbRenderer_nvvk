@@ -87,6 +87,9 @@ private:
 	// M2 spatial: neighbour offset table radius (px) and the test-only MIS-semantics switch.
 	int spatialRadius = 20;
 	int spatialMis = 0;
+	// S1b-1 test-only self-check (RESTIR_PT_REPLAY_CHECK, default 0): replay each pixel's canonical path
+	// from its own x1 and compare vertex-by-vertex.  Off must leave the image byte-identical.
+	int replayCheck = 0;
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.

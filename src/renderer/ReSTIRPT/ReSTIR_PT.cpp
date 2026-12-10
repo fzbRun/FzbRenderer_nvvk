@@ -98,6 +98,8 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// 2 = constant-weight control.  A "!= 0 ? 1 : 0" here silently collapsed 2 into 1 and made the
 	// two controls the same configuration (2026-12-09: that is why "two MIS gave one image").
 	spatialMis    = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis), 0, 6);
+	// S1b-1 test-only replay self-check (default 0).  Off keeps the production path byte-identical.
+	replayCheck = readEnvInt("RESTIR_PT_REPLAY_CHECK", replayCheck) != 0 ? 1 : 0;
 	frameCap         = std::max(frameCap, 1);
 	// The base accumulates while maxFrameCount > 1 and replaces the image every frame at 1, which
 	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.
@@ -642,6 +644,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t crossGuardFrames = 0;     // GUARD: cross-pixel temporal candidates discarded
 	uint64_t rejDmin = 0, rejCos = 0, rejJ = 0, rejVis = 0, rejAlpha = 0, rejNoSuffix = 0;
 	uint64_t rngOverflow = 0, quotaOverflow = 0;  // S0a (1): fixed-quota closed-loop failures
+	uint64_t replayMismatch = 0, replayR1Mismatch = 0;  // S1b-1 self-check: mismatched pixels
+	float    replayMaxErr = 0.0f;                       // S1b-1 self-check: max |replay - base|
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
 		const shaderio::PTDebugPixel& d = dbgPixels[i];
@@ -675,6 +679,14 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		rejVis += d.rejVis; rejAlpha += d.rejAlpha; rejNoSuffix += d.rejNoSuffix;
 		rngOverflow += d.rngOverflow;
 		quotaOverflow += d.quotaOverflow;
+		replayMismatch += d.replayMismatch != 0 ? 1u : 0u;
+		replayR1Mismatch += d.replayR1Mismatch != 0 ? 1u : 0u;
+		{
+			const uint32_t bits = d.replayMaxErrBits;
+			float          err  = 0.0f;
+			std::memcpy(&err, &bits, sizeof(float));
+			replayMaxErr = std::max(replayMaxErr, err);
+		}
 	}
 	const auto rate = [](uint64_t numerator, uint64_t denominator) {
 		return denominator != 0 ? double(numerator) / double(denominator) : 0.0;
@@ -718,6 +730,10 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	// mean the hop's consumption is no longer fixed, i.e. replay is silently broken.
 	LOGI("ReSTIR_PT: s0a quota fails: rngOverflow=%llu quotaOverflow=%llu (both must be 0)\n",
 	     (unsigned long long)rngOverflow, (unsigned long long)quotaOverflow);
+	// S1b-1 self-check: R2 (replay == base path) and R1 (two identical replays are bitwise equal).
+	// All zeros when RESTIR_PT_REPLAY_CHECK=0 (the fields are initialised to 0 at frame 0).
+	LOGI("ReSTIR_PT: s1b replay check: maxErr=%.6g mismatchedPixels=%llu r1MismatchPixels=%llu\n",
+	     replayMaxErr, (unsigned long long)replayMismatch, (unsigned long long)replayR1Mismatch);
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are
@@ -939,6 +955,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.allowCrossPixel  = allowCrossPixel;
 		pc.spatialRadius    = spatialRadius;
 		pc.spatialMis       = spatialMis;
+		pc.replayCheck      = replayCheck;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "

@@ -33,6 +33,9 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     if (pushConst.frameIndex == 0) {
         debugBuffer[index].rngOverflow   = 0u;
         debugBuffer[index].quotaOverflow = 0u;
+        debugBuffer[index].replayMaxErrBits = 0u;
+        debugBuffer[index].replayMismatch   = 0u;
+        debugBuffer[index].replayR1Mismatch = 0u;
     }
 
     // hitCount is a pixel-level cross-frame counter (dump only, never imaged); the temporal merge must
@@ -133,6 +136,18 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     float2 curBary = float2(0.0f);
     float3 incoming = primaryRay.Direction;
 
+    // S1b-1 self-check: the base vertex sequence, captured only when the test-only switch is on.
+    PTReplayVertex basePath[ReSTIR_PT_MaxPathLength];
+    for (int i = 0; i < ReSTIR_PT_MaxPathLength; ++i) {
+        basePath[i].pos = float3(0.0f);
+        basePath[i].normal = float3(0.0f);
+        basePath[i].valid = 0u;
+    }
+    basePath[0].pos = surface.hitPos;
+    basePath[0].normal = surface.hitNormal;
+    basePath[0].valid = 1u;
+    int baseCount = 0;
+
     for (int hop = 1; hop <= maxHops; ++hop) {
         CallablePayload sample = cur;
         sample.randomSeed = rng;
@@ -181,6 +196,12 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         float2 nextBary = float2(0.0f);
         if (!traceSurfacePTVertex(ray, next, nextMatIdx, nextInst, nextPrim, nextBary))
             break;  // miss: no environment / sky term
+        if (pushConst.replayCheck != 0 && hop < ReSTIR_PT_MaxPathLength) {
+            basePath[hop].pos = next.hitPos;
+            basePath[hop].normal = next.hitNormal;
+            basePath[hop].valid = 1u;
+            baseCount = hop;
+        }
         // rcLeScale is the depth3 negative control and only ever applied to Le(x3), so keep it there.
         const float  leScale = (hop == 2) ? pushConst.rcLeScale : 1.0f;
         const float3 le = next.material.emissive * leScale;
@@ -214,6 +235,37 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         curPrim = nextPrim;
         curBary = nextBary;
         incoming = dir;
+    }
+
+    // S1b-1 self-check (test-only): replay from the base path's OWN receiver x1 with its own root seed.
+    // R2 = the replayed vertex sequence must equal the base one; R1 = two identical replays must be
+    // bitwise identical.  Both are reported through the debug channel and summed by the host.
+    if (pushConst.replayCheck != 0) {
+        const PTReplayPath r1 = replayPath_PT(surface, outRes.initRandomSeed, pushConst.maxPathLength);
+        const PTReplayPath r2 = replayPath_PT(surface, outRes.initRandomSeed, pushConst.maxPathLength);
+        float maxErr = 0.0f;
+        uint  mismatch = 0u;
+        uint  r1Mismatch = 0u;
+        for (int i = 0; i < ReSTIR_PT_MaxPathLength; ++i) {
+            // R1: bitwise equality of the two replays.
+            if (r1.v[i].valid != r2.v[i].valid || any(asuint(r1.v[i].pos) != asuint(r2.v[i].pos))
+                || any(asuint(r1.v[i].normal) != asuint(r2.v[i].normal)))
+                r1Mismatch = 1u;
+            // R2: vertex-by-vertex against the base path.
+            if (i <= baseCount) {
+                if (r1.v[i].valid == 0u || basePath[i].valid == 0u) {
+                    mismatch = 1u;
+                } else {
+                    maxErr = max(maxErr, length(r1.v[i].pos - basePath[i].pos));
+                    maxErr = max(maxErr, length(r1.v[i].normal - basePath[i].normal));
+                }
+            }
+        }
+        if (maxErr > 1e-6f)
+            mismatch = 1u;
+        debugBuffer[index].replayMaxErrBits = asuint(maxErr);
+        debugBuffer[index].replayMismatch   = mismatch;
+        debugBuffer[index].replayR1Mismatch = r1Mismatch;
     }
     reservoirCur[index] = outRes;
 }

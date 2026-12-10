@@ -250,3 +250,86 @@ uint sampleBSDF_PT(inout CallablePayload payload) {
         rand(payload.randomSeed);  // pad to the fixed quota
     return used;
 }
+
+// ---- S1b-1: PSS path replay (helper only; no production pass calls it yet) ----------------------
+// Replays the pure-BSDF path from a receiver vertex.  `y1` carries the vertex state the sampler needs
+// (material / hitPos / hitNormal / TBN / outgoing), `initSeed` is the post-jitter RNG state initial
+// stores in PTReservoir.initRandomSeed, and `maxPathLength` is the segment count (hops = k - 1).
+// Per hop it consumes exactly the same 1 (lobe) + 3 (BSDF) draws as initialMain and traces with the
+// same origin epsilon, so replaying from the base path's own x1 with its own seed reproduces the base
+// path bit for bit (R2).  Radiance / f are NOT evaluated here: the helper only produces the vertex
+// sequence that S1b-2 will compare / reuse.  rcLeScale is not modelled (it is a test-only negative
+// control for the suffix radiance, not for the vertex sequence).
+struct PTReplayVertex {
+    float3 pos;
+    float3 normal;
+    uint   valid;   // 1 = a real vertex was reached
+};
+
+struct PTReplayPath {
+    PTReplayVertex v[ReSTIR_PT_MaxPathLength];  // v[0] = y1, v[i] = the vertex after hop i
+    int            count;                       // highest vertex index reached (0 = only y1)
+};
+
+PTReplayPath replayPath_PT(CallablePayload y1, uint initSeed, int maxPathLength) {
+    PTReplayPath path;
+    for (int i = 0; i < ReSTIR_PT_MaxPathLength; ++i) {
+        path.v[i].pos = float3(0.0f);
+        path.v[i].normal = float3(0.0f);
+        path.v[i].valid = 0u;
+    }
+    path.count = 0;
+    path.v[0].pos = y1.hitPos;
+    path.v[0].normal = y1.hitNormal;
+    path.v[0].valid = 1u;
+
+    const int maxHops = max(maxPathLength - 1, 1);
+    uint rng = initSeed;  // initial's post-jitter state: the first hop's stream position
+    CallablePayload cur = y1;
+    cur.bsdf = float3(0.0f);
+    cur.pdf = 0.0f;
+    cur.incidence = float3(0.0f);
+    float3 incoming = -y1.outgoing;
+
+    for (int hop = 1; hop <= maxHops; ++hop) {
+        // Same per-hop rules as initialMain: sample the BSDF at cur, trace cur -> next.
+        CallablePayload sample = cur;
+        sample.randomSeed = rng;
+        sample.outgoing = -incoming;
+        sample.isExt = true;
+        sampleLobe_PT(sample);
+        sampleBSDF_PT(sample);
+        rng = sample.randomSeed;
+        const float3 dir = normalize(sample.incidence);
+        if (!(sample.pdf > 0.0f) || any(isnan(dir)) || any(isinf(dir)))
+            break;
+
+        RayDesc ray;
+        ray.Origin = cur.hitPos + 0.001f * dir;
+        ray.Direction = dir;
+        ray.TMin = 0.001f;
+        ray.TMax = INFINITE;
+
+        CallablePayload next;
+        next.randomSeed = rng;
+        next.outgoing = -dir;
+        next.isExt = true;
+        next.bsdf = float3(0.0f);
+        next.pdf = 0.0f;
+        next.incidence = float3(0.0f);
+        int nextMatIdx = -1;
+        if (!traceSurfacePT(ray, next, nextMatIdx))
+            break;
+        if (hop < ReSTIR_PT_MaxPathLength) {
+            path.v[hop].pos = next.hitPos;
+            path.v[hop].normal = next.hitNormal;
+            path.v[hop].valid = 1u;
+            path.count = hop;
+        }
+        if (any(next.material.emissive > float3(0.0f)))
+            break;  // light vertex terminates the pure-BSDF path
+        cur = next;
+        incoming = dir;
+    }
+    return path;
+}
