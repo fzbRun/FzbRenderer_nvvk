@@ -87,10 +87,11 @@
 // ratio is off by 18-107% and must not be used.  x1_base = previous.hitPos (each pixel writes its own x1
 // into hitPos every frame, so the source reservoir carries the receiver that generated the suffix).
 bool depth3RouteB(PTReservoir previous, CallablePayload surface, inout PTDebugPixel dbg,
-                  out float3 fOut, out float pHatOut, out float jOut) {
+                  out float3 fOut, out float pHatOut, out float jOut, out bool needsReplay) {
     fOut = float3(0.0f);
     pHatOut = 0.0f;
     jOut = 0.0f;
+    needsReplay = false;
 
     const float3 y1 = surface.hitPos;
     const float3 x1b = previous.hitPos;
@@ -107,18 +108,25 @@ bool depth3RouteB(PTReservoir previous, CallablePayload surface, inout PTDebugPi
         dbg.reprojFailDegenerateFrames += 1u;  // degenerate distance (failDist)
         return false;
     }
+    const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[rcMat];
+    // d_min / delta-lobe guard (paper 5.3): the shift is undefined there, so S1b-2 defers to the replay
+    // fallback (counted as failReplay at the call site) instead of dropping the candidate.
+    if (min(dCur2, dBase2) < ReSTIR_PT_DMin * ReSTIR_PT_DMin || isDeltaMaterial(surface.material)
+        || isDeltaMaterial(mat2)) {
+        dbg.rejDmin += 1u;
+        needsReplay = true;
+        return false;
+    }
     const float3 wy = toCur * rsqrt(dCur2);      // y1 -> x2
     const float3 wb = toBase * rsqrt(dBase2);    // x1_base -> x2
     const float cos1 = dot(surface.hitNormal, wy);
-    const float cos2y = dot(n2, -wy);
-    const float cos2x = dot(n2, -wb);
+    float cos2y, cos2x;
+    float J = eq52Jacobian(y1, x1b, x2, n2, cos2y, cos2x);  // Eq 52, shared with the spatial pass
     const float cos2Out = dot(n2, previous.rcWi);
     if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
         dbg.failBacksideFrames += 1u;
         return false;
     }
-
-    float J = cos2y * dBase2 / (cos2x * dCur2);
     if (pushConst.rcJMode == 1) {
         J = 1.0f;  // negative control 1: pretend the shift is the identity
     }
@@ -145,7 +153,6 @@ bool depth3RouteB(PTReservoir previous, CallablePayload surface, inout PTDebugPi
     float3 t2, b2;
     orthonormalBasis(n2, t2, b2);
     const float3x3 tbn2 = float3x3(t2, b2, n2);
-    const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[rcMat];
     const float3 bsdf1 = getBSDF(surface.material, wy, surface.hitNormal, surface.outgoing, surface.TBN, true);
     const float3 bsdf2 = getBSDF(mat2, previous.rcWi, n2, -wy, tbn2, true);
     dbg.suffixHitFrames += 1u;
@@ -315,6 +322,8 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 bool candidateIsDepth3 = false;  // the accepted candidate is a 2-vertex (indirect) path
                 float rcDensityScale = 1.0f;     // E2 only: p2_old/p2_new for the carried estimate
                 float rcJ = 0.0f;                // route B: the accepted candidate's Jacobian
+                bool  usedReplay = false;        // S1b-2 (a): candidate came from the replay fallback
+                float replayPdf = 1.0f;
                 float3 fPrev = float3(0.0f);
                 if (candidateValid) {
                     dbg.attemptSave = 1u;
@@ -347,11 +356,29 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                             dbg.suffixAttemptFrames += 1u;
                             if (pushConst.rcMode == 1) {
                                 float jv = 0.0f;
-                                if (depth3RouteB(previous, surface, dbg, fPrev, pHatCurPrev, jv)) {
+                                bool needsReplay = false;
+                                if (depth3RouteB(previous, surface, dbg, fPrev, pHatCurPrev, jv, needsReplay)) {
                                     candidateHit = true;
                                     candidateIsDepth3 = true;
                                     rcJ = jv;
                                     dbg.jSaveBits = asuint(jv);
+                                }
+                                else if (needsReplay) {
+                                    // S1b-2 (a): d_min / delta lobe => the shift is undefined, so replay
+                                    // the path from the current receiver with the stored root seed.  This is
+                                    // the PSS fallback branch; its MIS is the conservative one (see contract).
+                                    dbg.failReplay += 1u;
+                                    const PTReplayPath rp =
+                                        replayPath_PT(surface, previous.initRandomSeed, pushConst.maxPathLength);
+                                    if (rp.pSource > 0.0f && any(rp.radiance > float3(0.0f))) {
+                                        fPrev = rp.radiance;
+                                        pHatCurPrev = luminancePT(fPrev);
+                                        candidateHit = pHatCurPrev > 0.0f;
+                                        candidateIsDepth3 = false;  // skeleton: no suffix carried by replay
+                                        rcJ = 1.0f;
+                                        replayPdf = rp.pSource;
+                                        usedReplay = true;
+                                    }
                                 }
                             }
                             else {
@@ -491,7 +518,10 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 if (candidateHit) {
                     candidateSample.radiance = fPrev;
                     candidateSample.pHat = pHatCurPrev;
-                    if (candidateIsDepth3 && pushConst.rcMode == 1 && rcJ > 0.0f) {
+                    if (usedReplay) {
+                        candidateSample.pSource = replayPdf;
+                    }
+                    else if (candidateIsDepth3 && pushConst.rcMode == 1 && rcJ > 0.0f) {
                         // route B demarginalisation: the generating density expressed at the new receiver
                         // is p_source/J, and it must travel with the sample (J appears exactly twice,
                         // multiplied in w_prev and divided here).

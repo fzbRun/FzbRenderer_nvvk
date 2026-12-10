@@ -269,7 +269,30 @@ struct PTReplayVertex {
 struct PTReplayPath {
     PTReplayVertex v[ReSTIR_PT_MaxPathLength];  // v[0] = y1, v[i] = the vertex after hop i
     int            count;                       // highest vertex index reached (0 = only y1)
+    float3         radiance;                    // beta * Le of the path (0 when it did not end on a light)
+    float          pSource;                     // product of the sampled pdfs (solid angle)
 };
+
+// Eq 52 (paper): J of the k=2 reconnection = cos2y * |x2-x1_base|^2 / (cos2x * |x2-y1|^2), with both
+// cosines SIGNED.  Shared by the temporal and spatial passes (one copy, not two).  Returns 0 and sets
+// the cosines to 0 when the two segments are degenerate.
+float eq52Jacobian(float3 y1, float3 x1b, float3 x2, float3 n2, out float cos2y, out float cos2x) {
+    const float3 toCur = x2 - y1;
+    const float3 toBase = x2 - x1b;
+    const float dCur2 = dot(toCur, toCur);
+    const float dBase2 = dot(toBase, toBase);
+    cos2y = 0.0f;
+    cos2x = 0.0f;
+    if (!(dCur2 > 1e-8f) || !(dBase2 > 1e-8f)) return 0.0f;
+    cos2y = dot(n2, -(toCur * rsqrt(dCur2)));
+    cos2x = dot(n2, -(toBase * rsqrt(dBase2)));
+    return cos2y * dBase2 / (cos2x * dCur2);
+}
+
+// PSS: a reconnection across a delta lobe is undefined (no neighbourhood in solid angle).
+bool isDeltaMaterial(BSDFMaterial m) {
+    return m.type == MaterialType::Conductor || m.type == MaterialType::Dielectric;
+}
 
 PTReplayPath replayPath_PT(CallablePayload y1, uint initSeed, int maxPathLength) {
     PTReplayPath path;
@@ -279,6 +302,8 @@ PTReplayPath replayPath_PT(CallablePayload y1, uint initSeed, int maxPathLength)
         path.v[i].valid = 0u;
     }
     path.count = 0;
+    path.radiance = float3(0.0f);
+    path.pSource = 0.0f;
     path.v[0].pos = y1.hitPos;
     path.v[0].normal = y1.hitNormal;
     path.v[0].valid = 1u;
@@ -290,6 +315,8 @@ PTReplayPath replayPath_PT(CallablePayload y1, uint initSeed, int maxPathLength)
     cur.pdf = 0.0f;
     cur.incidence = float3(0.0f);
     float3 incoming = -y1.outgoing;
+    float3 beta = float3(1.0f);
+    float  pdfProd = 1.0f;
 
     for (int hop = 1; hop <= maxHops; ++hop) {
         // Same per-hop rules as initialMain: sample the BSDF at cur, trace cur -> next.
@@ -303,6 +330,10 @@ PTReplayPath replayPath_PT(CallablePayload y1, uint initSeed, int maxPathLength)
         const float3 dir = normalize(sample.incidence);
         if (!(sample.pdf > 0.0f) || any(isnan(dir)) || any(isinf(dir)))
             break;
+        pdfProd *= sample.pdf;
+        const float3 f = (hop == 1) ? sample.bsdf
+                                    : getBSDF(cur.material, dir, cur.hitNormal, -incoming, cur.TBN, true);
+        beta = beta * f * abs(dot(cur.hitNormal, dir));
 
         RayDesc ray;
         ray.Origin = cur.hitPos + 0.001f * dir;
@@ -326,8 +357,11 @@ PTReplayPath replayPath_PT(CallablePayload y1, uint initSeed, int maxPathLength)
             path.v[hop].valid = 1u;
             path.count = hop;
         }
-        if (any(next.material.emissive > float3(0.0f)))
+        if (any(next.material.emissive > float3(0.0f))) {
+            path.radiance = beta * next.material.emissive;
+            path.pSource = pdfProd;
             break;  // light vertex terminates the pure-BSDF path
+        }
         cur = next;
         incoming = dir;
     }

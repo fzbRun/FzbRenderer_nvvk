@@ -130,7 +130,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "reused samples = GI2 negative-control equivalent), maxPathLength = %d (RESTIR_PT_MAX_PATH_LENGTH, "
 	     "segments; hops = maxPathLength - 1), depth3 = %d (derived: maxPathLength >= 3), rcLeScale = %.3f "
 	     "(RESTIR_PT_RC_LE_PCT/100; test-only negative control), rcMode = %d "
-	     "(RESTIR_PT_RC_MODE; 0 = route B reconnect+J, 1 = route A direction reuse, 2 = resample omega2), "
+	     "(RESTIR_PT_RC_MODE; 1 = k=2 reconnection (default), 0 = direction-carry control, 2 = resample omega2), "
 	     "rcJMode = %d (RESTIR_PT_RC_JMODE; 1 = J:=1, 2 = |cos|, 3 = -J; test-only negative controls)\n",
 	     reprojOffset, forceInvalid, forceEmptySrc, visibility, maxPathLength, depth3, rcLeScale, rcMode, rcJMode);
 }
@@ -645,6 +645,7 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t rejDmin = 0, rejCos = 0, rejJ = 0, rejVis = 0, rejAlpha = 0, rejNoSuffix = 0;
 	uint64_t rngOverflow = 0, quotaOverflow = 0;  // S0a (1): fixed-quota closed-loop failures
 	uint64_t replayMismatch = 0, replayR1Mismatch = 0;  // S1b-1 self-check: mismatched pixels
+	uint64_t failReplay = 0;                           // S1b-2: reconnection deferred to replay
 	float    replayMaxErr = 0.0f;                       // S1b-1 self-check: max |replay - base|
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
@@ -681,6 +682,7 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		quotaOverflow += d.quotaOverflow;
 		replayMismatch += d.replayMismatch != 0 ? 1u : 0u;
 		replayR1Mismatch += d.replayR1Mismatch != 0 ? 1u : 0u;
+		failReplay += d.failReplay;
 		{
 			const uint32_t bits = d.replayMaxErrBits;
 			float          err  = 0.0f;
@@ -734,6 +736,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	// All zeros when RESTIR_PT_REPLAY_CHECK=0 (the fields are initialised to 0 at frame 0).
 	LOGI("ReSTIR_PT: s1b replay check: maxErr=%.6g mismatchedPixels=%llu r1MismatchPixels=%llu\n",
 	     replayMaxErr, (unsigned long long)replayMismatch, (unsigned long long)replayR1Mismatch);
+	// S1b-2: how often the k=2 reconnection was deferred to the replay fallback (d_min / delta lobe).
+	LOGI("ReSTIR_PT: s1b reconnection: failReplay=%llu\n", (unsigned long long)failReplay);
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are

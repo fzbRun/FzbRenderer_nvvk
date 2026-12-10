@@ -163,7 +163,7 @@ struct PTDebugPixel {
 	uint  replayMaxErrBits;                  //168  asuint(max |replay - base| over all vertices) of the save frame
 	uint  replayMismatch;                    //172  1 iff any vertex was invalid/mismatched or maxErr > 1e-6
 	uint  replayR1Mismatch;                  //176  1 iff the two same-parameter replays differ bitwise (R1)
-	uint  s1bPad;                            //180  keep sizeof % 8 == 0
+	uint  failReplay;                        //180  S1b-2: reconnection deferred to replay (d_min / delta lobe)
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -279,7 +279,7 @@ static_assert(offsetof(PTDebugPixel, quotaOverflow) == 164, "PTDebugPixel.quotaO
 static_assert(offsetof(PTDebugPixel, replayMaxErrBits) == 168, "PTDebugPixel.replayMaxErrBits");
 static_assert(offsetof(PTDebugPixel, replayMismatch) == 172, "PTDebugPixel.replayMismatch");
 static_assert(offsetof(PTDebugPixel, replayR1Mismatch) == 176, "PTDebugPixel.replayR1Mismatch");
-static_assert(offsetof(PTDebugPixel, s1bPad) == 180, "PTDebugPixel.s1bPad");
+static_assert(offsetof(PTDebugPixel, failReplay) == 180, "PTDebugPixel.failReplay");
 
 static_assert(sizeof(ReSTIR_PTPushConstant) == 104, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");

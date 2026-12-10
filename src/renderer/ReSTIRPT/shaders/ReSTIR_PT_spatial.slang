@@ -126,8 +126,8 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float3 wy = toCur * rsqrt(dCur2);
         const float3 wb = toBase * rsqrt(dBase2);
         const float cos1 = dot(surface.hitNormal, wy);
-        const float cos2y = dot(n2, -wy);
-        const float cos2x = dot(n2, -wb);
+        float cos2y, cos2x;
+        const float J = eq52Jacobian(y1, x1b, x2, n2, cos2y, cos2x);  // Eq 52, shared with temporal
         const float cos2Out = dot(n2, nb.rcWi);
         if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
             dbg.jRejectFrames += 1u;
@@ -142,8 +142,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             ++rejected;
             continue;
         }
-        // J = cos2y*|x2-x1_base|^2 / (cos2x*|x2-y1|^2)  (source distance on top; FD-validated to 1e-8)
-        const float J = cos2y * dBase2 / (cos2x * dCur2);
+        // J comes from the shared eq52Jacobian (source distance on top; FD-validated to 1e-8).
         if (!(J > 0.0f) || !isfinite(J) || J < ReSTIR_PT_JMin || J > ReSTIR_PT_JMax) {
             dbg.jRejectFrames += 1u;
             dbg.rejJ += 1u;
