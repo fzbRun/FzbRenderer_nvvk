@@ -95,15 +95,21 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         // receiver y1; the shift Jacobian J converts the source density to ours.  This replaces the
         // direction-carry version (which multiplied f by a neighbour-half-space density and came out
         // +40% on the analytic fixture -- frozen as a control arm in git commit c3a9da1).
-        if ((nb.rcFlags & ReSTIR_PT_RcHasSecond) == 0u || !(nb.pHat > 0.0f) || !(nb.pSource > 0.0f)) {
+        if ((nb.pathFlags & ReSTIR_PT_RcHasSecond) == 0u || !(nb.pHat > 0.0f) || !(nb.pSource > 0.0f)) {
             dbg.rejNoSuffix += 1u;
             ++rejected;
             continue;
         }
         const float3 y1 = surface.hitPos;
         const float3 x1b = nb.hitPos;   // the receiver that generated the suffix = its base point
-        const float3 x2 = nb.rcPos;
-        const float3 n2 = nb.rcNormal;
+        // S1a: x2/n2/mat come from the stored (instance, primitive, bary) instead of stored floats.
+        float3 x2, n2;
+        int rcMat = -1;
+        if (!reconnectionVertex(nb, x2, n2, rcMat)) {
+            dbg.rejNoSuffix += 1u;
+            ++rejected;
+            continue;
+        }
         const float3 toCur = x2 - y1;
         const float3 toBase = x2 - x1b;
         const float dCur2 = dot(toCur, toCur);
@@ -122,7 +128,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float cos1 = dot(surface.hitNormal, wy);
         const float cos2y = dot(n2, -wy);
         const float cos2x = dot(n2, -wb);
-        const float cos2Out = dot(n2, nb.rcOutDir);
+        const float cos2Out = dot(n2, nb.rcWi);
         if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
             dbg.jRejectFrames += 1u;
             dbg.rejCos += 1u;
@@ -130,7 +136,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             continue;
         }
         // alpha_min: the bend at x2 must stay below 60 deg (cos >= 0.5), else the reconnection is grazing.
-        if (dot(-wy, nb.rcOutDir) > 1.0f || dot(-wy, nb.rcOutDir) < ReSTIR_PT_AlphaMinCos) {
+        if (dot(-wy, nb.rcWi) > 1.0f || dot(-wy, nb.rcWi) < ReSTIR_PT_AlphaMinCos) {
             dbg.jRejectFrames += 1u;
             dbg.rejAlpha += 1u;
             ++rejected;
@@ -153,10 +159,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         float3 t2, b2;
         orthonormalBasis(n2, t2, b2);
         const float3x3 tbn2 = float3x3(t2, b2, n2);
-        const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[nb.rcMatIdx];
+        const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[rcMat];
         const float3 bsdf1 = getBSDF(surface.material, wy, surface.hitNormal, surface.outgoing, surface.TBN, true);
-        const float3 bsdf2 = getBSDF(mat2, nb.rcOutDir, n2, -wy, tbn2, true);
-        const float3 f = bsdf1 * cos1 * bsdf2 * cos2Out * nb.rcSuffixRad;  // J goes into the weight
+        const float3 bsdf2 = getBSDF(mat2, nb.rcWi, n2, -wy, tbn2, true);
+        const float3 f = bsdf1 * cos1 * bsdf2 * cos2Out * nb.rcRadiance;  // J goes into the weight
         const float pHat = luminancePT(f);
         if (!(pHat > 0.0f)) {
             ++rejected;
@@ -170,7 +176,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         cand[accepted] = nb;
         cand[accepted].radiance = f;
         cand[accepted].pHat = pHat;
-        cand[accepted].omega = nb.rcOutDir;
+        cand[accepted].omega = nb.rcWi;
         candPhat[accepted] = pHat;
         candJ[accepted] = (pushConst.spatialMis == 5) ? 1.0f : J;  // C arm: force J = 1
         ++accepted;
@@ -198,9 +204,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     // APPROXIMATION (documented): the neighbour receiver's normal/material are not in the reservoir, so
     // its BSDF is evaluated with OUR receiver's material/TBN -- exact on a planar fixture, TODO store them.
     float pullSum = float(k - accepted);   // rejected slots: term = 1 each
-    if ((canonical.rcFlags & ReSTIR_PT_RcHasSecond) != 0u) {
-        const float3 x2c = canonical.rcPos;
-        const float3 n2c = canonical.rcNormal;
+    float3 x2c, n2c;
+    int matCIdx = -1;
+    if ((canonical.pathFlags & ReSTIR_PT_RcHasSecond) != 0u
+        && reconnectionVertex(canonical, x2c, n2c, matCIdx)) {
         for (int i = 0; i < accepted; ++i) {
             const float3 nbPos = cand[i].hitPos;
             const float3 toC = x2c - surface.hitPos;
@@ -213,7 +220,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
                 const float3 wb = toB * rsqrt(dB2);
                 const float cT = dot(n2c, -wy);
                 const float cB = dot(n2c, -wb);
-                const float cOutC = dot(n2c, canonical.rcOutDir);
+                const float cOutC = dot(n2c, canonical.rcWi);
                 const bool visOk = (pushConst.visibility == 0) || visibleToSample(nbPos, x2c);
                 if (cT > 0.0f && cB > 0.0f && cOutC > 0.0f && visOk) {
                     const float3 dirPre = wb;
@@ -221,13 +228,13 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
                     if (cos1Pre > 0.0f) {
                         float3 t2c, b2c;
                         orthonormalBasis(n2c, t2c, b2c);
-                        const BSDFMaterial matC = pushConst.sceneInfoAddress[0].materials[canonical.rcMatIdx];
+                        const BSDFMaterial matC = pushConst.sceneInfoAddress[0].materials[matCIdx];
                         const float3 bsdf1Pre = getBSDF(surface.material, dirPre, surface.hitNormal,
                                                         -dirPre, surface.TBN, true);
-                        const float3 bsdf2Pre = getBSDF(matC, canonical.rcOutDir, n2c, -dirPre,
+                        const float3 bsdf2Pre = getBSDF(matC, canonical.rcWi, n2c, -dirPre,
                                                         float3x3(t2c, b2c, n2c), true);
                         const float phatPre = luminancePT(bsdf1Pre * cos1Pre * bsdf2Pre * cOutC
-                                                          * canonical.rcSuffixRad);
+                                                          * canonical.rcRadiance);
                         const float Jp = cT * dB2 / (cB * dC2);
                         if (Jp > 0.0f && isfinite(Jp)) {
                             const float pull = phatPre / Jp;
@@ -288,7 +295,14 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         outRes.radiance = float3(0.0f);
         outRes.omega = float3(0.0f);
         outRes.pSource = 0.0f;
-        outRes.rcFlags = 0u;
+        outRes.pathFlags = 0u;
+        outRes.rcWi = float3(0.0f);
+        outRes.rcRadiance = float3(0.0f);
+        outRes.rcSeed = 0u;
+        outRes.rcInstanceID = 0xFFFFFFFFu;
+        outRes.rcPrimIndex = 0xFFFFFFFFu;
+        outRes.rcBary = float2(0.0f);
+        outRes.rcCached = float3(0.0f);
     }
     dbg.rSave = uint(rejected);
     debugBuffer[index] = dbg;

@@ -48,17 +48,17 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     outRes.pSource = 0.0f;
     outRes.matIdx = -1;
     outRes.hitPos = float3(0.0f);
-    outRes.pad = 0.0f;
     outRes.omega = float3(0.0f);
-    outRes.pad2 = 0.0f;
-    outRes.rcOutDir = float3(0.0f);
-    outRes.rcP2 = 0.0f;
-    outRes.rcFlags = 0u;
-    outRes.pad3 = 0.0f;
-    outRes.rcPos = float3(0.0f);
-    outRes.rcNormal = float3(0.0f);
-    outRes.rcSuffixRad = float3(0.0f);
-    outRes.rcMatIdx = -1;
+    // S1a replay schema: only the "segment 3 hit the light" branch below writes the rc* block.
+    outRes.pathFlags = 0u;
+    outRes.initRandomSeed = 0u;
+    outRes.rcSeed = 0u;
+    outRes.rcInstanceID = 0xFFFFFFFFu;
+    outRes.rcPrimIndex = 0xFFFFFFFFu;
+    outRes.rcBary = float2(0.0f);
+    outRes.rcWi = float3(0.0f);
+    outRes.rcRadiance = float3(0.0f);
+    outRes.rcCached = float3(0.0f);
 
     // Same seed / jitter rule as the base path tracer raygen.  M1-B static control: when temporal
     // reuse is on, the jitter is pinned to the pixel centre so x1 stays fixed across frames (the
@@ -69,6 +69,7 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     float2 subpixelJitter = (pushConst.frameIndex == 0 || pushConst.temporalReuse != 0) ? float2(0.5f, 0.5f)
                                                                                       : float2(r1, r2);
     outRes.rngState = seed;
+    outRes.initRandomSeed = seed;  // S1a: the path root the replay restarts from
 
     const float2 launchSize = float2(pushConst.screenWidth, pushConst.screenHeight);
     const float2 pixelCenter = float2(threadIndex) + subpixelJitter;
@@ -127,7 +128,9 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     cur.bsdf = float3(0.0f);
     cur.pdf = 0.0f;
     cur.incidence = float3(0.0f);
-    int curMat = x1MatIdx;
+    uint curInst = 0xFFFFFFFFu;
+    uint curPrim = 0xFFFFFFFFu;
+    float2 curBary = float2(0.0f);
     float3 incoming = primaryRay.Direction;
 
     for (int hop = 1; hop <= maxHops; ++hop) {
@@ -173,7 +176,10 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         next.pdf = 0.0f;
         next.incidence = float3(0.0f);
         int nextMatIdx = -1;
-        if (!traceSurfacePT(ray, next, nextMatIdx))
+        uint nextInst = 0xFFFFFFFFu;
+        uint nextPrim = 0xFFFFFFFFu;
+        float2 nextBary = float2(0.0f);
+        if (!traceSurfacePTVertex(ray, next, nextMatIdx, nextInst, nextPrim, nextBary))
             break;  // miss: no environment / sky term
         // rcLeScale is the depth3 negative control and only ever applied to Le(x3), so keep it there.
         const float  leScale = (hop == 2) ? pushConst.rcLeScale : 1.0f;
@@ -186,21 +192,27 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
             outRes.hitCount += 1u;
             // rc* only describes "exactly one indirect vertex": segment 3 hit the light with x2 an
             // ordinary surface.  Every other terminal shape (direct hit, deeper hit, miss, length
-            // limit) leaves rcFlags = 0 and rc* unwritten, so temporal can never read a second
+            // limit) leaves pathFlags = 0 and rc* unwritten, so temporal can never read a second
             // segment that does not exist.
             if (hop == 2) {
-                outRes.rcOutDir = dir;
-                outRes.rcP2 = sample.pdf;
-                outRes.rcFlags = ReSTIR_PT_RcHasSecond | (3u << ReSTIR_PT_RcPathLenShift);
-                outRes.rcPos = cur.hitPos;
-                outRes.rcNormal = cur.hitNormal;
-                outRes.rcSuffixRad = le;
-                outRes.rcMatIdx = curMat;
+                // The only shape that writes the rc* block: exactly one indirect vertex (segment 3 hit
+                // the light with x2 an ordinary surface).  rcSeed is the RNG state at x2, i.e. the root
+                // the suffix replay will restart from; rcWi is the sampled suffix direction.
+                outRes.pathFlags = ReSTIR_PT_RcHasSecond | (0u << ReSTIR_PT_RcTechShift)
+                                   | (3u << ReSTIR_PT_RcPathLenShift) | (2u << ReSTIR_PT_RcIdShift);
+                outRes.rcInstanceID = curInst;
+                outRes.rcPrimIndex = curPrim;
+                outRes.rcBary = curBary;
+                outRes.rcWi = dir;
+                outRes.rcRadiance = le;
+                outRes.rcSeed = outRes.rngState;
             }
             break;
         }
         cur = next;
-        curMat = nextMatIdx;
+        curInst = nextInst;
+        curPrim = nextPrim;
+        curBary = nextBary;
         incoming = dir;
     }
     reservoirCur[index] = outRes;

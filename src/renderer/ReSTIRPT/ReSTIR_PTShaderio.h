@@ -18,11 +18,18 @@ NAMESPACE_SHADERIO_BEGIN()
 // M1-B: confidence cap of the temporal Talbot merge (same default as ReSTIR_GI2's <mCap> = 20).
 // c = min(M_prev, mCap); on a static self-pixel scene m_prev -> mCap/(1+mCap) = 20/21 once saturated.
 #define ReSTIR_PT_MCap 20
-// depth3 (route A): rcFlags bits.  hasSecond = the sample is a 2-vertex path (x2 non-emissive, x3
+// depth3 (route A): pathFlags bits.  hasSecond = the sample is a 2-vertex path (x2 non-emissive, x3
 // emissive); pathLen is the reservoir path length in *vertices after the camera* (2 = direct, 3 =
 // indirect), the value dump col 19 (pathDepth) will report.
 #define ReSTIR_PT_RcHasSecond 1u
 #define ReSTIR_PT_RcPathLenShift 8u
+// S1a pathFlags layout (uint, offset 28).  bit0 hasSecond is kept as a separate flag (temporal/spatial
+// test it directly); tech = which lobe produced the suffix (0 = BSDF, reserved for NEE later); pathLen =
+// path length in vertices after the camera (1 camera-direct, 2 direct, 3 indirect); rcId = index of the
+// reconnection vertex (2 = x2) or ReSTIR_PT_RcIdNone when there is none.
+#define ReSTIR_PT_RcTechShift 4u
+#define ReSTIR_PT_RcIdShift 12u
+#define ReSTIR_PT_RcIdNone 0xFFu
 // route B (DEPTH3_CONTRACT §7.4): J magnitude rejection window.  J outside [Jmin, Jmax] => the
 // candidate is INVALID (w_prev = 0), never clamped/scaled: clamping would bias, dropping does not.
 // M2: neighbour offset table size.  Must equal ReSTIR_GI2_NeighborOffsetCount (8192) so the ported
@@ -49,8 +56,10 @@ enum ReSTIR_PTSet1BindingPoints {
 };
 
 // ---------------------------------------------------------------------------------------------
-// M0 reservoir.  Deliberately NOT the final 96 B PTReservoir of the plan: the path-tree fields
-// (lobe label, reconnection vertex, prefix length) are added in M0/M1 with the pass that uses them.
+// S1a reservoir: the 112 B paper table of VARIABLE_PATH_LENGTH_CONTRACT §2 plus a 16 B dump-only tail
+// (matIdx + hitPos), 128 B total.  The reconnection vertex is stored as (instance, primitive, bary) and
+// its derived pos/normal are reconstructed (reconstructVertex in ReSTIR_PT_common.slang); the suffix
+// direction/radiance travel as rcWi / rcRadiance.  NEE fields are placeholders (rcCached, TODO).
 // Scalar layout (GLSLForceScalarLayout = 1): float3 is 12 B / 4 B aligned, never 16 B.
 //
 // Dump column order: SINGLE SOURCE is build/logs/restir_pt/compare_energy.py (docstring + parser,
@@ -61,33 +70,28 @@ enum ReSTIR_PTSet1BindingPoints {
 // column of its own -- it is the sample the p_source column belongs to).
 // ---------------------------------------------------------------------------------------------
 struct PTReservoir {
-	float3 radiance;   //  0  f(z): the canonical sample's contribution numerator (not / p_source)
-	float  pHat;       // 12  target function value p_hat(y)
-	float  weightSum;  // 16  sum_i w_i (streaming lane, NOT W); mode1 divisor is pHat
-	float  M;          // 20  candidate count (in pass) / confidence (across frames)
-	uint   hitCount;   // 24  BSDF rays of this pixel that hit an emissive body (dump only, not imaged)
-	uint   rngState;   // 28  seed that reproduces the canonical sample
-	float  pSource;    // 32  solid-angle pdf of the canonical sample (NEVER an area pdf; no extra cos/r^2)
-	int    matIdx;     // 36  x1 (primary hit) material index; compare_energy.py uses it to mask the receiver
-	float3 hitPos;     // 40  x1 world position; compare_energy.py rebuilds the closed form from it
-	float  pad;        // 52  M0 explicit padding: keeps the M0 field offsets
-	float3 omega;      // 56  M1-B: the sampled direction omega of this candidate (p_source is its pdf)
-	float  pad2;       // 68  explicit padding: 72 B keeps sizeof % 8 == 0
-	// depth3 (route A, DEPTH3_CONTRACT.md §0.3): the second segment's suffix, carried with the path
-	// sample.  Route A reuses the *direction* omega2 (J = 1), so x2 itself is never stored: the
-	// temporal pass rebuilds it from x1 + omega, and only omega2 / its generating pdf / the flags travel.
-	float3 rcOutDir;   // 72  omega2 = the BSDF-sampled direction at x2 (0,0,0) when there is no second segment
-	float  rcP2;       // 84  solid-angle pdf of omega2 at x2 (the GENERATING density; never recomputed at x2')
-	uint   rcFlags;    // 88  bit0 hasSecond (x2 non-emissive and x3 emissive); bits8-11 pathLen
-	float  pad3;       // 92
-	// route B: the reconnection vertex x2 and its suffix, carried with the sample.  x1_base is NOT
-	// stored: the previous reservoir's hitPos IS the receiver that generated the suffix (each pixel
-	// writes its own x1 into hitPos every frame), which is exactly what J needs.
-	float3 rcPos;      // 96  x2 world position (reconnection vertex)
-	float3 rcNormal;   //108  shading normal at x2 (J's two SIGNED cosines use it)
-	float3 rcSuffixRad;//120  Le(x3) (suffix radiance; x3 is never stored)
-	int    rcMatIdx;   //132  material index at x2 (f2 is re-evaluated with it)
-};
+	// --- S1a replay schema: the 112 B paper table of VARIABLE_PATH_LENGTH_CONTRACT §2 ---
+	float3 radiance;        //   0  f(z): the canonical sample's contribution numerator (not / p_source)
+	float  weightSum;       //  12  sum_i w_i (streaming lane, NOT W); mode1 divisor is pHat
+	float  pHat;            //  16  target function value p_hat(y)
+	float  pSource;         //  20  solid-angle pdf of the canonical sample (never an area pdf)
+	float  M;               //  24  candidate count (in pass) / confidence (across frames)
+	uint   pathFlags;       //  28  bit0 hasSecond | bits4-7 tech (lobe) | bits8-11 pathLen | bits12-19 rcId
+	uint   initRandomSeed;  //  32  path root seed (sub-pixel jitter + first hop)
+	uint   rcSeed;          //  36  RNG state at the reconnection vertex (suffix replay root)
+	uint   rcInstanceID;    //  40  x2 TLAS instance (reconnection vertex)
+	uint   rcPrimIndex;     //  44  x2 triangle index
+	float2 rcBary;          //  48  x2 barycentrics (CommittedTriangleBarycentrics convention)
+	float3 rcWi;            //  56  omega2: the direction sampled at x2 (toward x3)
+	float3 rcRadiance;      //  68  Le(x3), the suffix radiance (x3 is never stored)
+	float3 rcCached;        //  80  NEE placeholder (TODO: never written or read)
+	float3 omega;           //  92  the receiver's reusable direction omega (p_source is its pdf)
+	uint   rngState;        // 104  seed that reproduces the canonical sample (post-hop-1 state)
+	// --- dump-only diagnostics, outside the 112 B paper table (the user's 128 B extension) ---
+	int    matIdx;          // 108  x1 material (replaces the table's pad slot; compare_energy mask)
+	float3 hitPos;          // 112  x1 world position; compare_energy.py rebuilds the closed form from it
+	uint   hitCount;        // 124  emissive hits of this pixel (dump col 11, never imaged)
+};                          // 128 B
 CHECK_STRUCT_ALIGNMENT(PTReservoir)
 
 // m_prev self-check channel + M1-A acceptance / reprojection counters, one entry per pixel (set 1
@@ -199,27 +203,26 @@ CHECK_STRUCT_ALIGNMENT(ReSTIR_PTPushConstant)
 // The byte offsets above are the contract with Slang (scalar layout).  These compile time checks
 // are the C++ half of the "write both sides in the same round" rule.
 #ifdef __cplusplus
-static_assert(sizeof(PTReservoir) == 136, "PTReservoir sizeof changed");
+static_assert(sizeof(PTReservoir) == 128, "PTReservoir sizeof changed");
 static_assert(offsetof(PTReservoir, radiance) == 0, "PTReservoir.radiance");
-static_assert(offsetof(PTReservoir, pHat) == 12, "PTReservoir.pHat");
-static_assert(offsetof(PTReservoir, weightSum) == 16, "PTReservoir.weightSum");
-static_assert(offsetof(PTReservoir, M) == 20, "PTReservoir.M");
-static_assert(offsetof(PTReservoir, hitCount) == 24, "PTReservoir.hitCount");
-static_assert(offsetof(PTReservoir, rngState) == 28, "PTReservoir.rngState");
-static_assert(offsetof(PTReservoir, pSource) == 32, "PTReservoir.pSource");
-static_assert(offsetof(PTReservoir, matIdx) == 36, "PTReservoir.matIdx");
-static_assert(offsetof(PTReservoir, hitPos) == 40, "PTReservoir.hitPos");
-static_assert(offsetof(PTReservoir, pad) == 52, "PTReservoir.pad");
-static_assert(offsetof(PTReservoir, omega) == 56, "PTReservoir.omega");
-static_assert(offsetof(PTReservoir, pad2) == 68, "PTReservoir.pad2");
-static_assert(offsetof(PTReservoir, rcOutDir) == 72, "PTReservoir.rcOutDir");
-static_assert(offsetof(PTReservoir, rcP2) == 84, "PTReservoir.rcP2");
-static_assert(offsetof(PTReservoir, rcFlags) == 88, "PTReservoir.rcFlags");
-static_assert(offsetof(PTReservoir, pad3) == 92, "PTReservoir.pad3");
-static_assert(offsetof(PTReservoir, rcPos) == 96, "PTReservoir.rcPos");
-static_assert(offsetof(PTReservoir, rcNormal) == 108, "PTReservoir.rcNormal");
-static_assert(offsetof(PTReservoir, rcSuffixRad) == 120, "PTReservoir.rcSuffixRad");
-static_assert(offsetof(PTReservoir, rcMatIdx) == 132, "PTReservoir.rcMatIdx");
+static_assert(offsetof(PTReservoir, weightSum) == 12, "PTReservoir.weightSum");
+static_assert(offsetof(PTReservoir, pHat) == 16, "PTReservoir.pHat");
+static_assert(offsetof(PTReservoir, pSource) == 20, "PTReservoir.pSource");
+static_assert(offsetof(PTReservoir, M) == 24, "PTReservoir.M");
+static_assert(offsetof(PTReservoir, pathFlags) == 28, "PTReservoir.pathFlags");
+static_assert(offsetof(PTReservoir, initRandomSeed) == 32, "PTReservoir.initRandomSeed");
+static_assert(offsetof(PTReservoir, rcSeed) == 36, "PTReservoir.rcSeed");
+static_assert(offsetof(PTReservoir, rcInstanceID) == 40, "PTReservoir.rcInstanceID");
+static_assert(offsetof(PTReservoir, rcPrimIndex) == 44, "PTReservoir.rcPrimIndex");
+static_assert(offsetof(PTReservoir, rcBary) == 48, "PTReservoir.rcBary");
+static_assert(offsetof(PTReservoir, rcWi) == 56, "PTReservoir.rcWi");
+static_assert(offsetof(PTReservoir, rcRadiance) == 68, "PTReservoir.rcRadiance");
+static_assert(offsetof(PTReservoir, rcCached) == 80, "PTReservoir.rcCached");
+static_assert(offsetof(PTReservoir, omega) == 92, "PTReservoir.omega");
+static_assert(offsetof(PTReservoir, rngState) == 104, "PTReservoir.rngState");
+static_assert(offsetof(PTReservoir, matIdx) == 108, "PTReservoir.matIdx");
+static_assert(offsetof(PTReservoir, hitPos) == 112, "PTReservoir.hitPos");
+static_assert(offsetof(PTReservoir, hitCount) == 124, "PTReservoir.hitCount");
 static_assert(sizeof(PTDebugPixel) == 176, "PTDebugPixel sizeof changed");
 static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
 static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");

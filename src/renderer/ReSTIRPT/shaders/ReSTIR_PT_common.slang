@@ -14,8 +14,15 @@ float luminancePT(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); 
 // Same construction as ReSTIR_GI2_common.slang traceSurface(): inline RayQuery with position fetch,
 // textured material and the one sided emissive cosine gate.  Copied (not included) because GI2's
 // header declares its own push constant / descriptor bindings.
-bool traceSurfacePT(RayDesc ray, inout CallablePayload payload, out int materialIndex) {
+// S1a: the *Vertex* variant additionally returns the TLAS instance, the primitive and the barycentrics,
+// because the reservoir stores the reconnection vertex as (instance, primitive, bary) instead of a world
+// position.  traceSurfacePT() stays as the 3-argument wrapper so the other passes are untouched.
+bool traceSurfacePTVertex(RayDesc ray, inout CallablePayload payload, out int materialIndex,
+                          out uint instanceID, out uint primIndex, out float2 bary) {
     materialIndex = -1;
+    instanceID = 0xFFFFFFFFu;
+    primIndex = 0xFFFFFFFFu;
+    bary = float2(0.0f);
     if (any(isnan(ray.Direction))) return false;
 
     RayQuery<RAY_FLAG_NONE> q;
@@ -31,6 +38,9 @@ bool traceSurfacePT(RayDesc ray, inout CallablePayload payload, out int material
     float4x3 objectToWorld = q.CommittedObjectToWorld4x3();
     int instanceIndex = q.CommittedInstanceIndex();
     uint primitiveIndex = q.CommittedPrimitiveIndex();
+    instanceID = uint(instanceIndex);
+    primIndex = primitiveIndex;
+    bary = barycentricCoords;
 
     SceneInfo sceneInfo = pushConst.sceneInfoAddress[0];
     Instance instance = sceneInfo.instances[instanceIndex];
@@ -66,6 +76,54 @@ bool traceSurfacePT(RayDesc ray, inout CallablePayload payload, out int material
         texCoords.y = 1.0f - texCoords.y;
         getTextueData(payload, texCoords);
     }
+    return true;
+}
+
+// 3-argument wrapper kept for the passes that only need the material index (temporal/spatial paths).
+bool traceSurfacePT(RayDesc ray, inout CallablePayload payload, out int materialIndex) {
+    uint instanceID, primIndex;
+    float2 bary;
+    return traceSurfacePTVertex(ray, payload, materialIndex, instanceID, primIndex, bary);
+}
+
+// ---------------------------------------------------------------------------------------------
+// S1a: the reservoir stores the reconnection vertex x2 as (instance, primitive, barycentrics), so every
+// consumer rebuilds its world position/normal here.  The normal is built from world-space triangle
+// edges (equivalent to traceSurfacePT's object-space cross transformed by the inverse transpose, but
+// without a matrix inverse); the caller re-applies traceSurfacePT's facing flip with its incoming
+// direction, because that is the convention the stored normal had before S1a.
+// ---------------------------------------------------------------------------------------------
+bool reconstructVertex(uint instanceID, uint primIndex, float2 bary, out float3 pos, out float3 normal) {
+    pos = float3(0.0f);
+    normal = float3(0.0f);
+    if (instanceID == 0xFFFFFFFFu) return false;
+
+    const SceneInfo sceneInfo = pushConst.sceneInfoAddress[0];
+    const Instance instance = sceneInfo.instances[instanceID];
+    const Mesh mesh = sceneInfo.meshes[instance.meshIndex];
+    const int3 indices = getTriangleIndices(mesh.dataBuffer, mesh.triMesh, primIndex);
+    const float3 bary3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
+    const float3 p0 = getTriangleAttribute<float3>(mesh.dataBuffer, mesh.triMesh.positions, indices, float3(1.0f, 0.0f, 0.0f));
+    const float3 p1 = getTriangleAttribute<float3>(mesh.dataBuffer, mesh.triMesh.positions, indices, float3(0.0f, 1.0f, 0.0f));
+    const float3 p2 = getTriangleAttribute<float3>(mesh.dataBuffer, mesh.triMesh.positions, indices, float3(0.0f, 0.0f, 1.0f));
+    const float3 w0 = mul(float4(p0, 1.0f), instance.transform).xyz;
+    const float3 w1 = mul(float4(p1, 1.0f), instance.transform).xyz;
+    const float3 w2 = mul(float4(p2, 1.0f), instance.transform).xyz;
+    pos = w0 * bary3.x + w1 * bary3.y + w2 * bary3.z;
+    const float3 n = cross(w1 - w0, w2 - w0);
+    const float n2 = dot(n, n);
+    if (!(n2 > 0.0f)) return false;
+    normal = n * rsqrt(n2);
+    return true;
+}
+
+// Reconnection vertex + its material, with the stored normal's facing convention restored.
+bool reconnectionVertex(const PTReservoir r, out float3 pos, out float3 normal, out int matIdx) {
+    matIdx = -1;
+    if ((r.pathFlags & ReSTIR_PT_RcHasSecond) == 0u) return false;
+    if (!reconstructVertex(r.rcInstanceID, r.rcPrimIndex, r.rcBary, pos, normal)) return false;
+    matIdx = int(pushConst.sceneInfoAddress[0].instances[r.rcInstanceID].materialIndex);
+    if (dot(normal, -r.omega) <= 0.0f) normal = -normal;
     return true;
 }
 

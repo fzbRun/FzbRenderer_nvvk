@@ -37,29 +37,37 @@ P1/P2/P7 是局部改写，P4/P6 天然成立，P5 现在不存在。
 
 ## 2 新 reservoir 字段表（常量存储，与路径长度无关）
 
-| 字段 | 类型 | 写入 pass | 能否由 triID+重心重算 | 说明 |
-|---|---|---|---|---|
-| radiance F | float3 @0 | initial / temporal / spatial | 否 | 已含全部 BSDF/几何因子 |
-| weightSum W | float @12 | 同上 | 否 | 估计器 = W/p_hat |
-| pHat | float @16 | 同上 | 是（重算目标函数） | 诊断 + shade |
-| pSource | float @20 | 同上 | 是 | 建议存 pSource·|J| 的换元值（见 §3） |
-| M | uint @24 | 同上 | 是 | 槽数（诊断；不参与颜色） |
-| pathFlags | uint @28 | initial | 是 | len:4 / tech:4 / rcId:8（**长度存这里，不另开字段**） |
-| initRandomSeed | uint @32 | initial | 否 | replay 的种子根 |
-| rcSeed | uint @36 | initial | 否 | 重连顶点的随机数种子 |
-| rcInstanceID | uint @40 | initial | 否 | 重连顶点实例 |
-| rcPrimIndex | uint @44 | initial | 否 | 重连顶点图元（**triID**） |
-| rcBary | float2 @48 | initial | 否 | 重心坐标（**不存位置**） |
-| rcWi | float3 @56 | initial | 是 | 重连顶点入射方向 |
-| rcRadiance | float3 @68 | initial | 否 | 重连顶点的出射辐亮度缓存 |
-| rcCached | float3 @80 | initial | 否 | 预留的缓存值（NEE 占位，**TODO 不实现**） |
-| omega | float3 @92 | 全部 | 否 | 当前复用方向（shade 需要） |
-| rngState | uint @104 | 全部 | 否 | RIS 选择后的状态 |
-| pad | uint @108 | — | — | 112 B，%8==0 |
+S1a 实际布局 = **112 B paper 表 + 16 B dump-only 尾巴 = 128 B**（`ReSTIR_PTShaderio.h` 的
+`static_assert(offsetof(...))` 是权威；本表同步）。`matIdx` 占用 paper 表的 `pad` 槽，
+`hitPos/hitCount` 只为 `compare_energy.py` 的掩膜/闭式解服务，**不参与路径语义**。
 
-`sizeof = 112 B`；需要 `static_assert(offsetof(...))` 逐字段 + `static_assert(sizeof == 112)`。
-**与路径长度无关**（长度只在 `pathFlags.len` 里）；8 跳不增加内存。
+| 字段 | 类型 @offset | 写入 pass | 说明 |
+|---|---|---|---|
+| radiance F | float3 @0 | initial / temporal / spatial | 已含全部 BSDF/几何因子 |
+| weightSum W | float @12 | 同上 | 估计器 = W/p_hat |
+| pHat | float @16 | 同上 | 诊断 + shade |
+| pSource | float @20 | 同上 | 立体角 pdf（建议存 pSource·|J| 的换元值，见 §3） |
+| M | float @24 | 同上 | 槽数（诊断；不参与颜色） |
+| pathFlags | uint @28 | initial | bit0 hasSecond；bits4-7 tech（lobe，0=BSDF）；bits8-11 len；bits12-19 rcId（0xFF=无） |
+| initRandomSeed | uint @32 | initial | replay 的种子根（jitter + 首跳） |
+| rcSeed | uint @36 | initial | 重连顶点处的 RNG 状态（suffix replay 的种子） |
+| rcInstanceID | uint @40 | initial | 重连顶点实例（0xFFFFFFFF = 无） |
+| rcPrimIndex | uint @44 | initial | 重连顶点图元（triID） |
+| rcBary | float2 @48 | initial | 重心坐标（`CommittedTriangleBarycentrics` 约定；**不存位置**） |
+| rcWi | float3 @56 | initial | x2 处采样的方向 ω2（指向 x3；route B 的 suffix 方向） |
+| rcRadiance | float3 @68 | initial | 重连顶点的出射辐亮度缓存 = Le(x3) |
+| rcCached | float3 @80 | — | NEE 占位，**TODO 不实现** |
+| omega | float3 @92 | 全部 | 当前复用方向（shade 需要） |
+| rngState | uint @104 | 全部 | 首跳后的 RNG 状态（replay/诊断） |
+| matIdx | int @108 | initial | x1 材质（dump 掩膜；paper 表的 pad 槽） |
+| hitPos | float3 @112 | initial | x1 世界位置（闭式解重建） |
+| hitCount | uint @124 | initial | 撞灯计数（dump col 11，只诊断） |
+
+`sizeof = 128 B`；`static_assert(offsetof(...))` 逐字段 + `static_assert(sizeof == 128)`。
+**与路径长度无关**（长度只在 `pathFlags` 的 len 位）；8 跳不增加内存。
 NEE 字段（`rcCached` 及将来的 lightSample）**只占位不实现**。
+`rcPos/rcNormal/rcMatIdx` 不存：由 `rcInstanceID + rcPrimIndex + rcBary` 重建
+（`reconstructVertex`；S1a 自检：与 trace 结果比 max 误差 3.7e-5 < 1e-4）。
 
 ## 3 重连唯一化（最小 k≥2 的连通条件）
 

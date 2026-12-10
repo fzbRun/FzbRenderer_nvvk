@@ -94,8 +94,11 @@ bool depth3RouteB(PTReservoir previous, CallablePayload surface, inout PTDebugPi
 
     const float3 y1 = surface.hitPos;
     const float3 x1b = previous.hitPos;
-    const float3 x2 = previous.rcPos;
-    const float3 n2 = previous.rcNormal;
+    // S1a: x2 and its normal are reconstructed from the stored (instance, primitive, bary), not stored.
+    float3 x2, n2;
+    int rcMat = -1;
+    if (!reconnectionVertex(previous, x2, n2, rcMat))
+        return false;
     const float3 toCur = x2 - y1;
     const float3 toBase = x2 - x1b;
     const float dCur2 = dot(toCur, toCur);
@@ -109,7 +112,7 @@ bool depth3RouteB(PTReservoir previous, CallablePayload surface, inout PTDebugPi
     const float cos1 = dot(surface.hitNormal, wy);
     const float cos2y = dot(n2, -wy);
     const float cos2x = dot(n2, -wb);
-    const float cos2Out = dot(n2, previous.rcOutDir);
+    const float cos2Out = dot(n2, previous.rcWi);
     if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
         dbg.failBacksideFrames += 1u;
         return false;
@@ -142,11 +145,11 @@ bool depth3RouteB(PTReservoir previous, CallablePayload surface, inout PTDebugPi
     float3 t2, b2;
     orthonormalBasis(n2, t2, b2);
     const float3x3 tbn2 = float3x3(t2, b2, n2);
-    const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[previous.rcMatIdx];
+    const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[rcMat];
     const float3 bsdf1 = getBSDF(surface.material, wy, surface.hitNormal, surface.outgoing, surface.TBN, true);
-    const float3 bsdf2 = getBSDF(mat2, previous.rcOutDir, n2, -wy, tbn2, true);
+    const float3 bsdf2 = getBSDF(mat2, previous.rcWi, n2, -wy, tbn2, true);
     dbg.suffixHitFrames += 1u;
-    fOut = bsdf1 * cos1 * bsdf2 * cos2Out * previous.rcSuffixRad * J;
+    fOut = bsdf1 * cos1 * bsdf2 * cos2Out * previous.rcRadiance * J;
     pHatOut = luminancePT(fOut);
     jOut = J;
     return pHatOut > 0.0f;
@@ -174,9 +177,9 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
     dbg.crossAttemptSave = 0u;
     dbg.crossHitSave = 0u;
     // depth3 support observability (dump col 18): did THIS frame's canonical sample reach a second
-    // segment (x2 non-emissive, x3 emissive)?  The flag is produced by initial and travels in rcFlags,
+    // segment (x2 non-emissive, x3 emissive)?  The flag is produced by initial and travels in pathFlags,
     // so the temporal pass only has to read it -- no extra ray, no seed drift.
-    dbg.hit2Save = (canonical.rcFlags & ReSTIR_PT_RcHasSecond) != 0u ? 1u : 0u;
+    dbg.hit2Save = (canonical.pathFlags & ReSTIR_PT_RcHasSecond) != 0u ? 1u : 0u;
     dbg.hit2Frames += dbg.hit2Save;
     dbg.jSaveBits = 0u;
 
@@ -340,7 +343,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                         // frame), but the reuse variable is the direction omega2, so J = 1 and the
                         // generating density stays prev.pSource (== p1*p2).  The target p_hat MUST be
                         // re-evaluated on the new x3 -- never reuse the stored pHat.
-                        if (pushConst.depth3 != 0 && (previous.rcFlags & ReSTIR_PT_RcHasSecond) != 0u) {
+                        if (pushConst.depth3 != 0 && (previous.pathFlags & ReSTIR_PT_RcHasSecond) != 0u) {
                             dbg.suffixAttemptFrames += 1u;
                             if (pushConst.rcMode == 1) {
                                 float jv = 0.0f;
@@ -355,7 +358,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                             // E3 (RESTIR_PT_RC_MODE=2, structural negative control): re-sample omega2 at
                             // the current x2 instead of reusing the stored direction.  The carried weight
                             // is deliberately left untouched, so this MUST move the difference gate.
-                            float3 suffixDir = previous.rcOutDir;
+                            float3 suffixDir = previous.rcWi;
                             bool suffixDirOk = true;
                             if (pushConst.rcMode == 2) {
                                 CallablePayload resample = hit2;
@@ -497,9 +500,14 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     if (!candidateIsDepth3) {
                         // The reused direction now terminates on the emissive x2, so the carried path is
                         // one vertex shorter: the previous sample's suffix fields must not travel with it.
-                        candidateSample.rcOutDir = float3(0.0f);
-                        candidateSample.rcP2 = 0.0f;
-                        candidateSample.rcFlags = 2u << ReSTIR_PT_RcPathLenShift;
+                        candidateSample.pathFlags = 2u << ReSTIR_PT_RcPathLenShift;
+                        candidateSample.rcWi = float3(0.0f);
+                        candidateSample.rcRadiance = float3(0.0f);
+                        candidateSample.rcSeed = 0u;
+                        candidateSample.rcInstanceID = 0xFFFFFFFFu;
+                        candidateSample.rcPrimIndex = 0xFFFFFFFFu;
+                        candidateSample.rcBary = float2(0.0f);
+                        candidateSample.rcCached = float3(0.0f);
                     }
                 }
                 candidateSample.hitCount = canonical.hitCount;

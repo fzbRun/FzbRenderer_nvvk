@@ -511,6 +511,8 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	uint32_t maxDiffBits = 0;
 	uint32_t mergedPixels = 0;
 	uint32_t premiseMismatch = 0;
+	uint32_t rcFlagsPixels = 0;   // S1a: pixels with pathFlags & hasSecond
+	uint32_t rcVertexPixels = 0;  // S1a: pixels with a stored reconnection vertex
 	float    mPrevMin = 3.0e38f;
 	float    mPrevMax = 0.0f;
 	std::vector<float> mPrevMerged;
@@ -522,6 +524,11 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 			const size_t pixelIndex = size_t(y) * size.width + x;
 			const shaderio::PTReservoir& r = res[pixelIndex];
 			const shaderio::PTDebugPixel& d = dbgPixels[pixelIndex];
+			// S1a: the rc* block must only be non-zero for the "segment 3 hit the light" shape.
+			if ((r.pathFlags & ReSTIR_PT_RcHasSecond) != 0u)
+				++rcFlagsPixels;
+			if (r.rcInstanceID != 0xFFFFFFFFu)
+				++rcVertexPixels;
 			// Columns: single source is build/logs/restir_pt/compare_energy.py (0-based, append only).
 			// 0-1 x/y, 2-4 hitPos(x1), 5 matIdx(x1), 6-8 f(z), 9 W, 10 pHat, 11 hitCount,
 			// 12-14 linearColor (save frame's accumulated linear image), 15 p_source, 16 m_prev,
@@ -592,6 +599,9 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 21, %llu B on disk, linear = %d, ec=%d)\n",
 	     path.string().c_str(), frameNumber, size.width, size.height, (unsigned long long)dumpBytes,
 	     int(linearMapped), int(dumpEc.value()));
+	// S1a schema write check: rcFlags/rcVertex may only be set on the "segment 3 hit the light" shape.
+	LOGI("ReSTIR_PT: s1a rc write check: pathFlags_hasSecond=%u px, rcInstanceID_set=%u px\n", rcFlagsPixels,
+	     rcVertexPixels);
 }
 
 // MA1 (acceptance) / MA4 (reprojection) counters, summed over the debug channel.  The "accept stats"
