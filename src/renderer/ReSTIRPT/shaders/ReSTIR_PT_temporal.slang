@@ -465,11 +465,9 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     dbg.candidateInvalidFrames += 1u;
                 }
 
-                // Talbot m_prev.  Under the static self-pixel identity P_prev == P_cur this is exactly
-                // c/(1+c).  When the candidate cannot produce a sample (P_prev or P_cur == 0) the weight
-                // is still the deterministic c/(1+c): zeroing it would make m_c correlate with out_prev
-                // and bias the merge (see the file comment).  The weight carried by that share is the
-                // scalar carry below, not 0.
+                // Talbot m_prev, B accounting: m_prev = p_hat_prev / (p_hat_c + p_hat_prev); c does not
+                // enter m (it lives in W via weightSum).  No valid candidate => p_hat_prev = 0 => m_prev
+                // = 0 and the canonical keeps the full share (no scalar/EMA carry).
                 const float numerator = pPrevMapped;  // B-accounting: M/c is a relative weight (L1594), never divides W or m
                 const float denominator = pHatCurPrev + numerator;
                 if (candidateHit && pPrevMapped > 0.0f && denominator > 0.0f) {
@@ -477,10 +475,12 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     // B1 statistics range (M1_CONTRACT §4.1): a candidate that produced a sample, i.e.
                     // M_prev>0 && pHat_prev>0 && P_cur>0.  ("merged" in the dump log = this count.)
                     dbg.merged = 1u;
-                    // Self check (M1_CONTRACT §4, static self-pixel only): P_prev == P_cur => m_prev ==
-                    // c/(1+c).  Cross-pixel candidates have no such premise (MA1/M4 only measure them).
-                    if (!crossPixel) {
-                        const float expected = c / (1.0f + c);
+                    // Self check (M1_CONTRACT §4, static self-pixel only).  Under the B accounting
+                    // (c does not enter m) the identity is P_prev == P_cur => m_prev == 1/2.  Only check
+                    // when that premise actually holds (cross-frame sample changes break it by design).
+                    const float premise = abs(pHatCurPrev - pPrevMapped);
+                    if (!crossPixel && premise <= 1e-6f * max(1.0f, abs(pPrevMapped))) {
+                        const float expected = 0.5f;
                         const float diff = abs(mPrev - expected);
                         if (diff > 1e-6f)
                             dbg.violations += 1u;
@@ -488,7 +488,11 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                     }
                 }
                 else {
-                    mPrev = c / (1.0f + c);
+                    // Root cause C: no valid candidate => p_hat_prev = 0 => m_prev = 0 (Eq 36
+                    // normalisation), so the canonical keeps the full share.  The old c/(1+c) +
+                    // whole-previous-estimate carry was an EMA (temporal smoothing), not a MIS weight,
+                    // and it welded the time correlation.
+                    mPrev = 0.0f;
                 }
 
                 const float mC = 1.0f - mPrev;
@@ -500,15 +504,8 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 float wPrev = mPrev * pHatCurPrev
                               * (previous.pHat > 0.0f ? previous.weightSum / previous.pHat : 0.0f)
                               * rcDensityScale;
-                // No sample (invalid candidate): the same m_prev share is carried as a scalar.  The
-                // shade output equals weightSum (lum(radiance) == pHat), so O_prev = previous.weightSum
-                // is the previous frame's estimate in this renderer's unit; for a same-pixel reuse (J = 1
-                // the sample direction is unchanged) this is the degenerate P_cur == P_prev form of the
-                // expression above.  Cross-pixel invalid stays 0 (see the file comment).
-                const bool scalarCarry = !candidateHit && !crossPixel && (previous.pHat > 0.0f)
-                                         && (previous.weightSum > 0.0f);
-                if (scalarCarry)
-                    wPrev = mPrev * previous.weightSum;
+                // Scalar carry REMOVED (root cause C): the previous estimate is never added as a fake
+                // candidate.  With mPrev = 0 the wPrev above is already 0 for an invalid candidate.
 
                 // The candidate sample with its target re-evaluated at the current receiver; hitCount
                 // stays the pixel-level value of this frame's canonical sample.  With a scalar carry and

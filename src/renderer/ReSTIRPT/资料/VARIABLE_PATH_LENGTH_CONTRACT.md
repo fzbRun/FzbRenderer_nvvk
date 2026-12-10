@@ -113,6 +113,13 @@ d_min / delta 不过 → `replayPath_PT` 兜底并计 `failReplay`）。temporal
 自像素）：重连臂 / 关复用 = **1.0249**、块级 p50 离散度比 **1.256**、相对方向搬运臂 **+2.44%**，
 三项均未过；方向搬运对照臂 = 1.0005 / 1.023。故 `RESTIR_PT_RC_MODE` 默认仍为 0（方向搬运），
 重连臂在 `=1` 下可用，待 shift / M 记账修正后再设默认。
+**已否掉的写法（2026-12-10）**
+- 把 Talbot 归一化直接套到重连臂上（m_prev 用 candPhat、m_c 用 canonical.pHat）⇒ 对照臂也被改坏、
+  能量 +31%、块级离散度 5.13×；怀疑 confidence 双重计入（weightSum 已含 c_prev，m_prev 又乘 c）。
+  结论：候选本身是否无偏未验证前，不改 m 的分配形式。
+- **scalar carry（EMA）已删除**：无有效候选时旧代码给 `m_prev = c/(1+c)` 且 `w_prev = m_prev·weightSum`，
+  等于把上一帧整幅估计当成一个新候选。按 Eq 36 归一化，`p̂_prev = 0 ⇒ m_prev = 0、m_c = 1`；
+  旧写法是时间平滑（EMA），不是 MIS，会焊死时间相关性（离散度 1.69× 的来源之一）。
 每阶段都必须先过前一阶段的判据；D1/D2 是回归门，D3 是结构性门，D4 只查健康度。
 纯 BSDF 下 depth≥4 的贡献约 1e-6（每跳乘 πF），**不要指望 depth 8 改变画面**。
 
