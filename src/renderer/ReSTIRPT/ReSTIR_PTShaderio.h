@@ -28,6 +28,8 @@ NAMESPACE_SHADERIO_BEGIN()
 // M2: neighbour offset table size.  Must equal ReSTIR_GI2_NeighborOffsetCount (8192) so the ported
 // createNeighborOffsets() is a drop-in; checked at startup.
 #define ReSTIR_PT_NeighborOffsetCount 8192
+// Reconnection d_min (paper 5.3; contract C7: scene scale 1% ~ 0.02 for the analytic fixture).
+#define ReSTIR_PT_DMin 0.02f
 #define ReSTIR_PT_JMin (1.0f / 8.0f)
 #define ReSTIR_PT_JMax 8.0f
 

@@ -40,6 +40,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     const uint index = threadIndex.y * uint(pushConst.screenWidth) + threadIndex.x;
     PTReservoir canonical = reservoirSrc[index];
+    PTDebugPixel dbg = debugBuffer[index];  // cumulative counters (route B / reconnection rejects)
     const int k = pushConst.spatialNeighbors;
     if (k <= 0) {
         reservoirDst[index] = canonical;  // no spatial reuse: pass the frame's reservoir through
@@ -72,6 +73,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     PTReservoir cand[ReSTIR_PT_MaxSpatialNeighbors];
     float candPhat[ReSTIR_PT_MaxSpatialNeighbors];
     float candW[ReSTIR_PT_MaxSpatialNeighbors];
+    float candJ[ReSTIR_PT_MaxSpatialNeighbors];
     int accepted = 0;
     int rejected = 0;
 
@@ -86,47 +88,75 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             continue;
         }
         const PTReservoir nb = reservoirSrc[uint(np.y) * uint(pushConst.screenWidth) + uint(np.x)];
-        const float lenSq = dot(nb.omega, nb.omega);
-        // S4: the reused direction MUST be unit length.  The old band (0.25, 2.25) silently accepted
-        // |omega| up to 1.5, and cos1 = dot(n, nb.omega) without a normalize then scaled f (hence p_hat
-        // and w) by |omega| -- a uniform brightness bias.  Band is now 1 +- 1e-2 and the direction is
-        // normalized explicitly before every use.
-        const bool omegaUnit = abs(lenSq - 1.0f) <= 1e-2f;
-        if (!(nb.pHat > 0.0f) || !(nb.pSource > 0.0f) || !omegaUnit) {
+
+        // RECONNECTION (paper 5.3): the neighbour's suffix path x2 -> omega2 -> Le(x3) is attached to OUR
+        // receiver y1; the shift Jacobian J converts the source density to ours.  This replaces the
+        // direction-carry version (which multiplied f by a neighbour-half-space density and came out
+        // +40% on the analytic fixture -- frozen as a control arm in git commit c3a9da1).
+        if ((nb.rcFlags & ReSTIR_PT_RcHasSecond) == 0u || !(nb.pHat > 0.0f) || !(nb.pSource > 0.0f)) {
             ++rejected;
             continue;
         }
-        const float3 omegaN = nb.omega * rsqrt(lenSq);
-        RayDesc ray;
-        ray.Origin = surface.hitPos + 1e-3f * omegaN;
-        ray.Direction = omegaN;
-        ray.TMin = 0.001f;
-        ray.TMax = INFINITE;
-        CallablePayload hit;
-        hit.randomSeed = canonical.rngState;
-        hit.outgoing = -omegaN;
-        hit.isExt = true;
-        int hitMat = -1;
-        const float cos1 = dot(surface.hitNormal, omegaN);
-        float3 f = float3(0.0f);
-        float pHat = 0.0f;
-        if (cos1 > 0.0f && traceSurfacePT(ray, hit, hitMat) && any(hit.material.emissive > float3(0.0f))) {
-            const float3 bsdf = getBSDF(surface.material, omegaN, surface.hitNormal, surface.outgoing,
-                                        surface.TBN, true);
-            f = bsdf * cos1 * hit.material.emissive;
-            pHat = luminancePT(f);
+        const float3 y1 = surface.hitPos;
+        const float3 x1b = nb.hitPos;   // the receiver that generated the suffix = its base point
+        const float3 x2 = nb.rcPos;
+        const float3 n2 = nb.rcNormal;
+        const float3 toCur = x2 - y1;
+        const float3 toBase = x2 - x1b;
+        const float dCur2 = dot(toCur, toCur);
+        const float dBase2 = dot(toBase, toBase);
+        dbg.jEvalFrames += 1u;
+        // d_min (paper 5.3): a degenerate reconnection vertex would explode J.
+        if (!(dCur2 > 0.0f) || !(dBase2 > 0.0f)
+            || min(dCur2, dBase2) < ReSTIR_PT_DMin * ReSTIR_PT_DMin) {
+            dbg.jRejectFrames += 1u;
+            ++rejected;
+            continue;
         }
+        const float3 wy = toCur * rsqrt(dCur2);
+        const float3 wb = toBase * rsqrt(dBase2);
+        const float cos1 = dot(surface.hitNormal, wy);
+        const float cos2y = dot(n2, -wy);
+        const float cos2x = dot(n2, -wb);
+        const float cos2Out = dot(n2, nb.rcOutDir);
+        if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
+            dbg.jRejectFrames += 1u;
+            ++rejected;
+            continue;
+        }
+        // J = cos2y*|x2-x1_base|^2 / (cos2x*|x2-y1|^2)  (source distance on top; FD-validated to 1e-8)
+        const float J = cos2y * dBase2 / (cos2x * dCur2);
+        if (!(J > 0.0f) || !isfinite(J) || J < ReSTIR_PT_JMin || J > ReSTIR_PT_JMax) {
+            dbg.jRejectFrames += 1u;
+            ++rejected;
+            continue;
+        }
+        if (pushConst.visibility != 0 && !visibleToSample(y1, x2)) {
+            dbg.jRejectFrames += 1u;
+            ++rejected;
+            continue;
+        }
+        float3 t2, b2;
+        orthonormalBasis(n2, t2, b2);
+        const float3x3 tbn2 = float3x3(t2, b2, n2);
+        const BSDFMaterial mat2 = pushConst.sceneInfoAddress[0].materials[nb.rcMatIdx];
+        const float3 bsdf1 = getBSDF(surface.material, wy, surface.hitNormal, surface.outgoing, surface.TBN, true);
+        const float3 bsdf2 = getBSDF(mat2, nb.rcOutDir, n2, -wy, tbn2, true);
+        const float3 f = bsdf1 * cos1 * bsdf2 * cos2Out * nb.rcSuffixRad;  // J goes into the weight
+        const float pHat = luminancePT(f);
         if (!(pHat > 0.0f)) {
             ++rejected;
             continue;
         }
         cand[accepted] = nb;
-        cand[accepted].omega = omegaN;
         cand[accepted].radiance = f;
         cand[accepted].pHat = pHat;
+        cand[accepted].omega = nb.rcOutDir;
         candPhat[accepted] = pHat;
+        candJ[accepted] = J;
         ++accepted;
     }
+
     // Defensive generalized pairwise MIS (paper Eq 38), |R| = 1, C = 1 + k, evaluated with the REAL
     // per-candidate target p_hat_j = candPhat[i] (the neighbour direction re-evaluated on our receiver).
     // The earlier version assumed p_hat_j == p_hat_c and used constant weights; that OVER-weights weak
@@ -135,14 +165,18 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     //   m_j = (k/C) * p_hat_j/(p_hat_c + k*p_hat_j)
     // and sum_i m_i == 1 identically; a rejected slot (p_hat_j = 0) gives m_c += 1/C and m_j = 0, i.e. the
     // share returns to the canonical -- no separate r statistics needed.
-    const float C = 1.0f + float(k);
+    // C counts only the SCORED slots: rejected slots are not scored, so they must not dilute the
+    // canonical's share (contract 8.8c).  With no accepted candidate C = 1 and m_c = 1, i.e. the
+    // pass is a no-op -- that is what the analytic fixture (no second segment at all) checks.
+    const float kEff = float(accepted);
+    const float C = 1.0f + kEff;
     const float phatC = canonical.pHat;
     float mCanonical = 1.0f / C;
     if (phatC > 0.0f) {
         float sumTerm = 0.0f;
         for (int i = 0; i < accepted; ++i) {
             const float pj = (pushConst.spatialMis == 2) ? phatC : candPhat[i];  // control 2: constant weights
-            const float den = phatC + float(k) * pj;
+            const float den = phatC + kEff * pj;
             if (den > 0.0f)
                 sumTerm += phatC / den;
         }
@@ -171,17 +205,21 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         }
         else {
             const float pj = (pushConst.spatialMis == 2) ? phatC : candPhat[i];
-            const float den = phatC + float(k) * pj;
-            mJ = (den > 0.0f) ? (float(k) / C) * pj / den : 0.0f;
+            const float den = phatC + kEff * pj;
+            mJ = (den > 0.0f) ? (kEff / C) * pj / den : 0.0f;
         }
         if (pushConst.spatialMis == 3)
             mJ = 0.0f;
         else if (pushConst.spatialMis == 4)
             mJ = 1.0f;
-        const float w = mJ * candPhat[i] / cand[i].pSource;
+        // paper: w_i = m_i * p_hat(y) * W_i * |dT/dX| with W_i the SOURCE reservoir's weight; the
+        // demarginalised generating density is pSource/J and is stored with the sample.
+        const float nW = (cand[i].pHat > 0.0f) ? cand[i].weightSum / cand[i].pHat : 0.0f;
+        const float w = mJ * candPhat[i] * nW * candJ[i];
         weightSum += w;
         if (rand(seed) * weightSum < w) {
             outRes = cand[i];
+            outRes.pSource = (candJ[i] > 0.0f) ? cand[i].pSource / candJ[i] : cand[i].pSource;
             outRes.hitCount = canonical.hitCount;
             outRes.hitPos = canonical.hitPos;
             outRes.matIdx = canonical.matIdx;
@@ -200,6 +238,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         outRes.rcFlags = 0u;
     }
     debugBuffer[index].rSave = uint(rejected);
+    debugBuffer[index] = dbg;
     reservoirDst[index] = outRes;
 }
 
