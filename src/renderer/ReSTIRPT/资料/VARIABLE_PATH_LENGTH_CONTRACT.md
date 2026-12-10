@@ -113,16 +113,19 @@ d_min / delta 不过 → `replayPath_PT` 兜底并计 `failReplay`）。temporal
 自像素）：重连臂 / 关复用 = **1.0249**、块级 p50 离散度比 **1.256**、相对方向搬运臂 **+2.44%**，
 三项均未过；方向搬运对照臂 = 1.0005 / 1.023。故 `RESTIR_PT_RC_MODE` 默认仍为 0（方向搬运），
 重连臂在 `=1` 下可用，待 shift / M 记账修正后再设默认。
-**已否掉的写法（2026-12-10）**
+**已否掉的写法 / 判据（2026-12-10）**
 - 把 Talbot 归一化直接套到重连臂上（m_prev 用 candPhat、m_c 用 canonical.pHat）⇒ 对照臂也被改坏、
   能量 +31%、块级离散度 5.13×；怀疑 confidence 双重计入（weightSum 已含 c_prev，m_prev 又乘 c）。
   结论：候选本身是否无偏未验证前，不改 m 的分配形式。
 - **scalar carry（EMA）已删除**：无有效候选时旧代码给 `m_prev = c/(1+c)` 且 `w_prev = m_prev·weightSum`，
   等于把上一帧整幅估计当成一个新候选。按 Eq 36 归一化，`p̂_prev = 0 ⇒ m_prev = 0、m_c = 1`；
   旧写法是时间平滑（EMA），不是 MIS，会焊死时间相关性（离散度 1.69× 的来源之一）。
+- **E2（m_c=0 / m_prev=1）是无效判据**：m_c=0 使新样本永远拿不到权重，reservoir 冻结在第一帧的样本上，
+  9.62× 是退化配置的产物，**不能**用来指控候选的 p̂·W。以后不要再用它下结论。
 **rcDensityScale 取值表（2026-12-10 审计）**：`ReSTIR_PT_temporal.slang:323` 声明 `float rcDensityScale = 1.0f;`，
 **全文件没有任何赋值**，只在 :511 作为 `wPrev` 的乘子。因此自像素 / 跨像素 / 重连(route B) / replay
-四条路径**全部恒为 1.0**（注释里写的 "E2 only: p2_old/p2_new" 从未实现）。E2 的
+四条路径**全部恒为 1.0**（注释里写的 "E2 only: p2_old/p2_new" 从未实现）。它是**死乘子**：不要以为它在起作用；
+代码注释已标明是 reserved hook（要么将来实现 p2 比值，要么删除）。E2 的
 `W_new = wPrev/merged.pHat = W_prev·rcDensityScale` 因此严格等于 `W_prev`。
 每阶段都必须先过前一阶段的判据；D1/D2 是回归门，D3 是结构性门，D4 只查健康度。
 纯 BSDF 下 depth≥4 的贡献约 1e-6（每跳乘 πF），**不要指望 depth 8 改变画面**。

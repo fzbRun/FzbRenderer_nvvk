@@ -320,7 +320,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
 
                 bool candidateHit = false;
                 bool candidateIsDepth3 = false;  // the accepted candidate is a 2-vertex (indirect) path
-                float rcDensityScale = 1.0f;     // E2 only: p2_old/p2_new for the carried estimate
+                float rcDensityScale = 1.0f;     // DEAD multiplier: never assigned anywhere (the p2_old/p2_new rescale was never implemented); reserved hook only
                 float rcJ = 0.0f;                // route B: the accepted candidate's Jacobian
                 bool  usedReplay = false;        // S1b-2 (a): candidate came from the replay fallback
                 float replayPdf = 1.0f;
