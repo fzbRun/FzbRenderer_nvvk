@@ -141,6 +141,13 @@ struct PTDebugPixel {
 	                                         //     the merge fell back to this pixel's own previous reservoir
 	uint  crossGuardFrames;                  //128  GUARD: cross-pixel temporal candidates discarded
 	uint  rSave;                             //132  M2: rejected neighbour slots of the save frame
+	// M2 rejection classes (independent; never reuse the temporal counters as scratch)
+	uint  rejDmin;                           //136  reconnection rejected: d < ReSTIR_PT_DMin
+	uint  rejCos;                            //140  reconnection rejected: a signed cosine <= 0
+	uint  rejJ;                              //144  reconnection rejected: J <= 0 / non-finite / out of window
+	uint  rejVis;                            //148  reconnection rejected: visibility ray blocked
+	uint  rejAlpha;                          //152  reconnection rejected: bend at x2 > alpha_min
+	uint  rejNoSuffix;                       //156  candidate rejected: neighbour has no depth3 suffix
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -204,7 +211,7 @@ static_assert(offsetof(PTReservoir, rcPos) == 96, "PTReservoir.rcPos");
 static_assert(offsetof(PTReservoir, rcNormal) == 108, "PTReservoir.rcNormal");
 static_assert(offsetof(PTReservoir, rcSuffixRad) == 120, "PTReservoir.rcSuffixRad");
 static_assert(offsetof(PTReservoir, rcMatIdx) == 132, "PTReservoir.rcMatIdx");
-static_assert(sizeof(PTDebugPixel) == 136, "PTDebugPixel sizeof changed");
+static_assert(sizeof(PTDebugPixel) == 160, "PTDebugPixel sizeof changed");
 static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
 static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");
 static_assert(offsetof(PTDebugPixel, mPrev) == 8, "PTDebugPixel.mPrev");
@@ -240,6 +247,12 @@ static_assert(offsetof(PTDebugPixel, jRejectFrames) == 120, "PTDebugPixel.jRejec
 static_assert(offsetof(PTDebugPixel, fallbackFrames) == 124, "PTDebugPixel.fallbackFrames");
 static_assert(offsetof(PTDebugPixel, crossGuardFrames) == 128, "PTDebugPixel.crossGuardFrames");
 static_assert(offsetof(PTDebugPixel, rSave) == 132, "PTDebugPixel.rSave");
+static_assert(offsetof(PTDebugPixel, rejDmin) == 136, "PTDebugPixel.rejDmin");
+static_assert(offsetof(PTDebugPixel, rejCos) == 140, "PTDebugPixel.rejCos");
+static_assert(offsetof(PTDebugPixel, rejJ) == 144, "PTDebugPixel.rejJ");
+static_assert(offsetof(PTDebugPixel, rejVis) == 148, "PTDebugPixel.rejVis");
+static_assert(offsetof(PTDebugPixel, rejAlpha) == 152, "PTDebugPixel.rejAlpha");
+static_assert(offsetof(PTDebugPixel, rejNoSuffix) == 156, "PTDebugPixel.rejNoSuffix");
 
 static_assert(sizeof(ReSTIR_PTPushConstant) == 96, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");

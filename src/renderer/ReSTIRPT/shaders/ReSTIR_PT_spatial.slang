@@ -94,6 +94,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         // direction-carry version (which multiplied f by a neighbour-half-space density and came out
         // +40% on the analytic fixture -- frozen as a control arm in git commit c3a9da1).
         if ((nb.rcFlags & ReSTIR_PT_RcHasSecond) == 0u || !(nb.pHat > 0.0f) || !(nb.pSource > 0.0f)) {
+            dbg.rejNoSuffix += 1u;
             ++rejected;
             continue;
         }
@@ -110,7 +111,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         if (!(dCur2 > 0.0f) || !(dBase2 > 0.0f)
             || min(dCur2, dBase2) < ReSTIR_PT_DMin * ReSTIR_PT_DMin) {
             dbg.jRejectFrames += 1u;
-            dbg.failMissFrames += 1u;  // scratch counter: d_min rejects (temporal off)
+            dbg.rejDmin += 1u;
             ++rejected;
             continue;
         }
@@ -122,14 +123,14 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float cos2Out = dot(n2, nb.rcOutDir);
         if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
             dbg.jRejectFrames += 1u;
-            dbg.failBacksideFrames += 1u;  // scratch: cos<=0
+            dbg.rejCos += 1u;
             ++rejected;
             continue;
         }
         // alpha_min: the bend at x2 must stay below 60 deg (cos >= 0.5), else the reconnection is grazing.
         if (dot(-wy, nb.rcOutDir) > 1.0f || dot(-wy, nb.rcOutDir) < ReSTIR_PT_AlphaMinCos) {
             dbg.jRejectFrames += 1u;
-            dbg.reprojFailBoundsFrames += 1u;  // scratch: alpha_min
+            dbg.rejAlpha += 1u;
             ++rejected;
             continue;
         }
@@ -137,13 +138,13 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float J = cos2y * dBase2 / (cos2x * dCur2);
         if (!(J > 0.0f) || !isfinite(J) || J < ReSTIR_PT_JMin || J > ReSTIR_PT_JMax) {
             dbg.jRejectFrames += 1u;
-            dbg.failNonEmissiveFrames += 1u;  // scratch: J out of window
+            dbg.rejJ += 1u;
             ++rejected;
             continue;
         }
         if (pushConst.visibility != 0 && !visibleToSample(y1, x2)) {
             dbg.jRejectFrames += 1u;
-            dbg.candidateInvalidFrames += 1u;  // scratch: visibility rejected
+            dbg.rejVis += 1u;
             ++rejected;
             continue;
         }
@@ -159,6 +160,10 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             ++rejected;
             continue;
         }
+        // The source reservoir's weight must use ITS OWN p_hat (nb.pHat before the overwrite below):
+        // W_j = weightSum_j / p_hat_old.  Using the re-evaluated p_hat here scaled w by
+        // p_hat_old/p_hat_new and also polluted the RIS selection (+1.6% on the multibounce arm).
+        candW[accepted] = (nb.pHat > 0.0f) ? nb.weightSum / nb.pHat : 0.0f;
         cand[accepted] = nb;
         cand[accepted].radiance = f;
         cand[accepted].pHat = pHat;
@@ -225,7 +230,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             mJ = 1.0f;
         // paper: w_i = m_i * p_hat(y) * W_i * |dT/dX| with W_i the SOURCE reservoir's weight; the
         // demarginalised generating density is pSource/J and is stored with the sample.
-        const float nW = (cand[i].pHat > 0.0f) ? cand[i].weightSum / cand[i].pHat : 0.0f;
+        const float nW = candW[i];
         const float w = mJ * candPhat[i] * nW * candJ[i];
         weightSum += w;
         if (rand(seed) * weightSum < w) {
@@ -249,7 +254,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         outRes.pSource = 0.0f;
         outRes.rcFlags = 0u;
     }
-    debugBuffer[index].rSave = uint(rejected);
+    dbg.rSave = uint(rejected);
     debugBuffer[index] = dbg;
     reservoirDst[index] = outRes;
 }

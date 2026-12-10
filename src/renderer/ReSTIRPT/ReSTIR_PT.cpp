@@ -621,6 +621,7 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t jRejectFrames = 0;        // route B: frames rejected by the [Jmin, Jmax] window (failJ)
 	uint64_t fallbackFrames = 0;       // M1-A policy: empty cross source -> own history fallback
 	uint64_t crossGuardFrames = 0;     // GUARD: cross-pixel temporal candidates discarded
+	uint64_t rejDmin = 0, rejCos = 0, rejJ = 0, rejVis = 0, rejAlpha = 0, rejNoSuffix = 0;
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
 		const shaderio::PTDebugPixel& d = dbgPixels[i];
@@ -650,6 +651,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		jRejectFrames += d.jRejectFrames;
 		fallbackFrames += d.fallbackFrames;
 		crossGuardFrames += d.crossGuardFrames;
+		rejDmin += d.rejDmin; rejCos += d.rejCos; rejJ += d.rejJ;
+		rejVis += d.rejVis; rejAlpha += d.rejAlpha; rejNoSuffix += d.rejNoSuffix;
 	}
 	const auto rate = [](uint64_t numerator, uint64_t denominator) {
 		return denominator != 0 ? double(numerator) / double(denominator) : 0.0;
@@ -684,6 +687,10 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	     (unsigned long long)jRejectFrames, rate(jRejectFrames, jEvalFrames),
 	     (unsigned long long)fallbackFrames, rate(fallbackFrames, receiverFrames),
 	     (unsigned long long)crossGuardFrames, rate(crossGuardFrames, receiverFrames));
+	LOGI("ReSTIR_PT: spatial rejects (of %llu scored slots): dmin=%llu cos=%llu J=%llu vis=%llu "
+	     "alpha=%llu noSuffix=%llu\n", (unsigned long long)jEvalFrames, (unsigned long long)rejDmin,
+	     (unsigned long long)rejCos, (unsigned long long)rejJ, (unsigned long long)rejVis,
+	     (unsigned long long)rejAlpha, (unsigned long long)rejNoSuffix);
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are
