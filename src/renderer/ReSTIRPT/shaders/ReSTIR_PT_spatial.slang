@@ -251,8 +251,13 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     PTReservoir outRes = canonical;
     float weightSum = 0.0f;
-    if (canonical.pHat > 0.0f && canonical.pSource > 0.0f)
-        weightSum = mCanonical * canonical.pHat / canonical.pSource;
+    // The canonical term must use the reservoir's ACCUMULATED unbiased weight, exactly like the
+    // candidates (candW = weightSum/pHat): m_c * p_hat_c * W_c = m_c * (p_hat_c * weightSum_c/pHat_c)
+    // = m_c * weightSum_c.  Using p_hat_c/pSource_c is a SINGLE-SAMPLE weight; it is identical only while
+    // the reservoir holds one sample (temporal off), and explodes (1/pSource at grazing / GGX) once the
+    // temporal pass has accumulated thousands of frames -- that was the 11.5x veach-ajar blow-up.
+    if (canonical.weightSum > 0.0f)
+        weightSum = mCanonical * canonical.weightSum;
     for (int i = 0; i < accepted; ++i) {
         const float pjPull = (candJ[i] > 0.0f) ? candPj[i] / candJ[i] : 0.0f;
         const float den = candPhat[i] + kEff * pjPull;
