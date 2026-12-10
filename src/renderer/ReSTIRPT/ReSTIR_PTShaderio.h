@@ -148,6 +148,12 @@ struct PTDebugPixel {
 	uint  rejVis;                            //148  reconnection rejected: visibility ray blocked
 	uint  rejAlpha;                          //152  reconnection rejected: bend at x2 > alpha_min
 	uint  rejNoSuffix;                       //156  candidate rejected: neighbour has no depth3 suffix
+	// S0a (1) fixed-quota failures, cumulative over the run; both must stay 0.  Non-zero means
+	// ReSTIR_PT_SampleQuota (3) is too small for some (type, delta) pair: raise it and re-measure.
+	uint  rngOverflow;                       //160  hops where rngDrawCount could not resolve the count
+	uint  quotaOverflow;                     //164  hops where the read-back count exceeded the quota
+	uint  s0aPad0;                           //168  keep sizeof % 8 == 0
+	uint  s0aPad1;                           //172
 };
 CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
 
@@ -211,7 +217,7 @@ static_assert(offsetof(PTReservoir, rcPos) == 96, "PTReservoir.rcPos");
 static_assert(offsetof(PTReservoir, rcNormal) == 108, "PTReservoir.rcNormal");
 static_assert(offsetof(PTReservoir, rcSuffixRad) == 120, "PTReservoir.rcSuffixRad");
 static_assert(offsetof(PTReservoir, rcMatIdx) == 132, "PTReservoir.rcMatIdx");
-static_assert(sizeof(PTDebugPixel) == 160, "PTDebugPixel sizeof changed");
+static_assert(sizeof(PTDebugPixel) == 176, "PTDebugPixel sizeof changed");
 static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
 static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");
 static_assert(offsetof(PTDebugPixel, mPrev) == 8, "PTDebugPixel.mPrev");
@@ -253,6 +259,10 @@ static_assert(offsetof(PTDebugPixel, rejJ) == 144, "PTDebugPixel.rejJ");
 static_assert(offsetof(PTDebugPixel, rejVis) == 148, "PTDebugPixel.rejVis");
 static_assert(offsetof(PTDebugPixel, rejAlpha) == 152, "PTDebugPixel.rejAlpha");
 static_assert(offsetof(PTDebugPixel, rejNoSuffix) == 156, "PTDebugPixel.rejNoSuffix");
+static_assert(offsetof(PTDebugPixel, rngOverflow) == 160, "PTDebugPixel.rngOverflow");
+static_assert(offsetof(PTDebugPixel, quotaOverflow) == 164, "PTDebugPixel.quotaOverflow");
+static_assert(offsetof(PTDebugPixel, s0aPad0) == 168, "PTDebugPixel.s0aPad0");
+static_assert(offsetof(PTDebugPixel, s0aPad1) == 172, "PTDebugPixel.s0aPad1");
 
 static_assert(sizeof(ReSTIR_PTPushConstant) == 96, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");

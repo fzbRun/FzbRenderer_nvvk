@@ -622,6 +622,7 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t fallbackFrames = 0;       // M1-A policy: empty cross source -> own history fallback
 	uint64_t crossGuardFrames = 0;     // GUARD: cross-pixel temporal candidates discarded
 	uint64_t rejDmin = 0, rejCos = 0, rejJ = 0, rejVis = 0, rejAlpha = 0, rejNoSuffix = 0;
+	uint64_t rngOverflow = 0, quotaOverflow = 0;  // S0a (1): fixed-quota closed-loop failures
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
 		const shaderio::PTDebugPixel& d = dbgPixels[i];
@@ -653,6 +654,8 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		crossGuardFrames += d.crossGuardFrames;
 		rejDmin += d.rejDmin; rejCos += d.rejCos; rejJ += d.rejJ;
 		rejVis += d.rejVis; rejAlpha += d.rejAlpha; rejNoSuffix += d.rejNoSuffix;
+		rngOverflow += d.rngOverflow;
+		quotaOverflow += d.quotaOverflow;
 	}
 	const auto rate = [](uint64_t numerator, uint64_t denominator) {
 		return denominator != 0 ? double(numerator) / double(denominator) : 0.0;
@@ -691,6 +694,11 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	     "alpha=%llu noSuffix=%llu\n", (unsigned long long)jEvalFrames, (unsigned long long)rejDmin,
 	     (unsigned long long)rejCos, (unsigned long long)rejJ, (unsigned long long)rejVis,
 	     (unsigned long long)rejAlpha, (unsigned long long)rejNoSuffix);
+	// S0a (1) gate: the fixed-quota closed loop must never fail.  rngOverflow = the read-back count
+	// could not be resolved (> 8 draws); quotaOverflow = it exceeded ReSTIR_PT_SampleQuota (3).  Both
+	// mean the hop's consumption is no longer fixed, i.e. replay is silently broken.
+	LOGI("ReSTIR_PT: s0a quota fails: rngOverflow=%llu quotaOverflow=%llu (both must be 0)\n",
+	     (unsigned long long)rngOverflow, (unsigned long long)quotaOverflow);
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are

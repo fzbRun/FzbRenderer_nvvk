@@ -17,6 +17,8 @@
 // set 1: binding 0 is the TLAS declared by pathTracingCommon (hardcoded there).
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirCur;
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoirPrev_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirPrev;
+// S0a (1): fixed-quota fail counters (cumulative, dumped by the host at the save frame).
+[[vk::binding(ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT, 1)]] RWStructuredBuffer<PTDebugPixel, ScalarDataLayout> debugBuffer;
 
 [numthreads(ReSTIR_PT_GroupSize, ReSTIR_PT_GroupSize, 1)]
 [shader("compute")]
@@ -26,6 +28,12 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     const uint index = threadIndex.y * uint(pushConst.screenWidth) + threadIndex.x;
     const SceneInfo* sceneInfo = pushConst.sceneInfoAddress;
+    // S0a (1): the fail counters are cumulative over the run but the debug buffer is not cleared on
+    // creation, so frame 0 initialises them.  They stay 0 unless the fixed-quota closure breaks.
+    if (pushConst.frameIndex == 0) {
+        debugBuffer[index].rngOverflow   = 0u;
+        debugBuffer[index].quotaOverflow = 0u;
+    }
 
     // hitCount is a pixel-level cross-frame counter (dump only, never imaged); the temporal merge must
     // not carry a candidate's value.  The device buffers are not cleared on creation, so frameIndex 0
@@ -104,7 +112,11 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     // x1: sample one BSDF direction (cosine hemisphere / GGX / mirror, per material type).
     sampleLobe_PT(surface);
-	sampleBSDF_PT(surface);
+	const uint hop1Used = sampleBSDF_PT(surface);
+    if (hop1Used == 0xFFFFFFFFu)
+        debugBuffer[index].rngOverflow += 1u;
+    else if (hop1Used > ReSTIR_PT_SampleQuota)
+        debugBuffer[index].quotaOverflow += 1u;
     outRes.rngState = surface.randomSeed;
     const float3 sampledDir = normalize(surface.incidence);
     if (!(surface.pdf > 0.0f) || any(isnan(sampledDir)) || any(isinf(sampledDir))) {
@@ -148,7 +160,11 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         hit3.outgoing = -sampledDir;
         hit3.isExt = true;
         sampleLobe_PT(hit3);
-	sampleBSDF_PT(hit3);  // NOTE: samples at x2; does NOT touch hit2 (kept for bsdf2 below)
+	const uint hop2Used = sampleBSDF_PT(hit3);  // NOTE: samples at x2; does NOT touch hit2 (kept for bsdf2 below)
+        if (hop2Used == 0xFFFFFFFFu)
+            debugBuffer[index].rngOverflow += 1u;
+        else if (hop2Used > ReSTIR_PT_SampleQuota)
+            debugBuffer[index].quotaOverflow += 1u;
         const float3 dir2 = normalize(hit3.incidence);
         if (hit3.pdf > 0.0f && !any(isnan(dir2)) && !any(isinf(dir2))) {
             RayDesc suffixRay;

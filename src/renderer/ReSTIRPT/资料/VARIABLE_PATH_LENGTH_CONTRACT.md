@@ -72,6 +72,26 @@ NEE 字段（`rcCached` 及将来的 lightSample）**只占位不实现**。
 | S2 replay 复用（spatial 接 replay） | S1 过 | **D2**：与现 depth3 逐字节相同（或 ≤1%），证明变长化没改语义 |
 | S3（并入 S0 的 ④） | S0 | **D4**：无 NaN、无 firefly（top 0.1% 像素 < 5% 能量）、方差随帧下降；**不设能量门** |
 
+**S0a ① 口径（2026-12-10 定稿）**：① 验证的是**闭环存在**——每跳固定消耗 3(BSDF) + 1(lobe) = 4 个
+draw（`sampleBSDF_PT` 先回读 `BSDF_SAMPLE` 的实际消耗再补齐到 3；`sampleLobe_PT` 固定 1），
+**不是**验证配额表正确。配额表仅作文档/人工核对，**不在生产路径里**：
+
+| material.type | 是否 δ 分支 | draw 数 | 来源 |
+|---|---|---|---|
+| Diffuse | 非 δ | 2 | hop 标记实测（单值） |
+| Conductor | δ | 0 | 公共采样器源码 |
+| Dielectric | δ（TIR） | 0 | 公共采样器源码，**从未实测命中** |
+| Dielectric | 非 δ | 1 | 公共采样器源码，**从未实测命中** |
+| RoughConductor | 非 δ | 2 | hop 标记实测（单值） |
+| RoughDielectric | δ（TIR） | 2 | 公共采样器源码，**从未实测命中** |
+| RoughDielectric | 非 δ | 3 | 公共采样器源码，**从未实测命中** |
+| RoughPlastic | 非 δ | 3 | hop 标记实测（单值） |
+
+机器判据：`initial` 的两枚 fail 计数 `rngOverflow`（回读不出消耗，>8 draws）/ `quotaOverflow`
+（实际消耗 > 3）在 dump 时求和打印，二者**恒为 0**；非 0 说明配额 3 不够，要上调并同步改上表。
+（2026-12-10 的旧 `s0a_k.txt` 第 19 列会被第二跳覆盖，按 x1 matIdx 分组看到的 {2,3} 是污染，
+表必须用 hop 标记重测。）
+
 每阶段都必须先过前一阶段的判据；D1/D2 是回归门，D3 是结构性门，D4 只查健康度。
 纯 BSDF 下 depth≥4 的贡献约 1e-6（每跳乘 πF），**不要指望 depth 8 改变画面**。
 

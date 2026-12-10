@@ -159,27 +159,16 @@ RayDesc makeStaticPrimaryRayPT(uint2 threadIndex) {
 // (future) lobe choice.
 #define ReSTIR_PT_SampleQuota 3u
 
-// Per-(material type, delta branch) draw count of BSDF_SAMPLE: the table the S0a (1) gate compares
-// against.  The hop-tagged S0a runs measured Diffuse 2 / RoughConductor 2 / RoughPlastic 3 (single
-// valued per type); the two dielectric TIR splits are the public sampler's code paths (the measured
-// scenes never hit a dielectric at x1/x2).  `deltaBranch` = the sample takes the material's delta
-// branch: Conductor is delta-only, and for the two dielectric types it is the total-internal-reflection
-// branch, which draws no Fresnel roulette number.
-//   Diffuse 2 | Conductor 0 | Dielectric TIR 0 / else 1 | RoughConductor 2
-//   RoughDielectric TIR 2 / else 3 | RoughPlastic 3
-uint bsdfSampleQuota(BSDFMaterial mat, bool deltaBranch) {
-    if (mat.type == MaterialType::Diffuse) return 2u;
-    if (mat.type == MaterialType::Conductor) return 0u;
-    if (mat.type == MaterialType::Dielectric) return deltaBranch ? 0u : 1u;
-    if (mat.type == MaterialType::RoughConductor) return 2u;
-    if (mat.type == MaterialType::RoughDielectric) return deltaBranch ? 2u : 3u;
-    if (mat.type == MaterialType::RoughPlastic) return 3u;
-    return 0u;
-}
+// Per-(material type, delta branch) BSDF_SAMPLE draw counts are documentation only -- the table lives
+// in VARIABLE_PATH_LENGTH_CONTRACT.md §4 (S0a (1) note).  It is deliberately NOT a production lookup:
+// the closure below reads the actual count back, so a wrong table cannot break the invariant.  The
+// Diffuse / RoughConductor (2) and RoughPlastic (3) entries are measured; the two dielectric TIR
+// splits (Dielectric 0/1, RoughDielectric 2/3) were never hit by the measured scenes and come from
+// the public sampler's source.
 
 // Exact number of rand() draws consumed between two RNG states.  rand() is a pure state step (pcg),
 // so replaying it forward recovers the count uniquely.  The padding below has to use this instead of
-// the table because RoughDielectric decides its TIR branch *after* its two GGX draws -- i.e. after
+// a quota table because RoughDielectric decides its TIR branch *after* its two GGX draws -- i.e. after
 // any quota would have had to be chosen -- so only the read-back count is exact for every (type, delta).
 uint rngDrawCount(uint startSeed, uint endSeed) {
     uint s = startSeed;
