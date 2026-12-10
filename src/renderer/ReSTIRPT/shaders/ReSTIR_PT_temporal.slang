@@ -499,6 +499,7 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 // (where a candidate produced a sample).  Never a production default.
                 if (pushConst.misForce == 1) mPrev = 0.0f;
                 else if (pushConst.misForce == 2 && candidateHit) mPrev = 1.0f;
+                else if (pushConst.misForce == 3 && candidateHit) mPrev = 0.5f;  // E3: fixed 50/50, no sample freeze
 
                 const float mC = 1.0f - mPrev;
                 const float wC = mC * canonical.pHat
@@ -509,6 +510,9 @@ void temporalMain(uint2 threadIndex : SV_DispatchThreadID) {
                 float wPrev = mPrev * pHatCurPrev
                               * (previous.pHat > 0.0f ? previous.weightSum / previous.pHat : 0.0f)
                               * rcDensityScale;
+                // E3 diagnostic only: dump the wPrev/wC ratio in col 19 (J is unused on this arm).
+                if (pushConst.misForce == 3 && wC > 0.0f)
+                    dbg.jSaveBits = asuint(wPrev / wC);
                 // Scalar carry REMOVED (root cause C): the previous estimate is never added as a fake
                 // candidate.  With mPrev = 0 the wPrev above is already 0 for an invalid candidate.
 

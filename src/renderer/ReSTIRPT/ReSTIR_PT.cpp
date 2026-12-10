@@ -100,7 +100,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	spatialMis    = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis), 0, 6);
 	// S1b-1 test-only replay self-check (default 0).  Off keeps the production path byte-identical.
 	replayCheck = readEnvInt("RESTIR_PT_REPLAY_CHECK", replayCheck) != 0 ? 1 : 0;
-	misForce = std::clamp(readEnvInt("RESTIR_PT_MIS_FORCE", misForce), 0, 2);
+	misForce = std::clamp(readEnvInt("RESTIR_PT_MIS_FORCE", misForce), 0, 3);
 	frameCap         = std::max(frameCap, 1);
 	// The base accumulates while maxFrameCount > 1 and replaces the image every frame at 1, which
 	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.
