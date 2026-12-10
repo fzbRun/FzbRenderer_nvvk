@@ -30,8 +30,11 @@ NAMESPACE_SHADERIO_BEGIN()
 #define ReSTIR_PT_NeighborOffsetCount 8192
 // Reconnection d_min (paper 5.3; contract C7: scene scale 1% ~ 0.02 for the analytic fixture).
 #define ReSTIR_PT_DMin 0.02f
-#define ReSTIR_PT_JMin (1.0f / 8.0f)
-#define ReSTIR_PT_JMax 8.0f
+// alpha_min (paper 5.3): reject a reconnection whose two segments bend by more than this angle
+// (cos threshold 0.5 = 60 deg); d_min only guards degenerate distance, not grazing bends.
+#define ReSTIR_PT_AlphaMinCos 0.5f
+#define ReSTIR_PT_JMin 0.5f
+#define ReSTIR_PT_JMax 2.0f
 
 // Set 1 bindings of the ReSTIR_PT passes.  binding 0 must stay the TLAS because
 // feature/PathTracing/shaders/pathTracingCommon.slang hardcodes it

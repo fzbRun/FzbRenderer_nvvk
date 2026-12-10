@@ -110,6 +110,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         if (!(dCur2 > 0.0f) || !(dBase2 > 0.0f)
             || min(dCur2, dBase2) < ReSTIR_PT_DMin * ReSTIR_PT_DMin) {
             dbg.jRejectFrames += 1u;
+            dbg.failMissFrames += 1u;  // scratch counter: d_min rejects (temporal off)
             ++rejected;
             continue;
         }
@@ -121,6 +122,14 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float cos2Out = dot(n2, nb.rcOutDir);
         if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
             dbg.jRejectFrames += 1u;
+            dbg.failBacksideFrames += 1u;  // scratch: cos<=0
+            ++rejected;
+            continue;
+        }
+        // alpha_min: the bend at x2 must stay below 60 deg (cos >= 0.5), else the reconnection is grazing.
+        if (dot(-wy, nb.rcOutDir) > 1.0f || dot(-wy, nb.rcOutDir) < ReSTIR_PT_AlphaMinCos) {
+            dbg.jRejectFrames += 1u;
+            dbg.reprojFailBoundsFrames += 1u;  // scratch: alpha_min
             ++rejected;
             continue;
         }
@@ -128,11 +137,13 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float J = cos2y * dBase2 / (cos2x * dCur2);
         if (!(J > 0.0f) || !isfinite(J) || J < ReSTIR_PT_JMin || J > ReSTIR_PT_JMax) {
             dbg.jRejectFrames += 1u;
+            dbg.failNonEmissiveFrames += 1u;  // scratch: J out of window
             ++rejected;
             continue;
         }
         if (pushConst.visibility != 0 && !visibleToSample(y1, x2)) {
             dbg.jRejectFrames += 1u;
+            dbg.candidateInvalidFrames += 1u;  // scratch: visibility rejected
             ++rejected;
             continue;
         }
@@ -219,6 +230,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         weightSum += w;
         if (rand(seed) * weightSum < w) {
             outRes = cand[i];
+            dbg.jSaveBits = asuint(candJ[i]);  // dump col 19 = the SELECTED candidate's J only
             outRes.pSource = (candJ[i] > 0.0f) ? cand[i].pSource / candJ[i] : cand[i].pSource;
             outRes.hitCount = canonical.hitCount;
             outRes.hitPos = canonical.hitPos;
