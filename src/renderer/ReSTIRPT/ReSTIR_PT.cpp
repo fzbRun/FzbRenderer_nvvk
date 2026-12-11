@@ -1514,7 +1514,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, sets, 0, nullptr);
 		const uint32_t gx = (size.width + 15) / 16, gy = (size.height + 15) / 16;
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[1]);  // initial
-		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
 		vkCmdDispatch(cmd, gx, gy, 1);
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: initial dispatched, pixel=%ux%u (groups %ux%u), frameIndex = %d\n", size.width,
@@ -1525,7 +1525,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		// No dispatch at all when temporalReuse == 0, so the M0 output stays byte identical.
 		if (temporalReuse != 0 && passPipelines[2] != VK_NULL_HANDLE) {
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[2]);  // temporal
-			vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+			vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
 			vkCmdDispatch(cmd, gx, gy, 1);
 			if (verbose != 0)
 				LOGI("ReSTIR_PT: temporal dispatched, pixel=%ux%u (groups %ux%u), mCap = %d\n", size.width,
@@ -1543,7 +1543,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 			VkDescriptorSet spatialSets[2] = { staticDescPack.getSet(0), passDescPack.getSet(parity ^ 1u) };
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, spatialSets, 0, nullptr);
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[3]);  // spatial
-			vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+			vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
 			vkCmdDispatch(cmd, gx, gy, 1);
 			if (verbose != 0)
 				LOGI("ReSTIR_PT: spatial dispatched, pixel=%ux%u (groups %ux%u), k = %d, radius = %d, mis = %d\n",
@@ -1559,7 +1559,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		VkDescriptorSet shadeSets[2] = { staticDescPack.getSet(0), passDescPack.getSet(shadeParity) };
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, shadeSets, 0, nullptr);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);  // shade
-		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
 		vkCmdDispatch(cmd, gx, gy, 1);
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: shade dispatched, pixel=%ux%u (groups %ux%u)\n", size.width, size.height, gx, gy);
