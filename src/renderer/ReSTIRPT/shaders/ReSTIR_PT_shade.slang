@@ -2,10 +2,21 @@
 #define RESTIR_PT_SHADE_SLANG
 
 // M0 shade pass: outImage = f(z) * W (mode 1, production) or f(z) / p_source (mode 0, A/B control).
-// No NEE / directLight term may be added here: the M0 estimator is the pure BSDF-sampled direct term
-// that initial already resolved into the reservoir.  Progressive accumulation follows the base path
-// tracer (pathTracingNEEShaders.slang raygen): frame 0 overwrites, frame N>0 lerps with a = 1/(N+1),
-// only while maxFrameCount > 1 (1 = the per-frame replace / 1 spp switch).
+//
+// mode 1 is the reservoir estimate f * W with W = weightSum / pHat.  In a temporal+spatial run
+// weightSum/pHat are the merged estimates written by the temporal / spatial passes, so the image is
+// the BIASED reuse estimate (GRIS §6.5) and must not be used as an energy anchor.
+//
+// Progressive accumulation follows the base path tracer (pathTracingNEEShaders.slang raygen):
+// frame 0 overwrites, frame N>0 lerps with a = 1/(N+1), only while maxFrameCount > 1 (1 = the
+// per-frame replace / 1 spp switch).  With temporalReuse = 0 (and spatialNeighbors = 0) the
+// reservoir is this frame's untouched canonical sample, so f * W is a single-sample estimate and the
+// 1/(N+1) running mean is the UNBIASED anchor the [0.99, 1.01] energy gate is measured against.
+// The same anchor is what catches a broken initial/shade: if it leaves the window, look there first.
+//
+// No NEE / directLight term may be added here: initial already resolves every direct term (BSDF hit
+// and NEE, with the technical MIS weight) into the reservoir, and adding a directLight term would
+// double count it.
 #include "feature/PathTracing/shaders/pathTracingCommon.slang"
 #include "renderer/ReSTIRPT/ReSTIR_PTShaderio.h"
 
@@ -25,7 +36,8 @@ void shadeMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     float3 color = float3(0.0f);
     if (pushConst.mode == 1) {
-        // M0 has one canonical sample: W = weightSum / pHat = 1 / p_source.
+        // mode 1 = f * W.  W = weightSum / pHat is the reservoir weight; for a single canonical
+        // sample it degenerates to 1 / p_source, for a merged reservoir it is the reuse estimate.
         const float W = r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f;
         color = r.radiance * W;
     }
@@ -35,6 +47,8 @@ void shadeMain(uint2 threadIndex : SV_DispatchThreadID) {
     }
     if (any(isnan(color)) || any(isinf(color))) color = float3(0.0f);
 
+    // Progressive frame accumulation: frame 0 replaces, frame N>0 lerps with 1/(N+1).  With
+    // temporalReuse = 0 this running mean is the unbiased anchor; it is NOT an extra energy term.
     if (pushConst.maxFrameCount > 1 && pushConst.frameIndex > 0) {
         const float a = 1.0f / float(pushConst.frameIndex + 1);
         const float3 oldColor = outImage[pixel].xyz;

@@ -1,8 +1,9 @@
 # ReSTIR PT 实现参考手册——从 RIS 到 ReSTIR Path Tracing
 
-> **用法（2026-12-09）**：本文是 **247 KB 的论文整理库**，**只 grep、不整读**（整读 ≈ 77k token，
+> **用法（2026-12-10）**：本文是 **约 250 KB 的论文整理库**，**只 grep、不整读**（整读 ≈ 80k token，
 > 而且之后每步重发）。查公式编号/页码用 `grep "Eq 38"` 这类；命中的位置读 ±20 行。
-> 工程结论与当前状态见 `ReSTIR_GI_PT_收尾与交接_2026-12-09.md`；读文档的规矩见 `如何访问信息.md`。
+> 查什么去哪：先看 `资料查询.md`（公式/概念 → 本文与方案的行号索引）。工程方案见 `ReSTIR_PT_落地方案.md`；
+> 读码/写码的规矩见 `会话执行前的必读清单.md`。
 
 面向在 `src/renderer/ReSTIRPT/` 里从零实现 ReSTIR Path Tracing（Vulkan + Slang，参考 nvpro_core2）的工程师。本文不是论文翻译，而是把 13 份资料（合计 448 页）重新组织成「照着写代码」的顺序：先立符号与估计器，再逐级搭到 hybrid shift 的 Jacobian 与 reservoir 布局。
 
@@ -557,6 +558,14 @@ $$w_j=m_j(Y_j)\cdot w_{sum,j}$$
 
 $$m_i(x)=\frac{c_i\,\hat p_i(x)}{\sum_{j=1}^{M}c_j\,\hat p_j(x)}$$
 
+> **求值点警告（2026-12-10 补）**：式中的 $x$ 是**被加权的那一个候选自己的样本**。时间复用里 canonical 的
+> $m_c$ 必须写成 $m_c(Y_c)=\dfrac{\hat p_{cur}(Y_c)}{\hat p_{cur}(Y_c)+c\,\hat p_{prev}(Y_c)}$，其中
+> $\hat p_{prev}(Y_c)$ 要把**当前帧的样本逆移位回上一帧**再求值（Course S7 p.19 原文："Requires shifting the
+> current frame's sample to the previous frame"，本文 §10.3）。用 $m_c=1-m_{prev}(Y_{prev})$ 只在
+> $\hat p_{prev}(Y_c)/\hat p_{cur}(Y_c)=\hat p_{prev}(Y_{prev})/\hat p_{cur}(Y_{prev})$ 时才精确——自像素静态
+> 夹具恰好成立，跨像素/重连时会系统性偏。本仓库 GI2 的空间复用踩过同构的坑（$1-\sum_j m_j(Y_j)$，k=1/2/3
+> 偏差 +23.7/+42.5/+53.9%），修复与证据见 `src/renderer/ReSTIRGI2/README.md` §3。
+
 语义（p.19，逐字）：
 
 > "The more we trust a random variable, the higher its confidence $c_i$ should be. If one of the inputs corresponds to **7** independent samples of a kind, while another corresponds to **2** similar samples, the confidences should be **7** and **2**, making MIS favor the more trustworthy sample."
@@ -932,7 +941,7 @@ $$p_Y(Y)=\frac{p_X(X)}{\lvert T'(X)\rvert},\qquad W_Y=W_X\,\lvert T'(X)\rvert$$
 >
 > 物理自检方法：取 $x_2$ 处一小块面积 $\mathrm{d}A$，它在 $x_1^q$ 处张开 $\mathrm{d}\omega_q=\lvert\cos\phi_2^q\rvert\mathrm{d}A/\lVert x_1^q-x_2^q\rVert^2$，在 $x_1^r$ 处张开 $\mathrm{d}\omega_r=\lvert\cos\phi_2^r\rvert\mathrm{d}A/\lVert x_1^r-x_2^q\rVert^2$，两者相除即得你该用的比值——**用这个办法确认你的约定，不要靠记公式**。
 >
-> **但这个自检式里的 $\lvert\cos\rvert$ 只用来"比大小"**：真正写进估计器时，余弦**必须带符号**，$\cos\le0$ 直接判 shift 失败、$w=0$。照抄带绝对值的式子会让背面连接被当成合法样本 → **漏光**。口诀是「行列式取绝对值，余弦不取」，详见《移位映射与雅可比行列式》§4.6。
+> **绝对值与符号要分开处理（2026-12-10 更正）**：GRIS Eq 52 与 CN Eq 6.15 的余弦**比值外面本来就有绝对值**（`|cosθ^y/cosθ^x|`，500 dpi 页图复核），这不影响正确性。合法性的**符号**必须另判：两侧**带符号**的 cos 都要 $>0$，否则 shift 直接失败、$w=0$。只取绝对值不判符号 → 背面连接被当合法样本 → **漏光**；只判符号而比值不取绝对值 → 行列式可能为负。口诀应为「**比值取绝对值，符号单独判**」；实现范式见 `ReSTIR_GI2_common.slang:301-313`（先判 signed cos，再在比值里取 abs）。
 
 ### 6.3 复用合法性的三个条件
 
@@ -983,6 +992,8 @@ $$p_{Y_i}(y)=p_{X_i}\!\left(T_i^{-1}(y)\right)\left\lvert {T_i^{-1}}'(y)\right\r
 $$\hat p_{\leftarrow i}(y)=\begin{cases}\hat p_i\!\left(T_i^{-1}(y)\right)\left\lvert {T_i^{-1}}'(y)\right\rvert, & y\in T_i(\mathrm{supp}\,X_i)\\[2mm] 0, & \text{otherwise}\end{cases}$$
 
 > **这是全篇最容易被忽略、但对实现最关键的一点**：式子里用的是 **$T_i^{-1}$**。所以「双射」不只是为了换元，而是因为 **MIS 权重必须在「别人拉过来」的方向上求值**。这解释了为什么 GRIS 允许 shift 直接返回 undefined——**丢掉不可逆的部分只是缩小了 $\mathcal{D}(T_i)$，不会引入偏差**（$w_i=0$ 时该样本不参与）。
+>
+> **读法（三句话，写错就查这里）**：① 先把 $y$ **逆 shift 回原像素**得 $x_i=T_i^{-1}(y)$，在**原域**求 $\hat p_i(x_i)$；② 再乘**「当前 → 原像素」这个逆映射**的 Jacobian 行列式 $|\partial T_i^{-1}(y)/\partial y|$（等价写法：正向 J 放分母，$\hat p_i(x_i)/|\partial T_i/\partial x_i|$，二选一）；③ 逆映射失败 ⇒ $\hat p_{\leftarrow}=0$。这三种写错法在本仓库都出现过，见 §9.8.1 错误 2。
 
 **广义跨域 balance heuristic**（Eq 5.10 / 5.11）：
 
@@ -1501,6 +1512,8 @@ ReSTIR PT 的具体选择是：**空间复用用 Eq. 38（defensive pairwise MIS
 
 **三套权重的上界统一**为 $w_i\le C_i/\lvert R\rvert$（S.28 / S.32 / S.38）——这正是 Theorem A.4。
 
+> ⚠️ **`Σ_i m_i(y)=1` 只在同一个 `y` 上成立**。时空复用里每个候选在自己的 `Y_i` 上求 `m_i`，这些数**不能相加**，更不能拿 `1−Σ_j m_j(Y_j)` 当 canonical 的权重。本仓库为此重复踩坑，见 §9.8.1 错误 1。
+
 **Tractable PDF 变体**（§5.6 末 + §S.1.4）：若输入的 PDF **可解析**，可把 $\hat p_i$ 换成 $p_i$：
 
 $$p_{\leftarrow i}(y)=p_i\big(T_i^{-1}(y)\big)\left\lvert {T_i^{-1}}'(y)\right\rvert\qquad\text{（S.39）}$$
@@ -1731,7 +1744,7 @@ class Reservoir                      // The path sample
 | $(\Delta,\lambda_1,\lambda_2)$ | 重连顶点的**三角形 id + 重心坐标** | 用于重算位置/法线/UV/BSDF；课程 slides 的 `Δ` 尚需确认（应为 `triId`） |
 | $\ell_{k-1},\ell_k$ | 重连点前后两个顶点的 lobe 索引 | 重连时必须**拷贝** $\ell_{k-1}$ |
 | $\xi_1$ | RNG seed，生成 offset 子路径 $[\mathbf{y}_2,\dots,\mathbf{y}_{k-1}]$ | 对应 throughput $\beta$ |
-| $\xi_2$ | 第二个 seed | 「Needed for dynamic scenes」（Course S6, p.45）：用它生成 $\mathbf{y}_{k+1}$ 之后的路径 |
+| $\xi_2$ | 第二个 seed | 「Needed for dynamic scenes」（Course S6, p.45）：**跨帧且 suffix 会动**时用它生成 $\mathbf{y}_{k+1}$ 之后的路径；同帧/静态不用 |
 | $k$ | 重连顶点索引 | $k\ge2$ |
 | $J$ | **预计算的 Jacobian 项** | $J=p_{\omega^x_{k-1}}(\mathbf{x}_k)\cdot\lvert\cos\theta^x_k\rvert/\lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert^2\cdot p_{\omega^x_k}(\mathbf{x}_{k+1})$ |
 
@@ -1809,6 +1822,8 @@ $$\mathbf{y}_2=\mathbf{x}_2\quad\text{即总是连到第一个间接顶点}$$
 
 > "This constraint is reasonable. For useful path reuse, the base and offset paths should be relatively similar; if similar enough, they should also agree on the reconnection index. Further, **our bijectivity requirement forces this guarantee**: when building $\bar y$, if we find it disagrees on the earliest possible reconnection vertex, the shift must return 'undefined' as it would not be invertible."
 
+**“只存 $\mathbf{x}_{j+1}$”怎么读**：存的是重连点 $\mathbf{x}_k$ 的几何（instance/prim/bary）**加上**下一顶点的方向与入射辐亮度 $(\omega_k, L_k)$，不是整条 suffix。suffix 在 base 与 offset 之间不变时（**同帧 spatial 永远成立**；**temporal 静态场景，或 suffix 落在静态物体上**也成立），**直接复用 $(\omega_k, L_k)$，不需要 replay**；`rcVertexRandomSeed`（$\xi_2$）只服务**跨帧且 suffix 会动**的 temporal（移动实例），用来重放 suffix。
+
 #### (4) 可逆性的三个条件（Eq 6.6–6.11）
 
 **基路径上 $\mathbf{x}_k$ 可连接（connectable）需要**：
@@ -1816,6 +1831,8 @@ $$\mathbf{y}_2=\mathbf{x}_2\quad\text{即总是连到第一个间接顶点}$$
 - **距离条件**（Eq 6.6）：
 
 $$\min\big(\lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert,\ \lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert\big)\ \ge\ d_{\min}$$
+
+> **符号提醒**：GRIS 原文把同一个**下界**记作 $d_{\max}$（"we only allow reconnection to $\mathbf{x}_{i+1}$ if $\lVert\mathbf{x}_{i+1}-\mathbf{x}_i\rVert \ge d_{\max}$"，§7.5 p.14），Course Notes 记作 $d_{\min}$。命名与语义相反，但两类资料说的是同一件事：**太短的连线不许重连**（几何项奇异）。本文统一用 $d_{\min}$，不要因为符号叫 max 就写成上界。
 
 - **粗糙度条件**（Eq 6.7）：
 
@@ -1867,7 +1884,7 @@ GRIS 在 §7.4「Shift Mappings Optimized for Real-Time Rendering」与 §7.5「
 
 > "Area formulations of the rendering equation include geometry terms that become singular for short path segments, e.g., in corners. In unidirectional path tracing, this singularity stems from next-event-estimation but is eliminated by standard MIS. Similar singularities appear when reconnecting nearby vertices, causing **increased noise near geometry edges**."
 
-> "We propose reducing this problem by **skipping reconnections that introduce short segments**. This is similar to Manzi et al.'s [2014] distances test, but instead of spawning a manifold walk, **we postpone reconnection by performing random replay**. More concretely, we only allow reconnection to $\mathbf{x}_{i+1}$ if $\lVert\mathbf{x}_{i+1}-\mathbf{x}_i\rVert\ge d_{\min}$. **By symmetry**, the offset path must fulfill $\lVert\mathbf{x}_{i+1}-\mathbf{y}_i\rVert\ge d_{\min}$."
+> "We propose reducing this problem by **skipping reconnections that introduce short segments**. This is similar to Manzi et al.'s [2014] distances test, but instead of spawning a manifold walk, **we postpone reconnection by performing random replay**. More concretely, we only allow reconnection to $\mathbf{x}_{i+1}$ if $\lVert\mathbf{x}_{i+1}-\mathbf{x}_i\rVert\ge d_{\max}$ 〔原文符号如此，语义是下界；Course Notes 记作 $d_{\min}$〕. **By symmetry**, the offset path must fulfill $\lVert\mathbf{x}_{i+1}-\mathbf{y}_i\rVert\ge d_{\max}$."
 
 两个不等式必须**同时**成立（对称性），否则拒绝重连、退回 random replay。
 
@@ -1935,7 +1952,7 @@ $$I=\int_{\bar\Omega}\omega_{n(\bar\ell)}(\bar x)f_{\bar\ell}(\bar x)\,\mathrm{d
 
 **立体角下的重连 Jacobian**（Eq 6.15）：
 
-$$\frac{\partial\omega^{y}_{k-1}}{\partial\omega^{x}_{k-1}}=\frac{\cos\theta^{y}_k\ \lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert^2}{\cos\theta^{x}_k\ \lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert^2}$$
+$$\left|\frac{\partial\omega^{y}_{k-1}}{\partial\omega^{x}_{k-1}}\right|=\left|\frac{\cos\theta^{y}_k}{\cos\theta^{x}_k}\right|\frac{\lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert^2}{\lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert^2}$$
 
 其中 $\theta^{\bullet}_k$ 是 $\omega^{\bullet}_{k-1}$ 与 $\mathbf{x}_k(=\mathbf{y}_k)$ 处几何法线的夹角。
 
@@ -1967,6 +1984,20 @@ $$\left\lvert\frac{\partial T}{\partial\bar u}\right\rvert=\frac{p^y_{k-1}\,G^y_
 >
 > 仍然建议对这段写代码时**不要只看公式**：Eq 6.17/6.18 的分子分母各是"新/旧接收点"的量，`doc04` 的抽取把上下标打散，直接读容易把 $y$ 与 $x$ 对调。核对办法见《移位映射》§9.1 的"互逆积必须为 1"。
 
+**光顶点 / NEE 的特例（2026-12-11 补，很容易错）**：当 $\mathbf{x}_k=\mathbf{y}_k$ 是**光顶点**、且最后一段是 **NEE 采样**时，Eq 6.16 的第二项 $\partial\bar u^y_k/\partial\bar u^x_k$ 被丢掉（$\mathbf{x}_{k+1}$ 不存在）；剩下的 Eq 6.17 中，光采样 PDF 要换成**立体角测度**（脚注 8）：
+
+$$p^y_{\omega}(\mathbf{y}_k)=p_A\frac{r_y^2}{\cos\theta^y_k},\qquad p^x_{\omega}(\mathbf{x}_k)=p_A\frac{r_x^2}{\cos\theta^x_k}$$
+
+同一个光源点 ⇒ 面积 PDF $p_A$ 相同。与 Eq 6.15 相乘：
+
+$$\frac{p^y_\omega}{p^x_\omega}\left|\frac{\partial\omega^y_{k-1}}{\partial\omega^x_{k-1}}\right|=\frac{r_y^2\cos\theta^x_k}{r_x^2\cos\theta^y_k}\cdot\frac{\cos\theta^y_k}{\cos\theta^x_k}\frac{r_x^2}{r_y^2}=1$$
+
+所以 **NEE 光源点的净 $J=1$**；这正是“面积测度下同一个光源点的 $\mathrm{d}A$ 不变”。三条注意：
+
+- 这个 1 只在**面积测度**下成立：target 要含 $G=\cos\theta_{rec}\cos\theta_k/r^2$、`pSource` 要是 $p_A$（或 `pLightSa` 转面积）；若 target/`pSource` 仍用立体角，则 $J$ 是 Eq 52，不是 1。
+- 最后一段是 **BSDF 命中光源**时，PDF 比是 BSDF PDF 比，**不会**与 Eq 6.15 相消；路径空间 $J=$ Eq 52，PSS 用 Eq 6.17。
+- $\mathbf{x}_k=\mathbf{y}_k$ 是光顶点时，$F(Y)$ 用脚注 10 的 reduced terms：$\beta\cdot m_t(\omega^y_{k-1})\cdot f_{s,\omega^y_{k-1}}(\mathbf{y}_k)/p_{\omega^y_{k-1}}(\mathbf{y}_k)\cdot L$，$L=L_e$。
+
 ### 9.8 MIS 权重选择
 
 > **两条 GI 阶段用血换来的落地约束，写 PT 之前必须知道**（详见《工程落地指南》§8.2 与《落地方案》§5）：
@@ -1975,6 +2006,10 @@ $$\left\lvert\frac{\partial T}{\partial\bar u}\right\rvert=\frac{p^y_{k-1}\,G^y_
 >    用 `1 − Σ_j m_j(Y_j)` 会在"邻居无效"时把份额塞给 canonical，本仓库实测 k=1/2/3 偏差 +23.7/+42.5/+53.9%（修复后 ≤0.15%）。
 > 2. **canonical 的那条 `p̂_{←j}(Y_c)` 也要过可见性 `V`**：漏了它，被挡的移位仍给正目标值、把份额从 `m_c` 里扣走，
 >    而它自己的 `w_j` 是 0 ⇒ 那块能量无人认领（本仓库 veach-ajar $k=4$：全图能量 −0.83%，影响 37.4% 的有效像素）。
+> 3. **时间复用同样适用**：canonical 的 `m_c` 必须含**逆移位**项 `p̂_prev(Y_c)`，即
+>    `m_c = p̂_cur(Y_c)/(p̂_cur(Y_c)+c·p̂_prev(Y_c))`；用 `m_c = 1−m_prev` 只在
+>    `p̂_prev(Y_c)/p̂_cur(Y_c)=p̂_prev(Y_p)/p̂_cur(Y_p)` 时精确（自像素静态夹具恰好如此）。
+>    公式见 §10.3（p.19 的"Requires shifting the current frame's sample to the previous frame"），完整推导见 §4.4 的求值点警告。
 
 **ReSTIR PT 的实际选择**（GRIS §8.3, p.15）：
 
@@ -2004,6 +2039,49 @@ $$\left\lvert\frac{\partial T}{\partial\bar u}\right\rvert=\frac{p^y_{k-1}\,G^y_
 
 第 13 行字面意思是**每次循环都重算** `m_den`。此处判断这是伪代码排版从简，**实际实现应累加**（`m_den += …`），并以 GRIS 论文的算法为准。**待确认**——但由于「重算」会得到错误结果（丢掉除最后一项外的所有项），实现时必须按累加写。
 
+#> **实现层已知偏差（2026-12-11，别把它当 Eq38 公式问题）**：本仓库 spatial k>0 的 +0.83/+1.57/+2.46%（k=1/2/4；T1 后 k=4 +1.98%）在候选 `w_j` 输入 oracle 全过后，剩余在支撑/记账（`m_c=1` 占 98.78%）。决定停止追；默认 `spatialNeighbors=0`，参考用 k=0；详见 `IMPLEMENTATION.md` T11。**不要为这 2% 改 Eq38 主公式。**
+
+### 9.8.1 两条本仓库反复踩过的错（2026-12-10 立此存照）
+
+> 这两条不是"论文里的一句话"，是**同一类 bug 在本仓库出现过多次**。写任何 `m_i` 之前先默念一遍。
+
+**错误 1：把 `Σ_j m_j(y) = 1` 当成"不同样本的 m 加起来等于 1"。**
+
+`Σ_j m_j(y)=1`（Eq 20）的前提是**同一个 y**：同一个样本 y 可能由多个策略生成，这些策略的 MIS 权重在 y 上单位分解。
+时空复用时，每个候选是在**自己的样本 `Y_i`** 上求 `m_i`；把 `m_j(Y_j)` 跨不同 y 相加，**没有理由等于 1**。
+
+| 写法 | 对不对 | 说明 |
+|---|---|---|
+| `m_c = 1 − Σ_{j≠c} m_j(Y_j)` | ❌ | 右端是不同 y 上的值；无效邻居的份额会被 canonical 吞掉 |
+| `m_c = m_c(Y_c)`，其中 `p̂_←j(Y_c)` 逐个另算 | ✅ | Eq 38 / Alg 7 的原意 |
+| `Σ_i m_i(y) = 1`（固定 y） | ✅ | 这是恒等式本身，别拿它去跨 y 用 |
+
+本仓库证据（空间版）：GI2 用 `1−Σ_j m_j(Y_j)` 时 k=1/2/3 偏差 **+23.7/+42.5/+53.9%**，改成 `m_c(Y_c)` 后 **≤0.15%**。
+判据：按"有效邻居数" `q_c` 分组，`E[m_c]` 应满足 `1/C + q_c/C²`；`1−Σ` 不满足。
+
+**错误 2：`p̂_←` 的求值域或 Jacobian 方向写反。**
+
+$$\hat p_{\leftarrow i}(y)=\hat p_i\big(T_i^{-1}(y)\big)\cdot\left|\frac{\partial T_i^{-1}(y)}{\partial y}\right|$$
+
+读法（三句话）：
+
+1. **先回原像素的域**：`x_i = T_i^{-1}(y)`，在原域求 `p̂_i(x_i)`；**不是**在当前域求 `p̂_i(y)`。
+2. **再乘"当前 → 原像素"这个逆映射的 Jacobian 行列式**；等价写法是 `p̂_i(x_i) / |∂T_i/∂x_i|`（正向 J 在分母），两种写法只能选一种，不能混。
+3. 逆映射不存在（shift 不可逆/失败）⇒ `p̂_←=0`，该候选 `w=0`，**不跳过** merge。
+
+三种常见写错：
+
+- 用了正向 `|∂T_i/∂x|` 却放在分子（方向反了）；
+- 把 `p̂_cur(y)` 当 `p̂_i(x_i)`（忘了回原域）；
+- 重连段只乘了 `cos` 比或只乘了 `d²` 比，漏了另一半（Eq 52 是**交叉配对**：分子 `cos^y·d_base²`、分母 `cos^x·d_cur²`）。
+
+**一句话记忆**：`Σm=1` 是"同一个 y 的不同策略"，`p̂_←` 是"同一个样本换到原域再乘逆 J"。
+
+**scope（2026-12-10 补）**：`p̂_←i(y)` 与 `p̂_cur(y)` 只有在**源域接收点是同一个世界点**时才相等。
+正确的静态时间重投影（包括相机运动、静态几何）满足这一点 ⇒ `p̂_prev(y_c)=p̂_cur(y_c)`、`m_c=1/(1+c)`，
+旧的 `1−m_prev` **精确**。此时用 `REPROJ_OFFSET`（只平移源像素，`temporal.slang:247`）制造出来的差异属于
+**跨像素/空间**复用，**不是**时间复用的证据。D1 的可观测范围是：跨像素、遮挡/去遮挡、动态几何。
+
 ### 9.9 有偏/无偏两个版本的实现差异
 
 | 维度 | 无偏版 | 有偏版（可接受的近似） | 差异的实现代价 |
@@ -2031,7 +2109,7 @@ GRIS 自己的立场（§8, p.14）："We have two prototypes, targeting **unbia
  1  为像素 i 生成 1 棵 path tree（path tracer，NEE + BSDF 采样）
  2  用 RIS 从树里挑一条路径 X_i（不同长度 m_i=1；同长度 NEE/BSDF 二选一）
  3  p̂(X_i) = 灰度路径贡献 |f_i(X_i)|（含可见性）
- 4  W_X = 1/p_source(X_i)              // PSS 下初始候选 PDF = 1，故 = 1
+ 4  W_X = 1/p_source(X_i)              // 路径空间测度；改用 PSS 记账时 W_X = 1/p_U = 1（两套测度不能混，见 §9.3 末）
  5  初始化 reservoir:
       M = 1 ; W = W_X ; F = f_i(X_i)
       pathFlags = { 路径长度, 采样技术, rcVertexId }
@@ -2099,14 +2177,22 @@ $$F(Y)=\beta\cdot m_t(\omega^y_{k-1})\,\frac{f_{s,\omega^y_{k-1}}(\mathbf{y}_k)}
 
 **$\beta$ 是什么**：offset 子路径 $[\mathbf{y}_2,\dots,\mathbf{y}_{k-1}]$ 的吞吐率（throughput），由 $\xi_1$ 重放得到。这是 PSS 记账的核心：**前缀用「$f/p$ 连乘」随走随算，后缀只算两个顶点**，所以存储与路径长度无关。
 
+**判据不是“场景静态/动态”，而是“suffix 在 base 与 offset 之间是否还是同一组世界点、同一份辐射”**：
+
+- **spatial（同帧邻居）**：suffix 就是当前帧的，**永远直接复用** $(\omega_k,L_k)$，即使场景是动画的；
+- **temporal（静态场景，或 suffix 落在静态物体上）**：世界点不变 ⇒ 直接复用；
+- **temporal（动态场景，suffix 在移动实例上）**：suffix 跨帧会动，$L_k$ 是旧配置 ⇒ 用 $\xi_2$/`rcVertexRandomSeed` **replay** suffix（或有 per-instance transform 时做 transform），不能直接拷。
+
+存 $(\omega_k, L_k)$：$\omega_k$ = $\mathbf{x}_k\to\mathbf{x}_{k+1}$ 的方向，$L_k$ = **整个 suffix** 到达 $\mathbf{x}_k$ 的入射辐亮度。hybrid 便宜是因为只有前缀在 replay，后缀在“不变”时是拷贝。当前实现只给 D=3 存了最后一段的 `Le`，D≥4 看起来"不能复用"；把 $L_k$ 存全即可——**T2 是存储限制，不是理论限制**。`DYNAMIC`/`ξ2` 只约束 temporal，不要让它改 spatial 的行为。
+
 **随机数用途汇总**：
 
 | 随机数 | 用途 | 出处 |
 |---|---|---|
 | `initRandomSeed` | 从主命中点重放整条 base path | GRIS Alg. 1 |
-| `rcVertexRandomSeed` | 在重连顶点处重放后续路径（动态场景） | GRIS Alg. 1 |
+| `rcVertexRandomSeed` | 在重连顶点处重放后续路径（跨帧动态：suffix 在移动实例上） | GRIS Alg. 1 |
 | $\xi_1$ | 生成 offset 子路径 $[\mathbf{y}_2..\mathbf{y}_{k-1}]$ | Course Notes Alg. 6 / p.33 |
-| $\xi_2$ | 生成 $\mathbf{y}_{k+1}$ 之后的路径 | Course Notes Alg. 6 / p.45 |
+| $\xi_2$ | **跨帧且 suffix 会动**时生成 $\mathbf{y}_{k+1}$ 之后的路径（同帧/静态不用） | Course Notes Alg. 6 / p.45 |
 | reservoir 替换判定 | $w_i/w_{sum}$ | Alg. 2 第 6 行 |
 | 邻居选择 | 3 个随机邻居（20 px 半径） | GRIS §8.3 |
 
@@ -2120,7 +2206,7 @@ GRIS **没有**给 G-buffer 字段清单，只给了 reservoir 字段（Alg. 1�
 | 时间复用的像素对应 | **motion vector**（或前后帧相机矩阵） | GRIS §6.3："Pixel correspondences may be identified via motion vectors" |
 | 重连判定 | 重连顶点的 **instance id + primitive index + 重心坐标**（重算位置/法线/UV/BSDF） | Alg. 1 的 `rcVertexInstanceID/PrimitiveIndex/Barycentrics` |
 | 重连 Jacobian | $\lVert\mathbf{x}_{k}-\mathbf{x}_{k-1}\rVert^2$、$\lVert\mathbf{x}_{k}-\mathbf{y}_{k-1}\rVert^2$、$\cos\theta_k^x,\cos\theta_k^y$、光源采样 PDF | Eq 6.15–6.18；`rcVertexWi`、`rcVertexRadiance`、`rcVertexCachedValues` |
-| random replay | 主命中点随机种子 + 重连顶点随机种子 | Alg. 1 的两个 seed |
+| random replay | 主命中点随机种子 + 重连顶点随机种子（第二个仅跨帧动态） | Alg. 1 的两个 seed |
 | lobe-specific 连通性 | 每顶点的「被选中 lobe 索引」与粗糙度 | GRIS §7.5–7.6，Eq 6.12 的标签 |
 | MIS | 需要能对上帧/邻居的路径**双射地**求值（$\hat p_{\leftarrow i}$ 用 $T^{-1}$） | §5.6、Eq 35、App. B |
 
@@ -2172,13 +2258,19 @@ Bitterli et al. 的选择：$m_i=1/M$（常数），$c_i$ 用广义 balance heur
 
 **pairwise MIS（Course Notes §7.1.3, p.39–41）**：把 $M$ 元平衡启发式拆成 $M-1$ 个二元平衡。原始形式（Eq 7.3）：
 
-$$m_i(x)=\frac{p_i(x)}{\frac{1}{M-1}p_i(x)+p_c(x)}\ (i\neq c),\qquad m_c(x)=\frac{p_c(x)}{\frac{1}{M-1}\sum_{j\neq c}p_j(x)+p_c(x)}$$
+$$m_i(x)=\frac{1}{M-1}\frac{p_i(x)}{p_i(x)+p_c(x)}\ (i\neq c),\qquad m_c(x)=\frac{1}{M-1}\sum_{j\neq c}\frac{p_c(x)}{p_j(x)+p_c(x)}$$
 
-**问题**：给 canonical 的权重过大——若所有技术相同（$p_i=p_j$），$m_c$ 会是其它的 $M-1$ 倍。**修正**（Eq 7.4）：让 $p_c$ 的系数也除以 $M-1$，即 $m_i=\frac{p_i}{\frac{1}{M-1}(p_i+p_c)}$ 形式，使「相同技术下 MIS 权重相同」。
+**问题**：给 canonical 的权重过大——若所有技术相同（$p_i=p_j$），$m_c$ 会是其它的 $M-1$ 倍。**修正**（Eq 7.4）：把 $p_c$ 的系数改成 $p_c/(M-1)$：
 
-**用 $\hat p$ 作代理**（Eq 7.5）→ 广义 pairwise；**防御形式**（Eq 7.6，加 1 保护 canonical）：
+$$m_i(x)=\frac{1}{M-1}\frac{p_i(x)}{p_i(x)+p_c(x)/(M-1)}\ (i\neq c),\qquad m_c(x)=\frac{1}{M-1}\sum_{j\neq c}\frac{p_c(x)/(M-1)}{p_j(x)+p_c(x)/(M-1)}$$
 
-$$m_i(x)=\frac{\hat p_i(x)}{\frac{1}{M}\hat p_i(x)+\hat p_c(x)/(M-1)}\ (i\neq c),\qquad m_c(x)=\frac{\hat p_c(x)/(M-1)}{\frac{1}{M}\sum_{j\neq c}\hat p_j(x)+\hat p_c(x)/(M-1)}\Big(1+\sum_{j\neq c}\frac{\frac{1}{M}\hat p_j(x)}{\frac{1}{M}\hat p_j(x)+\hat p_c(x)/(M-1)}\Big)$$
+**用 $\hat p$ 作代理**（Eq 7.5，形式同上）；**防御形式**（Eq 7.6，加 1 保护 canonical）：
+
+$$m_i(x)=\frac{1}{M}\frac{\hat p_i(x)}{\hat p_i(x)+\hat p_c(x)/(M-1)}\ (i\neq c),\qquad m_c(x)=\frac{1}{M}\Big(1+\sum_{j\neq c}\frac{\hat p_c(x)/(M-1)}{\hat p_j(x)+\hat p_c(x)/(M-1)}\Big)$$
+
+> **公式来源（2026-12-10 校对）**：Eq 7.3 取自 Course Notes 印刷 p.39（PDF 46）原图，Eq 7.4/7.5/7.6 取自 p.40（PDF 47）原图。
+> 之前这里把 `1/(M−1)`、`1/M` 的位置写错了（漏掉外层系数、把 `p̂_c/(M−1)` 挪到分母），照旧式实现会得到不满足
+> $\sum_i m_i=1$ 的权重。Eq 7.7/7.8（带 confidence 与 shift）见原图 p.40；其 defensive 版就是 ReSTIR PT 实际用的空间 MIS。
 
 带 confidence 与 shift 的形式（Eq 7.7/7.8）用 $c_i$ 替代 $M$、用 $\hat p_{\leftarrow i}$ 替代 $\hat p_i$。
 
@@ -2417,7 +2509,7 @@ $$\text{MIS weight of the current sample}=\frac{c_{cur}\hat p_{cur}(X_{cur})}{c_
 | 14 | 出图很慢，但候选数并不多 | 缓存未命中（光源列表、env map 太大） | 光源子集 / env map LoD / 拆 kernel | Course S8 p.21–43 |
 | 15 | 加了复用反而收敛更慢（离线） | 时间复用引入跨帧相关 | 离线关闭时间复用，逐帧独立 + 显式均值 | GRIS §6.5 p.12 |
 
-### 11.2 上手建议（Course Notes §9，原文 7 条）
+### 11.2 上手建议（Course Notes §9；p.48–49，共 9 条）
 
 1. **"Start with a simple ground-truth Monte Carlo path tracer."** "No need to have fancy importance sampling, but it needs to **run in the same code, on the same scenes** where you plan to use ReSTIR. You do not want to spend months debugging … only to discover, at the very end, that it is **biased in some unacceptable way**. (This has happened.) **You want to discover this bias when you introduce it. Compare to ground truth. Frequently.**"
 2. **"Start simple, with basic RIS."** "Talbot's basic RIS is fairly straightforward to implement without bias. … If RIS will not converge to ground truth, neither will your experiments with spatiotemporal reuse."
@@ -2427,7 +2519,7 @@ $$\text{MIS weight of the current sample}=\frac{c_{cur}\hat p_{cur}(X_{cur})}{c_
 6. **"Basic ReSTIR gives you probability distributions at a point. Generally, a reservoir is not valid over, say, an entire voxel."** "You can store and use reservoirs that way, but it is **very difficult to avoid adding bias** (and magnifying correlations within the voxel)."
 7. **"Reuse visibility very carefully."** "An original appeal of ReSTIR was the ability to reduce ray budgets by reusing visibility samples. **Visibility reuse also causes many problematic biases people have great difficulty debugging. (Arguably, it causes most difficult-to-debug biases.)** Consider **always using visibility in your target functions and MIS weights until you have validated your code works with full visibility. Only then accelerate your algorithm by incrementally starting to reuse ray queries.**"
 
-再加 p.49 的两条：
+§9 的第 8、9 条（p.49）：
 
 > "ReSTIR accelerates in multiple ways. One is by **amortizing sample costs across pixels. This benefit remains, even when not reusing visibility.**"
 
@@ -2653,7 +2745,7 @@ struct ReservoirPT {
 | Eq. 46–47 | 亮度复用式；显式均值式 | 离线估计 | p.12 |
 | Eq. 48 | $T(\{\mathbf{x}_0,\dots\})=[\mathbf{y}_0,\dots]$ | 通用移位映射 | p.12 |
 | Eq. 49–51 | 策略分解 / lobe 扩展路径空间 / 扩展积分 | §7.6（shift 设计，lobe 扩展） | p.14 |
-| Eq. 52 | $\frac{\partial\omega_i^y}{\partial\omega_i^x}=\frac{\cos\theta_2^y}{\cos\theta_2^x}\frac{\lVert\mathbf{x}_{i+1}-\mathbf{x}_i\rVert^2}{\lVert\mathbf{x}_{i+1}-\mathbf{y}_i\rVert^2}$（**余弦不带绝对值**，见 §6.2 与《移位映射》§4.6） | **重连（立体角）Jacobian** | p.15 |
+| Eq. 52 | $\left\lvert\frac{\partial\omega_i^y}{\partial\omega_i^x}\right\rvert=\left\lvert\frac{\cos\theta_2^y}{\cos\theta_2^x}\right\rvert\frac{\lVert\mathbf{x}_{i+1}-\mathbf{x}_i\rVert^2}{\lVert\mathbf{x}_{i+1}-\mathbf{y}_i\rVert^2}$（**余弦比带绝对值**；符号另行判定，见 §6.2） | **重连（立体角）Jacobian** | p.15 |
 | Eq. 53 | $\lvert\frac{\partial\omega_i^y}{\partial\omega_i^x}\rvert=\frac{p_{\omega_i^x}(\mathbf{x}_{i+1})}{p_{\omega_i^y}(\mathbf{y}_{i+1})}$ | replay（立体角）Jacobian | p.15 |
 | Eq. 54 | $\lvert\frac{\partial\bar u_i^y}{\partial\bar u_i^x}\rvert=\frac{p_{\omega_i^y}(\mathbf{y}_{i+1})}{p_{\omega_i^x}(\mathbf{x}_{i+1})}\lvert\frac{\partial\omega_i^y}{\partial\omega_i^x}\rvert$ | **PSS 下 replay Jacobian** | p.15 |
 | Eq. 55–61 | Thm A.1 / A.2 | 附录 A | p.22–23 |
@@ -2693,13 +2785,13 @@ struct ReservoirPT {
 | 5.10–5.12 | 跨域 balance heuristic + 归一性 | §5.3 | p.25 |
 | **6.4** | $\bar p_j(T(x))\lvert\partial T/\partial x\rvert\approx\bar p_i(x)$ | **好的 shift 的判据** | p.28 |
 | 6.5 | $f_j(T(x))\lvert\partial T/\partial x\rvert\approx f_i(x)$ | 与梯度域渲染同构 | p.29 |
-| **6.6/6.10** | $\min(\lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert,\lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert)\ge d_{\min}$ | **距离条件** | p.30/p.31 |
-| **6.7/6.11** | $\min(\alpha_{\mathbf{x}_{k-1}},\alpha_{\mathbf{y}_{k-1}},\alpha_{\mathbf{x}_k})\ge\alpha_{\min}$ | **粗糙度条件** | p.30/p.31 |
+| **6.6 / 6.10** | 6.6：$\min(\lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert,\lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert)\ge d_{\min}$；6.10：$\lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert\ge d_{\min}$ | **距离条件**（6.6 是合并式，6.10 是 offset 侧单侧式） | p.30/p.31 |
+| **6.7 / 6.11** | 6.7：$\min(\alpha_{\mathbf{x}_{k-1}},\alpha_{\mathbf{y}_{k-1}},\alpha_{\mathbf{x}_k})\ge\alpha_{\min}$；6.11：$\min(\alpha_{\mathbf{y}_{k-1}}(\ell_{k-1}),\alpha_{\mathbf{x}_k}(\ell_k))\ge\alpha_{\min}$ | **粗糙度条件**（6.11 只含 offset 侧两个顶点） | p.30/p.31 |
 | 6.8/6.9 | base path 上取最小 $k\ge2$ 满足两条件 | 重连顶点选择 | p.31 |
 | **6.12** | $\bar x=[\mathbf{x}_0,(\mathbf{x}_1,\ell_1),\dots,(\mathbf{x}_{D-1},\ell_{D-1}),\mathbf{x}_D]$ | **扩展路径样本** | p.31 |
 | 6.13 | $I=\sum_D\sum_{\bar\ell}\int_{A^D}m_t(x)f_{\bar\ell}(x)\,\mathrm{d}x$ | 带标签路径积分 | p.32 |
 | 6.14 | $I=\sum_D\int_{U^D}F(\bar u)\,\mathrm{d}\bar u$ | PSS 积分 | p.32 |
-| **6.15** | $\frac{\partial\omega^y_{k-1}}{\partial\omega^x_{k-1}}=\frac{\cos\theta^y_k\lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert^2}{\cos\theta^x_k\lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert^2}$ | **重连 Jacobian（立体角）** | p.32 |
+| **6.15** | $\left\lvert\frac{\partial\omega^y_{k-1}}{\partial\omega^x_{k-1}}\right\rvert=\left\lvert\frac{\cos\theta^y_k}{\cos\theta^x_k}\right\rvert\frac{\lVert\mathbf{x}_k-\mathbf{x}_{k-1}\rVert^2}{\lVert\mathbf{x}_k-\mathbf{y}_{k-1}\rVert^2}$（**余弦比带绝对值**；符号另行判定，见 §6.2） | **重连 Jacobian（立体角）** | p.32 |
 | **6.16** | $\lvert\frac{\partial\bar u^y}{\partial\bar u^x}\rvert=\lvert\frac{\partial\bar u^y_{k-1}}{\partial\bar u^x_{k-1}}\rvert\cdot\lvert\frac{\partial\bar u^y_k}{\partial\bar u^x_k}\rvert$ | **PSS hybrid Jacobian** | p.33 |
 | 6.17/6.18 | 两个因子的 PDF 比 × 立体角 Jacobian | 分解形式 | p.33 |
 | — | $F(Y)=\beta m_t(\omega^y_k)\frac{f_{s,\omega^y_{k-1}}(\mathbf{y}_k)}{p_{\omega^y_{k-1}}(\mathbf{y}_k)}\frac{f_{s,\omega^y_k}(\mathbf{y}_{k+1})}{p_{\omega^y_k}(\mathbf{y}_{k+1})}L$ | 重连后贡献 | p.33 |
@@ -2950,7 +3042,7 @@ struct ReservoirPT {
 | # | 疑点 | 现状 | 建议 |
 |---|---|---|---|
 | F8 | **重采样权重的编号**：本手册正文写作 **GRIS Eq. 7**；另有笔记记为 **Eq. 19** | **两个都对**：`doc01` 原文 §4.1（概览）给出 $w_i=m_i(T_i(X_i))\hat p(T_i(X_i))W_i\cdot\lvert\partial T_i/\partial X_i\rvert$ 并标 **(7)**；§4.4 给出同一公式的**分段形式**（含「否则取 0」）并标 **(19)**，且原文正文自引为 "by setting $w_i$ with **Equation 19**" | 本手册正文统一写 **Eq. 7**（一般形式），需要「shift 失败取 0」的分段语义时引用 Eq. 19；附录 B 两条都列 |
-| F9 | **hybrid shift Jacobian 的原文抽取严重错行**：用关键字在 `doc04.txt` 里**完全搜不到**该段可用文本 | 本手册 §9.7 的写法来自对 **Course Notes p.32–33 页图**的两次独立核读（Eq 6.16、GRIS Eq. 52–54 均按 300 dpi 放大核对） | **要写这段代码前，请打开原 PDF p.32–33（PDF 物理页 39–40）对照页图**；不要相信任何文本抽取结果。**待二次确认** |
+| F9 | **hybrid shift Jacobian 的文本抽取会错行**（上下标/分式被打散），但**原文并没有缺** | 2026-12-09 已与 `doc04` 文本对读核对（见 G.2 第 2 条）：Eq 6.15 在文本 p.32、6.16 在 p.33，逐项一致；2026-12-10 又用页图复核过 | **实现前仍建议对照 PDF 物理页 39–40 的页图**：`pdftotext` 会把 $y$/$x$ 上下标打散，直接读容易把新/旧接收点对调。自检用"互逆积 = 1"，不要只靠读公式 |
 | F10 | GRIS Eq. 3 左侧微分符号：原文写作 $\int_\Omega f(x)\,\mathrm{d}y$ | 上下文应为 $\mathrm{d}x$ | 判为原文排印错误（低风险），引用时用 $\mathrm{d}x$ |
 | F11 | GRIS Eq. 10 内层因子写成 $\frac{p_s(i)}{p_s(i)}$（恒等于 1） | 看图确认原文确系如此 | 建议直接写成 $\sum_i g_i(X_i)W_i$ |
 | F12 | Course Notes Eq 6.4 的绝对值符号：文本抽取为 `p¯j(T(x)) ∂T/∂x ≈ p¯i(x)`，**没有绝对值**，且该页未逐张渲染确认 | 本手册按惯例补了 $\lvert\cdot\rvert$ | **待确认**（但数学上 Jacobian 行列式必须取绝对值） |
@@ -2965,7 +3057,7 @@ struct ReservoirPT {
 | F16 | **GRIS Fig. 15 的 SanMiguel 行 spp 标注**：PDF 该处文字层缺失，400 dpi 裁切也只看到场景名 | 其余四行（Bistro 8/2/1、Kitchen 9/3/1、VeachAjar 9/3/1、Zeroday 7/2/1）已逐字核读；**SanMiguel 待确认** |
 | F17 | $d_{\min}$、$\alpha_{\min}$ 的**具体推荐值**：GRIS 只给「roughness 0.2」「场景尺寸 1%–5%」 | 绝对距离值**必须自己按场景调**（待确认） |
 | F18 | NEE 顶点与 lobe 粗糙度分类的交互：p.31 说多 lobe 顶点取 $\max_\ell\alpha(\ell)$，又说 NEE 时「all lobes are contained in $\mathbf{x}_{D-1}$」 | 两条如何同时满足（NEE 顶点的 $\alpha$ 取哪个 lobe）资料未明说，**待确认**；本手册采用 GRIS §7.6 的「任一 lobe 够粗即算粗」 |
-| F19 | 「$\xi_2$ 为什么存在 reservoir 里而不是仅存在顶点上」 | 脚注只说动态场景用它生成剩余路径，**语义未完全澄清**（待确认） |
+| F19 | 「$\xi_2$ 为什么存在 reservoir 里而不是仅存在顶点上」 | **已澄清**：suffix 在 base/offset 间不变时直接复用 $(\omega_k,L_k)$，不需要 $\xi_2$；$\xi_2$ 只用于**跨帧且 suffix 会动**的 temporal（移动实例，$L_k$ 失效）。同帧 spatial 永远复用。见 §9.4(3) 与 §9.10 |
 | F20 | Course S6 p.46 结构体里的 `(Δ, λ₁, λ₂)`：`Δ` 是模糊小字，据 p.39 同位置判断为 `triId` | **待确认**（依据 p.39 同位置标的是 `(triId, λ₁, λ₂)`） |
 | F21 | §9.1 的「pairwise MIS 比 generalized Talbot 便宜 **6–7×**」：原文只说 "can achieve similar variance 6-7× cheaper" | 语义已确认（同方差更便宜），但「cheaper」具体指时间还是别的，原文未进一步量化（**量纲表述需谨慎**） |
 | F22 | ReSTIR GI Eq 9 与 Eq 10 在 Fig. 8/13 的实测中**具体用了哪个** | §6 明确讨论 trade-off，但**没有逐图标注**；Fig. 9 图注听起来像 Eq 9，§4.2 又说 Eq 10 更好 → **前后不一致，待核实** |
@@ -3002,7 +3094,7 @@ struct ReservoirPT {
 
 | # | 位置 | 原文 | 已改为 | 为什么 |
 |---|---|---|---|---|
-| 1 | §6.2 自检式、附录 B 的 Eq. 52 | 余弦上加了绝对值 | 自检式保留 $\lvert\cos\rvert$ 但注明"只用于比大小"；附录 B 的 Eq. 52 去掉余弦的绝对值 | 原文（`doc01` Eq. 52 / `doc04` Eq. 6.15）都**没有**余弦绝对值；带 abs 会把背面连接当合法样本 → 漏光。本仓库 `ReSTIR_GI2_common.slang:305` 用带符号余弦并拒绝 $\cos\le0$ |
+| 1 | §6.2 自检式、附录 B 的 Eq. 52 | 余弦上加了绝对值 | **~~附录 B 的 Eq. 52 去掉余弦的绝对值~~（2026-12-10 撤回：这句判断错了，原文有绝对值，见 G.3 #13）**；保留"符号要单独判"的要求 | ~~原文都没有余弦绝对值~~ → 500 dpi 页图复核：Eq 52 与 6.15 的余弦**比值外面有绝对值**。真正必须带符号的是"合法性判定"，不是比值。本仓库 `ReSTIR_GI2_common.slang:301-313` 先判 signed cos、再在比值里取 abs，仍是对的 |
 | 2 | §9.7 末尾 | "doc04 抽取严重错行，搜不到可用文本，请对照 PDF 页图（待确认）" | 改为"已与文本对读核对"，并给出 `doc04.txt:3179/3201/3266/3281` 四个位置 | 抽取其实是完整的，之前的判断是关键字选错。Eq 6.15–6.18 与本手册逐项一致 |
 | 3 | §12.1 | "std430，含 padding""`vec3` 按 16 B 对齐""手动补 padding" | 改为"本仓库强制 `GLSLForceScalarLayout=1`（`Application.cpp:231-234`），`float3` = 12 B / 4 B 对齐，**不要补 padding**，用 `static_assert(offsetof)` 钉住" | 按 std430 补出来的 padding 在 Slang 侧不存在，C++/Slang 偏移会分叉。`ReSTIR_GI2Shaderio.h:335-419` 的 30 余行 `static_assert` 是现成范式 |
 
@@ -3023,3 +3115,30 @@ struct ReservoirPT {
 | 5 | §12.2 pass 表 | pass 名 `temporalReuse` → `temporalPass`（开关名仍叫 `temporalReuse`） | `d7dc7e0` 之后 `temporalReuse` 已是 0/1 开关字段，一词两义会让读者找错东西 |
 
 > 审计报告：`build/logs/restir_pt/AUDIT_MDS.md`（不入库）。
+
+### G.3 2026-12-10 修订（按 13 份 PDF 重新取证）
+
+本轮把 13 份 PDF 重新抽成带页码的文本（`build/logs/pdf_text/`），并逐条回原图核对；下面是改掉的地方与"核过、不用再怀疑"的清单。
+
+| # | 位置 | 改了什么 | 为什么 |
+|---|---|---|---|
+| 6 | §10.2 Eq 7.3 / 7.4 / 7.6 | **重写三个分式**：`1/(M−1)`、`1/M` 提到分式外；`p̂_c/(M−1)` 放回分母；Eq 7.6 补上外层 `1/M` | 旧写法漏了外层系数、把 `p̂_c/(M−1)` 挪错位置，不满足 `Σm_i=1`；照旧式实现 pairwise 会得到错的权重。已对照 Course Notes 印刷 p.39–40（PDF 46–47）页图逐项核对 |
+| 7 | §4.4（Eq 4.7 之后） | 新增**求值点警告**：canonical 的 `m_c` 要用 `m_c(Y_c)`，含逆移位项 `p̂_prev(Y_c)`；`1−m_prev` 只在自像素静态特例精确 | 这是本仓库 PT 时间复用当前唯一没修的**同类**错误（GI2 的空间版本已修）；不写进理论文档，下一个会话还会照旧式写 |
+| 8 | §9.4 Eq 6.6 | 加 `d_max` / `d_min` 命名提醒 | GRIS 原文叫 `d_max`（下界），Course Notes 叫 `d_min`；符号相反容易写成上界 |
+| 9 | §9.10 第 4 行 | `W_X` 注释改成"路径空间测度 / PSS 测度二选一" | 旧注释把 `1/p_source` 与"PSS 下 PDF=1"混在一句里，读者会以为两者同时成立 |
+| 10 | §11.2 标题 | 「原文 7 条」→「共 9 条（p.48–49）」 | 正文本来就列了 7+2；但页分布也不对：**p.48 有 5 条、p.49 有 4 条**（第 5 条跨页），标题不该写成"7+2" |
+| 11 | 附录 F 的 F9 | 从"抽取严重错行、待二次确认"改成"文本会错行但原文没缺；已核过，实现前仍建议看页图" | 与 G.2 第 2 条自相矛盾；本轮又用 p.32–33 页图复核了一遍 |
+| 12 | 文首"用法" | 指向新文件 `资料查询.md`、`ReSTIR_PT_落地方案.md`、`会话执行前的必读清单.md` | 原来指向的 `ReSTIR_GI_PT_收尾与交接_2026-12-09.md`、`如何访问信息.md` 已删除 |
+| **13** | §6.2 注、§9.7 Eq 6.15、附录 B Eq 52/6.15、G.1 #1 | **更正"余弦不带绝对值"**：GRIS Eq 52 与 CN Eq 6.15 的余弦**比值外面有绝对值**（500 dpi 页图复核）；"符号"只用于**合法性判定** | G.1 #1 的"原文没有余弦绝对值"是错的；照它去改会误导实现。正确写法是「比值取绝对值，符号单独判」（GI2 的 `shiftJacobian` 正是这样） |
+| **14** | 附录 B 的 6.10 / 6.11 两行、§9.4 的 GRIS §7.5 引文 | 6.10 改成 offset 侧单侧距离式、6.11 改成只含 `α_{y_{k-1}}, α_{x_k}` 的两项式；引文里的 `d_min` 改回原文的 `d_max` | 旧表把 6.10/6.11 写成了 6.6/6.7 的合并式；直接引文必须与原文一致 |
+
+**本轮核过、不用再怀疑的**：
+
+- 目录错位：`ReSTIR GI\ReSTIR.pdf` = ReSTIR 2020（17 页）、`ReSTIR PT\ReSTIR PT.pdf` = ReSTIR GI 2021（13 页）；页数合计 448。
+- GRIS 主文公式连续编号 1–67、补充材料 S.1–S.138；**没有** `Eq 4.7 / 6.6–6.11 / 6.16–6.18` 这些编号（它们是 Course Notes 的）。
+- GRIS Eq 52 / CN Eq 6.15 的余弦**比值带绝对值**（`|cosθ^y/cosθ^x|`，500 dpi 页图核对）；合法性靠**带符号** cos 单独判。Eq 53 = `p_{ω^x}(x)/p_{ω^y}(y)`；Eq 54 = `p_{ω^y}(y)/p_{ω^x}(x)·∂ω^y/∂ω^x`，故 PSS 下 replay `J≡1`（p.15 页图核对）。
+- Course Notes 印刷页 = PDF 物理页 − 7；正文止于印刷 p.54（PDF 61）；§8 只有一段"去看 slides"，优化全在 §7。
+- Algorithm 1（88 B reservoir）在**补充材料** §S.4（s.p.5），不在主文；主文 §8.2 只有一句 "88 bytes per path"。
+- 置信度在 GRIS 里叫 `M_r`（§6.2 散文，无公式编号），`M_rm = min(M_c, Σ M_rj)`；`c_i` 在 GRIS Table 1 里是 **contribution MIS 权重**，不是置信度。
+
+> 取证笔记（含每份资料的公式清单、算法逐行转写、抽取损坏清单）：`build/logs/pdf_notes/*.md`（本地产物，不入库）。

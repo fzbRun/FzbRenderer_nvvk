@@ -14,6 +14,9 @@
 
 #include <nvutils/file_operations.hpp>
 #include <nvutils/logger.hpp>
+#include <nvvk/barriers.hpp>
+#include <nvvk/default_structs.hpp>
+#include <nvvk/formats.hpp>
 #include <nvvk/helpers.hpp>
 
 namespace {
@@ -30,6 +33,33 @@ int readXmlInt(const pugi::xml_node& node, const char* name, int fallback) {
 	if (!child)
 		return fallback;
 	return child.attribute("value").as_int(fallback);
+}
+
+// VISIBILITY REUSE dynamic gate: "this scene has NO instance animation at all".  Uses the SAME
+// instance-index -> InstanceSet mapping as createGBuffersPass (period / static sets), and compares
+// the CURRENT local-to-world against the value InstanceSet::getInstance() saved before recomputing
+// it (transform_lastTime = transform) in the last Scene::preRender().  A pure instance motion is
+// exactly what hybridDynamic does NOT describe, so this is the real static-scene signal.
+// Conservative by construction: an instance the host cannot resolve (e.g. a random-motion set, which
+// has no index map) is treated as ANIMATED, so the shader can never skip a ray on an unproven-static
+// scene.  This runs once per frame (a few dozen matrices).
+bool sceneHasAnimatedInstance() {
+	const auto& scene = FzbRenderer::Application::sceneResource;
+	for (size_t i = 0; i < scene.instances.size(); ++i) {
+		const FzbRenderer::InstanceSet* instanceSet = nullptr;
+		if (scene.periodInstanceIndexToInstanceSetIndex.count(i)) {
+			instanceSet = &scene.periodInstanceSets[scene.periodInstanceIndexToInstanceSetIndex.at(i)];
+		}
+		else if (scene.staticInstanceIndexToInstanceSetIndex.count(i)) {
+			instanceSet = &scene.staticInstanceSets[scene.staticInstanceIndexToInstanceSetIndex.at(i)];
+		}
+		else {
+			return true;  // no transform history: cannot prove it static -> conservative "dynamic"
+		}
+		if (instanceSet->transform_lastTime != instanceSet->transform)
+			return true;
+	}
+	return false;
 }
 
 }  // namespace
@@ -50,7 +80,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	debugDump        = readEnvInt("RESTIR_PT_DEBUG_DUMP", debugDump);
 	temporalReuse    = readEnvInt("RESTIR_PT_TEMPORAL_REUSE", temporalReuse);
 	spatialNeighbors = readEnvInt("RESTIR_PT_SPATIAL_NEIGHBORS", spatialNeighbors);
-	seedBase         = readEnvInt("RESTIR_PT_SEED_BASE", seedBase);
+	// M1.5: seedBase feeds the RNG seed, so clamp the env override to >= 0 (a negative value would
+	// wrap in the shader's uint conversion).  The 0 default is unchanged.
+	seedBase         = std::max(0, readEnvInt("RESTIR_PT_SEED_BASE", seedBase));
 	frameCap         = readEnvInt("RESTIR_PT_MAX_FRAMES", frameCap);
 	exitAfterSave    = readEnvInt("RESTIR_PT_EXIT_AFTER_SAVE", exitAfterSave);
 	verbose          = readEnvInt("RESTIR_PT_VERBOSE", verbose);
@@ -97,10 +129,43 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	// Three-valued on purpose: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) control,
 	// 2 = constant-weight control.  A "!= 0 ? 1 : 0" here silently collapsed 2 into 1 and made the
 	// two controls the same configuration (2026-12-09: that is why "two MIS gave one image").
-	spatialMis    = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis), 0, 6);
+	// Additional test-only arms: 5 = J:=1, 6 = canonical-only, 7 = 1/J (the J-direction probe
+	// symmetric to 5 = J:=1).
+	spatialMis    = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_MIS", spatialMis), 0, 7);
 	// S1b-1 test-only replay self-check (default 0).  Off keeps the production path byte-identical.
 	replayCheck = readEnvInt("RESTIR_PT_REPLAY_CHECK", replayCheck) != 0 ? 1 : 0;
+	// P0.5 test-only target self-check (default 0): initialMain replays the selected sample through
+	// evalPathTarget() from the same receiver and requires the same pHat (relative error <= 1e-5).
+	// Report-only (counters + one log line); off keeps the production path byte-identical.
+	targetSelfcheck = readEnvInt("RESTIR_PT_TARGET_SELFCHECK", targetSelfcheck) != 0 ? 1 : 0;
 	misForce = std::clamp(readEnvInt("RESTIR_PT_MIS_FORCE", misForce), 0, 3);
+	// D1: reverse-shifted canonical MIS share (m_c = p_c/(p_c + c*p_pc)).  Clamped to a 0/1 switch;
+	// 0 is the production default and must stay byte-identical.
+	mcReverse = readEnvInt("RESTIR_PT_MC_REVERSE", mcReverse) != 0 ? 1 : 0;
+	// M1.5: 1 = an empty previous reservoir does not enter the merge at all (the frame is the
+	// canonical sample alone, M = 1, no carry).  0 keeps the current merge-every-frame path.
+	emptySkip = readEnvInt("RESTIR_PT_EMPTY_SKIP", emptySkip) != 0 ? 1 : 0;
+	// M5 hybrid shift (RESTIR_PT_HYBRID, default 0): 0 = legacy paths (must stay bit-identical),
+	// 1 = hybrid shift in temporal and spatial.  RESTIR_PT_HYBRID_DYNAMIC (default 0) only changes
+	// whether the TEMPORAL suffix is replayed; spatial always copies the same-frame suffix.
+	hybridShift   = readEnvInt("RESTIR_PT_HYBRID", hybridShift) != 0 ? 1 : 0;
+	hybridDynamic = readEnvInt("RESTIR_PT_HYBRID_DYNAMIC", hybridDynamic) != 0 ? 1 : 0;
+	// VISIBILITY REUSE / visMode (RESTIR_PT_VISIBILITY_REUSE), default 0: 0 = off, 1 = A arm (cache
+	// bit: temporal may skip the static connection ray).  A is biased (Course Notes S8 p.47); 0 must
+	// stay byte-identical to the pre-switch renderer.  The former B arm (visMode 2) was REMOVED (it
+	// diverged to 1.1e36 at 4096 frames through the weightSum -> temporal carry feedback and was 45%
+	// slower than A), so the value is two-valued now: 2 is reported and clamped to 1 (A).
+	visReuse = readEnvInt("RESTIR_PT_VISIBILITY_REUSE", visReuse);
+	if (visReuse == 2) {
+		LOGE("RESTIR_PT_VISIBILITY_REUSE=2 (visibility "
+		     "B arm) was removed: it diverges (1e36) and is slower than A; clamping to 1 (A arm)\n");
+		visReuse = 1;
+	}
+	visReuse = std::clamp(visReuse, 0, 1);
+	// T1 test-only (RESTIR_PT_SPATIAL_TECH_MIS, default 0): 1 = multiply the spatial reconnection
+	// target and the m_c pull target by the last segment's technical MIS m_t.  0 keeps the legacy
+	// bare target byte-identical; spatialMis's own arms (1/5/6/7) are untouched.
+	spatialTechMis = readEnvInt("RESTIR_PT_SPATIAL_TECH_MIS", spatialTechMis) != 0 ? 1 : 0;
 	frameCap         = std::max(frameCap, 1);
 	// The base accumulates while maxFrameCount > 1 and replaces the image every frame at 1, which
 	// is exactly the "1 spp" / "mean of N frames" switch the M0 gate needs.
@@ -118,9 +183,15 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "maxFrames = %d, saveFrame = %d, debugDump = %d, temporalReuse = %d, spatialNeighbors = %d, "
 	     "seedBase = %d\n",
 	     frameCap, ptSaveFrame, debugDump, temporalReuse, spatialNeighbors, seedBase);
-	LOGI("ReSTIR_PT: A reprojection fallback = prevViewProj (SceneInfo.prevViewProjMatrix); the PT base "
-	     "class has no velocity buffer, so dynamic instances are unsupported (TODO: velocity pass)\n");
+	LOGI("ReSTIR_PT: A reprojection = velocity G-buffer (Step 1, createGBuffers.slang) when "
+	     "RESTIR_PT_HYBRID_DYNAMIC=1, else prevViewProj (SceneInfo.prevViewProjMatrix); the velocity "
+	     "path is dynamic-instance preview only until the previous-frame AS lands (TODO(dynamic-as))\n");
 	LOGI("ReSTIR_PT: env exitAfterSave = %d, verbose = %d (RESTIR_PT_VERBOSE)\n", exitAfterSave, verbose);
+	// P0.5: the unified target helper's acceptance switch (report-only; the counters are logged at the
+	// save frame by logM1AStats and are NOT a dump column -- the dump stays 49 columns wide).
+	LOGI("ReSTIR_PT: env targetSelfcheck = %d (RESTIR_PT_TARGET_SELFCHECK; 1 = replay the selected sample "
+	     "through evalPathTarget() and compare pHat, report-only)\n",
+	     targetSelfcheck);
 	// Test-only diagnostic: the offset shifts the temporal source pixel so the static fixture can
 	// exercise cross-pixel direction reuse; 0 must keep the M1-A self-pixel behavior bit-for-bit.
 	LOGI("ReSTIR_PT: env reprojOffset = %d px (RESTIR_PT_REPROJ_OFFSET; test-only diagnostic, 0 = the "
@@ -131,9 +202,42 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	     "reused samples = GI2 negative-control equivalent), maxPathLength = %d (RESTIR_PT_MAX_PATH_LENGTH, "
 	     "segments; hops = maxPathLength - 1), depth3 = %d (derived: maxPathLength >= 3), rcLeScale = %.3f "
 	     "(RESTIR_PT_RC_LE_PCT/100; test-only negative control), rcMode = %d "
-	     "(RESTIR_PT_RC_MODE; 1 = k=2 reconnection (default), 0 = direction-carry control, 2 = resample omega2), "
-	     "rcJMode = %d (RESTIR_PT_RC_JMODE; 1 = J:=1, 2 = |cos|, 3 = -J; test-only negative controls)\n",
-	     reprojOffset, forceInvalid, forceEmptySrc, visibility, maxPathLength, depth3, rcLeScale, rcMode, rcJMode);
+	     "(RESTIR_PT_RC_MODE; 0 = reuse the stored omega2 (default), 1 = E2 re-derive/rescale p2, "
+	     "2 = E3 resample omega2), "
+	     "rcJMode = %d (RESTIR_PT_RC_JMODE; 1 = J:=1, 2 = |cos|, 3 = -J; test-only negative controls), "
+	     "mcReverse = %d (RESTIR_PT_MC_REVERSE; 1 = pC/(pC+c*pPc) (default), 0 = 1-mPrev A/B arm), "
+	     "emptySkip = %d (RESTIR_PT_EMPTY_SKIP; obsolete in M3: the temporal pass never merges an "
+	     "empty source reservoir -- that policy is hard-coded, see ReSTIR_PT_temporal.slang)\n",
+	     reprojOffset, forceInvalid, forceEmptySrc, visibility, maxPathLength, depth3, rcLeScale, rcMode, rcJMode,
+	     mcReverse, emptySkip);
+	// M5 hybrid shift: one line, the two switches that select the branch.  0/0 = legacy paths.
+	// With hybridShift != 0 and hybridDynamic == 0 the static shift is dispatched per sample by rcId:
+	// BSDF vertex (rcId != 0xFF && rcId != D, J = Eq 52) / light endpoint (rcId == D, J = Eq 52 with the
+	// light normal) / direction identity (rcId == 0xFF fallback, J = 1).
+	LOGI("hybridShift = %d (RESTIR_PT_HYBRID; 0 = legacy direction-identity/reconnection, 1 = hybrid "
+	     "shift: BSDF-vertex / light-endpoint / direction-identity fallback), hybridDynamic = %d "
+	     "(RESTIR_PT_HYBRID_DYNAMIC; temporal only)\n",
+	     hybridShift, hybridDynamic);
+	// Visibility reuse (A = cached bit in temporal): a BIASED option, default 0.  Visibility reuse
+	// introduces bias (Course Notes S8 p.47); visMode == 0 must keep
+	// the behavior byte-identical.  sceneDynamic is the real static-scene gate: it is 1 when ANY
+	// instance moves (or cannot be proven static), independent of hybridDynamic.  At construction
+	// time the previous-frame transform has not diverged yet (Scene::preRender writes it), so this is
+	// the start-of-run value; render() re-derives it every frame and logs the one-shot DISABLED line
+	// when it flips.
+	sceneDynamic = sceneHasAnimatedInstance() ? 1 : 0;
+	LOGI("visMode = %d (RESTIR_PT_VISIBILITY_REUSE; 0 = off, 1 = A cache bit [temporal skips the "
+	     "static connection ray]), sceneDynamic = %d.  A is a BIASED performance option, default 0; "
+	     "it skips only when sceneDynamic == 0, the pixel velocity is ~0 and the receiver is the same "
+	     "world point.  Visibility reuse introduces bias (Course S8 p.47)\n",
+	     visReuse, sceneDynamic);
+	if (visReuse == 1 && sceneDynamic != 0)
+		LOGI("visibility reuse DISABLED by sceneDynamic=1 (hitRate would be ~0)\n");
+	// T1 test-only: one line, default 0 = legacy bare target (byte-identical).
+	LOGI("spatialTechMis = %d (RESTIR_PT_SPATIAL_TECH_MIS; test-only T1 switch, 0 = legacy BARE "
+	     "reconnection target/pull [default], 1 = target * m_t and m_c pull * m_t, m_t from "
+	     "rcLightPdf + the re-evaluated pBsdf; spatialMis semantics unchanged)\n",
+	     spatialTechMis);
 }
 
 void FzbRenderer::ReSTIR_PT::init() {
@@ -317,6 +421,12 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 	bindings.addBinding({ .binding = shaderio::ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT,
 	                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 	                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
+	// Step 1: the velocity G-buffer (RWTexture2D<float4> in temporal.slang).  It lives in set 1 on
+	// purpose: set 0 is the PT base class' {textures, outImage} pack, which only the five compute
+	// passes are allowed to reshape, and the velocity binding is declared by temporal.slang only.
+	bindings.addBinding({ .binding = shaderio::ReSTIR_PTSet1BindingPoints::eVelocityImage,
+	                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+	                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT });
 	// NOTE: getSet(0) on a default-constructed pack indexes an empty vector (UB -> access violation),
 	// so the "not initialized yet" test must be getLayout().
 	if (passDescPack.getLayout() == VK_NULL_HANDLE) {
@@ -367,8 +477,250 @@ void FzbRenderer::ReSTIR_PT::updatePassDescriptors() {
 		const VkDescriptorBufferInfo debugInfo{ debugBuf.buffer, 0, VK_WHOLE_SIZE };
 		write.append(passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT, setIndex, 0, 1),
 		             debugInfo);
+		// Step 1: only valid once resize() has created the real-resolution velocity image.  At init
+		// the image does not exist yet and the descriptor is left unwritten; resize() calls
+		// updateVelocityDescriptor() which fills exactly this binding.
+		if (velocityImage.descriptor.imageView != VK_NULL_HANDLE) {
+			const VkDescriptorImageInfo velInfo{ VK_NULL_HANDLE, velocityImage.descriptor.imageView,
+			                                     VK_IMAGE_LAYOUT_GENERAL };
+			write.append(passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eVelocityImage, setIndex, 0, 1),
+			             velInfo);
+		}
 	}
 	vkUpdateDescriptorSets(device, write.size(), write.data(), 0, nullptr);
+}
+
+void FzbRenderer::ReSTIR_PT::updateVelocityDescriptor() {
+	// Called from resize() right after the velocity image was (re)created: the pass descriptor sets
+	// were written at init with the 1x1 image (or not at all), so only this binding is refreshed.
+	if (passDescPack.getSets().size() < 2 || velocityImage.descriptor.imageView == VK_NULL_HANDLE)
+		return;
+	const VkDevice device = Application::app->getDevice();
+	nvvk::WriteSetContainer write{};
+	const VkDescriptorImageInfo velInfo{ VK_NULL_HANDLE, velocityImage.descriptor.imageView, VK_IMAGE_LAYOUT_GENERAL };
+	for (uint32_t setIndex = 0; setIndex < 2; ++setIndex)
+		write.append(passDescPack.makeWrite(shaderio::ReSTIR_PTSet1BindingPoints::eVelocityImage, setIndex, 0, 1),
+		             velInfo);
+	vkUpdateDescriptorSets(device, write.size(), write.data(), 0, nullptr);
+}
+
+void FzbRenderer::ReSTIR_PT::createVelocityResources(VkCommandBuffer cmd, VkExtent2D size) {
+	if (size.width == 0 || size.height == 0)
+		return;
+	if (velocityImage.image != VK_NULL_HANDLE && velocityExtent.width == size.width
+	    && velocityExtent.height == size.height)
+		return;
+	destroyVelocityResources();
+
+	const VkImageViewCreateInfo viewInfo{ .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+	                                      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+	                                      .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+	                                      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+	VkImageCreateInfo imageInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	imageInfo.imageType     = VK_IMAGE_TYPE_2D;
+	imageInfo.format        = VK_FORMAT_R32G32B32A32_SFLOAT;
+	imageInfo.extent        = { size.width, size.height, 1 };
+	imageInfo.mipLevels     = 1;
+	imageInfo.arrayLayers   = 1;
+	imageInfo.samples       = VK_SAMPLE_COUNT_1_BIT;
+	imageInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
+	imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	imageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkResult result = Application::allocator.createImage(velocityImage, imageInfo, viewInfo);
+	if (result != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: velocity image creation failed (%d)\n", int(result));
+		destroyVelocityResources();
+		return;
+	}
+
+	VkImageViewCreateInfo depthViewInfo = viewInfo;
+	depthViewInfo.format                = nvvk::findDepthFormat(Application::app->getPhysicalDevice());
+	depthViewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	VkImageCreateInfo depthInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	depthInfo.imageType     = VK_IMAGE_TYPE_2D;
+	depthInfo.format        = depthViewInfo.format;
+	depthInfo.extent        = { size.width, size.height, 1 };
+	depthInfo.mipLevels     = 1;
+	depthInfo.arrayLayers   = 1;
+	depthInfo.samples       = VK_SAMPLE_COUNT_1_BIT;
+	depthInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
+	depthInfo.usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	depthInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+	depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	result                  = Application::allocator.createImage(velocityDepthImage, depthInfo, depthViewInfo);
+	if (result != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: velocity depth image creation failed (%d)\n", int(result));
+		destroyVelocityResources();
+		return;
+	}
+
+	// The velocity image alternates GENERAL (temporal storage read) <-> COLOR_ATTACHMENT_OPTIMAL
+	// (raster write) every frame; start it in GENERAL.  The depth image stays a depth attachment for
+	// the whole run (the raster pass clears it via VkRenderingAttachmentInfo loadOp = CLEAR).
+	nvvk::cmdImageMemoryBarrier(cmd, { velocityImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL });
+	nvvk::cmdImageMemoryBarrier(cmd, { velocityDepthImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+	                                   VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+	                                   { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 } });
+	velocityImage.descriptor.imageLayout      = VK_IMAGE_LAYOUT_GENERAL;
+	velocityDepthImage.descriptor.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+	velocityExtent                            = size;
+	LOGI("ReSTIR_PT: velocity G-buffer created %ux%u (RGBA32F storage+attachment, depth %d), "
+	     "view = %p; descriptor refreshed after the pass sets exist\n",
+	     size.width, size.height, int(depthViewInfo.format), (void*)velocityImage.descriptor.imageView);
+	updateVelocityDescriptor();
+}
+
+void FzbRenderer::ReSTIR_PT::destroyVelocityResources() {
+	if (velocityImage.image != VK_NULL_HANDLE) {
+		LOGI("ReSTIR_PT: velocity G-buffer destroyed\n");
+		Application::allocator.destroyImage(velocityImage);
+	}
+	if (velocityDepthImage.image != VK_NULL_HANDLE)
+		Application::allocator.destroyImage(velocityDepthImage);
+	velocityExtent = {};
+}
+
+void FzbRenderer::ReSTIR_PT::createVelocityPipeline() {
+	const VkDevice device = Application::app->getDevice();
+	if (staticDescPack.getLayout() == VK_NULL_HANDLE || passDescPack.getLayout() == VK_NULL_HANDLE) {
+		LOGE("ReSTIR_PT: velocity pipeline skipped (set0 = %p, set1 = %p)\n", (void*)staticDescPack.getLayout(),
+		     (void*)passDescPack.getLayout());
+		velocityPassReady = false;
+		return;
+	}
+	// Same shader-object route as ReSTIR_GI2::compileAndCreateShaders (:1591-1610): one Slang module
+	// with vertexMain + fragmentMain, two VkShaderEXT objects linked by nextStage.
+	const VkPushConstantRange pushRange{ VK_SHADER_STAGE_ALL, 0,
+	                                     sizeof(shaderio::CreateGBufferPushConstant_ReSTIR_PT) };
+	VkDescriptorSetLayout setLayouts[2] = { staticDescPack.getLayout(), passDescPack.getLayout() };
+	VkShaderCreateInfoEXT shaderInfo{ VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT };
+	shaderInfo.codeType              = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+	shaderInfo.setLayoutCount        = 2;
+	shaderInfo.pSetLayouts           = setLayouts;
+	shaderInfo.pushConstantRangeCount = 1;
+	shaderInfo.pPushConstantRanges   = &pushRange;
+
+	const std::filesystem::path path = std::filesystem::path(__FILE__).parent_path() / "shaders"
+	                                   / "createGBuffers.slang";
+	VkShaderModuleCreateInfo code = FzbRenderer::compileSlangShader(path, {});
+	if (code.pCode == nullptr || code.codeSize == 0) {
+		LOGE("ReSTIR_PT: createGBuffers.slang did not compile (see the Slang diagnostics above)\n");
+		velocityPassReady = false;
+		return;
+	}
+
+	vkDestroyShaderEXT(device, vertexShader_createGBuffer, nullptr);
+	vertexShader_createGBuffer     = VK_NULL_HANDLE;
+	shaderInfo.stage               = VK_SHADER_STAGE_VERTEX_BIT;
+	shaderInfo.nextStage           = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderInfo.pName               = "vertexMain";
+	shaderInfo.codeSize            = code.codeSize;
+	shaderInfo.pCode               = code.pCode;
+	VkResult result = vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &vertexShader_createGBuffer);
+	if (result != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: vkCreateShadersEXT(vertexMain) failed (%d)\n", int(result));
+		vertexShader_createGBuffer = VK_NULL_HANDLE;
+	}
+
+	vkDestroyShaderEXT(device, fragmentShader_createGBuffer, nullptr);
+	fragmentShader_createGBuffer = VK_NULL_HANDLE;
+	shaderInfo.stage             = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderInfo.nextStage         = 0;
+	shaderInfo.pName             = "fragmentMain";
+	result                       = vkCreateShadersEXT(device, 1U, &shaderInfo, nullptr, &fragmentShader_createGBuffer);
+	if (result != VK_SUCCESS) {
+		LOGE("ReSTIR_PT: vkCreateShadersEXT(fragmentMain) failed (%d)\n", int(result));
+		fragmentShader_createGBuffer = VK_NULL_HANDLE;
+	}
+
+	velocityPassReady = vertexShader_createGBuffer != VK_NULL_HANDLE && fragmentShader_createGBuffer != VK_NULL_HANDLE;
+	LOGI("ReSTIR_PT: velocity raster shaders created (vertex = %p, fragment = %p, pushConstant = %zu B, "
+	     "velocityPassReady = %d)\n",
+	     (void*)vertexShader_createGBuffer, (void*)fragmentShader_createGBuffer,
+	     sizeof(shaderio::CreateGBufferPushConstant_ReSTIR_PT), int(velocityPassReady));
+}
+
+void FzbRenderer::ReSTIR_PT::createGBuffersPass(VkCommandBuffer cmd) {
+	if (!velocityPassReady || velocityImage.image == VK_NULL_HANDLE || velocityDepthImage.image == VK_NULL_HANDLE)
+		return;
+	const VkExtent2D extent = gBuffers.getSize();
+	if (extent.width != velocityExtent.width || extent.height != velocityExtent.height)
+		return;
+
+	// GENERAL -> COLOR_ATTACHMENT_OPTIMAL (the previous frame's compute read is done: the barrier's
+	// src stage covers COMPUTE/ALL_COMMANDS).  The raster pass then clears both attachments.
+	nvvk::cmdImageMemoryBarrier(cmd, { velocityImage.image, VK_IMAGE_LAYOUT_GENERAL,
+	                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL });
+
+	VkRenderingAttachmentInfo colorAttachment = DEFAULT_VkRenderingAttachmentInfo;
+	colorAttachment.clearValue                = { .color = { 0.0f, 0.0f, 0.0f, 1.0f } };
+	colorAttachment.imageView                 = velocityImage.descriptor.imageView;
+	VkRenderingAttachmentInfo depthAttachment = DEFAULT_VkRenderingAttachmentInfo;
+	depthAttachment.imageView                 = velocityDepthImage.descriptor.imageView;
+	depthAttachment.clearValue                = { .depthStencil = DEFAULT_VkClearDepthStencilValue };
+
+	VkRenderingInfo renderingInfo = DEFAULT_VkRenderingInfo;
+	renderingInfo.renderArea      = DEFAULT_VkRect2D(extent);
+	renderingInfo.colorAttachmentCount = 1;
+	renderingInfo.pColorAttachments    = &colorAttachment;
+	renderingInfo.pDepthAttachment     = &depthAttachment;
+
+	vkCmdBeginRendering(cmd, &renderingInfo);
+
+	graphicsDynamicPipeline                       = nvvk::GraphicsPipelineState();
+	graphicsDynamicPipeline.rasterizationState.cullMode          = VK_CULL_MODE_BACK_BIT;
+	graphicsDynamicPipeline.depthStencilState.stencilTestEnable  = VK_FALSE;
+	graphicsDynamicPipeline.cmdApplyAllStates(cmd);
+	graphicsDynamicPipeline.cmdSetViewportAndScissor(cmd, extent);
+
+	VkColorComponentFlags writeMask     = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+	                                      | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkBool32 blendEnable                = VK_FALSE;
+	vkCmdSetColorWriteMaskEXT(cmd, 0, 1, &writeMask);
+	vkCmdSetColorBlendEnableEXT(cmd, 0, 1, &blendEnable);
+	vkCmdSetDepthTestEnable(cmd, VK_TRUE);
+	graphicsDynamicPipeline.cmdBindShaders(cmd, { .vertex = vertexShader_createGBuffer,
+	                                             .fragment = fragmentShader_createGBuffer });
+	vkCmdSetVertexInputEXT(cmd, 0, nullptr, 0, nullptr);
+
+	// vpMatrix_lastFrame = prev proj * prev view; per-instance prev local-to-world.  Same filling as
+	// ReSTIR_GI2.cpp:2779-2803 (cameraInfo_lastFrame is refreshed by Scene::preRender()).
+	shaderio::CreateGBufferPushConstant_ReSTIR_PT pc{};
+	pc.vpMatrix_lastFrame = Application::sceneResource.cameraInfo_lastFrame.projMatrix
+	                        * Application::sceneResource.cameraInfo_lastFrame.viewMatrix;
+	pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
+	for (size_t i = 0; i < Application::sceneResource.instances.size(); ++i) {
+		pc.instanceIndex = int(i);
+
+		const FzbRenderer::InstanceSet* instanceSet = nullptr;
+		if (Application::sceneResource.periodInstanceIndexToInstanceSetIndex.count(i)) {
+			const uint32_t instanceSetIndex =
+			    Application::sceneResource.periodInstanceIndexToInstanceSetIndex.at(i);
+			instanceSet = &Application::sceneResource.periodInstanceSets[instanceSetIndex];
+		}
+		else if (Application::sceneResource.staticInstanceIndexToInstanceSetIndex.count(i)) {
+			const uint32_t instanceSetIndex =
+			    Application::sceneResource.staticInstanceIndexToInstanceSetIndex.at(i);
+			instanceSet = &Application::sceneResource.staticInstanceSets[instanceSetIndex];
+		}
+		pc.tansfromMatrix_lastFrame = instanceSet ? instanceSet->transform_lastTime
+		                                          : Application::sceneResource.instances[i].transform;
+		vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
+
+		const uint32_t meshIndex = Application::sceneResource.instances[i].meshIndex;
+		const shaderio::Mesh& mesh = Application::sceneResource.meshes[meshIndex];
+		const uint32_t bufferIndex = Application::sceneResource.getMeshBufferIndex(meshIndex);
+		const nvvk::Buffer& v      = Application::sceneResource.bDatas[bufferIndex];
+		vkCmdBindIndexBuffer(cmd, v.buffer, mesh.triMesh.indices.offset, VkIndexType(mesh.indexType));
+		vkCmdDrawIndexed(cmd, mesh.triMesh.indices.count, 1, 0, 0, 0);
+	}
+	vkCmdEndRendering(cmd);
+
+	// COLOR_ATTACHMENT_OUTPUT -> COMPUTE: the temporal pass reads the fresh velocity as a storage
+	// image (barrier inferred from COLOR_ATTACHMENT_OPTIMAL -> GENERAL).
+	nvvk::cmdImageMemoryBarrier(cmd, { velocityImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	                                   VK_IMAGE_LAYOUT_GENERAL });
 }
 
 void FzbRenderer::ReSTIR_PT::destroyPassResources() {
@@ -506,7 +858,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	LOGI("ReSTIR_PT: dump linear readback (result = %d, mapped = %d, rowPitch = %zu)\n", int(linearResult),
 	     int(linearMapped), linearRowPitch);
 
-	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 21\n";
+	file << frameNumber << ' ' << seedBase << ' ' << size.width << ' ' << size.height << " 49\n";
 	// M1-B self check channel + M1-A acceptance/reprojection counters (see PTDebugPixel).
 	const shaderio::PTDebugPixel* dbgPixels =
 	    reinterpret_cast<const shaderio::PTDebugPixel*>(debugStagingBuf.mapping);
@@ -521,7 +873,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	std::vector<float> mPrevMerged;
 	mPrevMerged.reserve(size_t(size.width) * size.height / 4);
 	const float capExpected = float(ReSTIR_PT_MCap) / float(ReSTIR_PT_MCap + 1);
-	char line[384];
+	char line[1536];  // 49 columns, worst case ~18 chars each + newline (883): 1024 was tight at 49
 	for (uint32_t y = 0; y < size.height; ++y) {
 		for (uint32_t x = 0; x < size.width; ++x) {
 			const size_t pixelIndex = size_t(y) * size.width + x;
@@ -540,6 +892,44 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 			// 18 hit2 (depth3: 1 iff the save frame's canonical sample reached the second segment)
 			// 19 J    (route B: the accepted candidate's shift Jacobian of the save frame; 0 = none)
 			// 20 |omega| (length of the stored reused direction; must be 1 +- 1e-3 -- S4 check)
+			// 21 m_c  (D1: canonical MIS share of the save frame; 1 = canonical full share, no merge)
+			// 22 p_pc (D1: p_hat_prev(T^-1(y_c)), the previous-domain target of the canonical sample;
+			//          0 = no merge / reverse shift undefined)
+			// 23 wC    (Step 0 spatial: mCanonical * canonical.weightSum, the canonical term of the
+			//          dumped spatial weightSum; 0 when the canonical reservoir is empty)
+			// 24 sumWj (Step 0 spatial: sum of the candidate terms w_j of the same weightSum)
+			// 25 Jsel  (Step 0 spatial: candJ of the selected candidate; 0 = canonical kept)
+			// 26 wSel  (Step 0 spatial: w of the selected candidate; 0 = canonical kept)
+			// 27 candPjSel (Step 0 spatial: candPj of the selection = neighbour pHat; 0 = canonical)
+			// 28 candWSel  (Step 0 spatial: candW of the selection = nb.weightSum/nb.pHat; 0 = canonical)
+			// 29 mC_spatial (Step 1: the SPATIAL pass's own mCanonical of the save frame; 1 = canonical
+			//               full share -- 1 on the traceSurfacePT passthrough; NOT the temporal m_c above)
+			// 30 pullNonZero (Step 1: accepted candidates whose p_hat_{<-j}(y_c) pull was > 0)
+			// 31 accepted    (Step 1: accepted candidate count of the pixel, 0..k)
+			// 32 pullSum     (Step 1: the m_c loop's pullSum, incl. the rejected slots' term 1)
+			// 33 rcMatIdxDbg (J-forensics: previous.rcMatIdx of the static hybrid candidate; -1 = none)
+			// 34 JcodeDbg    (the J the code actually used: Eq 52 for a connectable vertex, J = 1 for
+			//                 the direction-identity class (rcId == 0xFF); rcJ only on the dynamic arm)
+			// 35 Jeq52Dbg    (Eq 52 geometric J; 0 = degenerate / signed cosine <= 0 / no x_k)
+			// 36 JpssDbg     (PSS pdf-ratio product; -1 = NOT AVAILABLE, the reservoir stores no
+			//                 per-hop pdf product -- never a fabricated value)
+			// ORACLE APPEND (37-48, 49-column writer): a self-contained record of the SELECTED
+			// spatial candidate, all zero when Jsel == 0 (canonical kept):
+			// 37 candPhatSel  the candPhat in mJ's denominator
+			// 38 pjPullSel    = candPj/candJ, the pull-back the Eq 38 term uses
+			// 39 candPjDump   = nb.pHat of the selection (the pulled-back target at its own sample)
+			// 40 candWDump    = nb.weightSum/nb.pHat of the selection
+			// 41 JselDump     = candJ of the selection (duplicate of col 25)
+			// 42 mJSel        = m_j of the selection (Eq 38 pairwise share)
+			// 43 wSelDump     = w of the selection (duplicate of col 26)
+			// 44 techSel      = (nb.pathFlags >> 4) & 0xF: 0 = BSDF hit, 1 = NEE
+			// 45 nbPHatSel    = nb.pHat (same quantity as col 39)
+			// 46 nbPSourceSel = nb.pSource (temporal=0 => candW == 1/nbPSource)
+			// 47 techMtSel    = candMt of the selection: the m_t the target used (1 = switch off)
+			// 48 rcLightPdfSel= nb.rcLightPdf of the selection (copied light[0] pdf of the segment)
+			// Cols 23-48 are per-frame diagnostics, not cumulative, and never enter any weight formula.
+			// Cols 33-36 are written only by the STATIC temporal hybrid branch (hybridShift != 0 and
+			// hybridDynamic == 0); every other run reports 0 there.
 			const float W = r.pHat > 0.0f ? r.weightSum / r.pHat : 0.0f;
 			float       linearR = 0.0f, linearG = 0.0f, linearB = 0.0f;
 			if (linearBase != nullptr) {
@@ -561,11 +951,19 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 					++premiseMismatch;
 			}
 			std::snprintf(line, sizeof(line),
-			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u %u %.9g %.9g\n", x, y,
+			              "%u %u %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %u %.9g %.9g %.9g %.9g %.9g %u %u %.9g %.9g "
+			              "%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g "
+			              "%.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", x, y,
 			              r.hitPos.x, r.hitPos.y, r.hitPos.z, r.matIdx, r.radiance.x, r.radiance.y,
 			              r.radiance.z, W, r.pHat, r.hitCount, linearR, linearG, linearB, r.pSource, d.mPrev,
 			              d.acceptSave, d.hit2Save, __builtin_bit_cast(float, d.jSaveBits),
-			              std::sqrt(double(r.omega.x * r.omega.x + r.omega.y * r.omega.y + r.omega.z * r.omega.z)));
+			              std::sqrt(double(r.omega.x * r.omega.x + r.omega.y * r.omega.y + r.omega.z * r.omega.z)),
+			              d.mC, d.pPc, d.wC, d.sumWj, d.Jsel, d.wSel, d.candPjSel, d.candWSel,
+			              d.mC_spatial, d.pullNonZero, d.acceptedCnt, d.pullSumDbg,
+			              d.rcMatIdxDbg, d.JcodeDbg, d.Jeq52Dbg, d.JpssDbg,
+			              d.candPhatSel, d.pjPullSel, d.candPjDump, d.candWDump, d.JselDump, d.mJSel,
+			              d.wSelDump, d.techSel, d.nbPHatSel, d.nbPSourceSel, d.techMtSel,
+			              d.rcLightPdfSel);
 			file << line;
 		}
 	}
@@ -588,9 +986,18 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 			if (std::fabs(value - capExpected) < 1e-4f)
 				++atCap;
 	}
-	LOGI("ReSTIR_PT: m_prev selfcheck: violations = %llu, max|diff| = %.9g, pixels = %u, premise mismatches = "
-	     "%u, mCap = %d\n",
-	     (unsigned long long)violations, maxDiff, mergedPixels, premiseMismatch, ReSTIR_PT_MCap);
+	// Under the test-only MIS_FORCE probe m_prev is overwritten after the check (:642-644), so the
+	// self-check is off by design: print a DISABLED line instead of a summary that would grep as PASS.
+	if (misForce != 0)
+	{
+		LOGI("ReSTIR_PT: m_prev selfcheck: DISABLED (RESTIR_PT_MIS_FORCE = %d)\n", misForce);
+	}
+	else
+	{
+		LOGI("ReSTIR_PT: m_prev selfcheck: violations = %llu, max|diff| = %.9g, pixels = %u, premise mismatches = "
+		     "%u, mCap = %d\n",
+		     (unsigned long long)violations, maxDiff, mergedPixels, premiseMismatch, ReSTIR_PT_MCap);
+	}
 	LOGI("ReSTIR_PT: m_prev distribution: median = %.9g, min = %.9g, max = %.9g, at cap = %.2f%%, c = "
 	     "min(M_prev, %d)\n",
 	     mPrevMedian, mPrevMin > 1.0e38f ? 0.0f : mPrevMin, mPrevMax,
@@ -599,7 +1006,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	logM1AStats(dbgPixels, size.width, size.height);
 	std::error_code dumpEc;
 	const auto      dumpBytes = std::filesystem::file_size(path, dumpEc);
-	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 21, %llu B on disk, linear = %d, ec=%d)\n",
+	LOGI("ReSTIR_PT: wrote %s (frame %d, %ux%u, cols = 49, %llu B on disk, linear = %d, ec=%d)\n",
 	     path.string().c_str(), frameNumber, size.width, size.height, (unsigned long long)dumpBytes,
 	     int(linearMapped), int(dumpEc.value()));
 	// S1a schema write check: rcFlags/rcVertex may only be set on the "segment 3 hit the light" shape.
@@ -647,6 +1054,14 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	uint64_t rngOverflow = 0, quotaOverflow = 0;  // S0a (1): fixed-quota closed-loop failures
 	uint64_t replayMismatch = 0, replayR1Mismatch = 0;  // S1b-1 self-check: mismatched pixels
 	uint64_t failReplay = 0;                           // S1b-2: reconnection deferred to replay
+	// P0.5 target self-check (RESTIR_PT_TARGET_SELFCHECK): replays and violations over the run.
+	uint64_t targetChecks = 0;
+	uint64_t targetFailures = 0;
+	uint64_t conserveD3Checks = 0, conserveD3Failures = 0;  // static (w_k,L_k) reuse == replay, D = 3
+	uint64_t conserveD4Checks = 0, conserveD4Failures = 0;  // ... D >= 4
+	// RESTIR_PT_VISIBILITY_REUSE hit rate: run-cumulative per-pixel counts reduced here (no dump
+	// column).  hits = static connection visibility rays SKIPPED, refreshes = the same ray traced.
+	uint64_t visHits = 0, visRefreshes = 0;
 	float    replayMaxErr = 0.0f;                       // S1b-1 self-check: max |replay - base|
 	const size_t pixelCount = size_t(width) * size_t(height);
 	for (size_t i = 0; i < pixelCount; ++i) {
@@ -684,6 +1099,14 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 		replayMismatch += d.replayMismatch != 0 ? 1u : 0u;
 		replayR1Mismatch += d.replayR1Mismatch != 0 ? 1u : 0u;
 		failReplay += d.failReplay;
+		targetChecks += d.targetCheckFrames;
+		targetFailures += d.targetCheckFailFrames;
+		conserveD3Checks += d.conserveD3Frames;
+		conserveD3Failures += d.conserveD3FailFrames;
+		conserveD4Checks += d.conserveD4Frames;
+		conserveD4Failures += d.conserveD4FailFrames;
+		visHits += uint64_t(d.visHits);          // floats: exact for any plausible per-pixel count
+		visRefreshes += uint64_t(d.visMisses);
 		{
 			const uint32_t bits = d.replayMaxErrBits;
 			float          err  = 0.0f;
@@ -739,13 +1162,33 @@ void FzbRenderer::ReSTIR_PT::logM1AStats(const shaderio::PTDebugPixel* dbgPixels
 	     replayMaxErr, (unsigned long long)replayMismatch, (unsigned long long)replayR1Mismatch);
 	// S1b-2: how often the k=2 reconnection was deferred to the replay fallback (d_min / delta lobe).
 	LOGI("ReSTIR_PT: s1b reconnection: failReplay=%llu\n", (unsigned long long)failReplay);
+	// P0.5 acceptance: the unified target helper must reproduce initialMain's own contribution from the
+	// same receiver (identity shift), and the static (omega_k, L_k) reuse must equal a whole-path
+	// replay (conservation).  All counts are run-cumulative and 0 when the switch is off.
+	LOGI("ReSTIR_PT: target selfcheck: checks=%llu violations=%llu (RESTIR_PT_TARGET_SELFCHECK=%d, must be "
+	     "0 violations; rel. tolerance 1e-5 on the contribution f/p_source)\n",
+	     (unsigned long long)targetChecks, (unsigned long long)targetFailures, targetSelfcheck);
+	LOGI("ReSTIR_PT: target conservation: D3 checks=%llu violations=%llu | D4 checks=%llu violations=%llu "	     "(static (omega_k,L_k) reuse vs whole-path replay; rel. tolerance 1e-5)\n",
+	     (unsigned long long)conserveD3Checks, (unsigned long long)conserveD3Failures,
+	     (unsigned long long)conserveD4Checks, (unsigned long long)conserveD4Failures);
+	// RESTIR_PT_VISIBILITY_REUSE: one line, printed only when the (biased) option is on.  The counters
+	// are run-cumulative and reduced at the save frame -- the same cadence as every other run-total
+	// counter here; the debug channel is NOT read back every frame (that cost ~90 GB of PCIe traffic
+	// over a 4096-frame run and is why this whole function runs once).
+	if (visReuse == 1) {
+		const double visHitRate = (visHits + visRefreshes) != 0
+		                              ? double(visHits) / double(visHits + visRefreshes)
+		                              : 0.0;
+		LOGI("ReSTIR_PT: visibility reuse: hits = %llu, refreshes = %llu, hitRate = %.4f, sceneDynamic = %d\n",
+		     (unsigned long long)visHits, (unsigned long long)visRefreshes, visHitRate, sceneDynamic);
+	}
 }
 
 // debugDump=0 keeps the no-dump-file rule (SPEC X7) but the M1-A acceptance/reprojection counters are
 // still reported once at the save frame of a temporal run, so the stats do not depend on the dump switch.
 void FzbRenderer::ReSTIR_PT::logM1AStatsOnly(int frameNumber) {
-	if (temporalReuse == 0)
-		return;  // no temporal dispatch: the counters are identically zero, nothing to report
+	if (temporalReuse == 0 && targetSelfcheck == 0)
+		return;  // no temporal dispatch and no target self-check: the counters are identically zero
 	const VkDevice device = Application::app->getDevice();
 	if (debugBuf.buffer == VK_NULL_HANDLE || debugStagingBuf.buffer == VK_NULL_HANDLE
 	    || debugStagingBuf.mapping == nullptr || debugBytes == 0) {
@@ -790,9 +1233,12 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 	     (void*)passDescPack.getLayout(), passDescPack.getSets().size());
 
 	VkPushConstantRange range{};
-	range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	// Step 1: stageFlags is ALL and the range is the LARGER of the two push-constant structs --
+	// the compute passes (128 B ReSTIR_PTPushConstant) and the raster velocity pass (144 B
+	// CreateGBufferPushConstant_ReSTIR_PT) share this pipeline layout.
+	range.stageFlags = VK_SHADER_STAGE_ALL;
 	range.offset     = 0;
-	range.size       = sizeof(shaderio::ReSTIR_PTPushConstant);
+	range.size       = sizeof(shaderio::CreateGBufferPushConstant_ReSTIR_PT);
 
 	VkDescriptorSetLayout setLayouts[2] = { staticDescPack.getLayout(), passDescPack.getLayout() };
 	VkPipelineLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -809,8 +1255,10 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 		const char* file;
 		const char* entry;
 	};
-	const PassDesc passes[5] = {
-		{ "createGBuffers.slang",     "createGBuffersMain" },
+	// Step 1 moved createGBuffers.slang to a *graphics* pass (vertexMain/fragmentMain, created in
+	// createVelocityPipeline()); it is no longer a compute pass.  The four compute passes keep their
+	// slot numbers 1..4 so every passPipelines[] use in render() is unchanged.
+	const PassDesc passes[4] = {
 		{ "ReSTIR_PT_initial.slang",  "initialMain" },
 		{ "ReSTIR_PT_temporal.slang", "temporalMain" },
 		{ "ReSTIR_PT_spatial.slang",  "spatialMain" },
@@ -818,9 +1266,9 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 	};
 
 	const std::filesystem::path shaderDir = std::filesystem::path(__FILE__).parent_path() / "shaders";
-	for (int i = 0; i < 5; ++i) {
+	for (int i = 0; i < 4; ++i) {
 		const std::filesystem::path path = shaderDir / passes[i].file;
-		LOGI("ReSTIR_PT: compiling pass %d/5: %s (%s)\n", i + 1, passes[i].file, passes[i].entry);
+		LOGI("ReSTIR_PT: compiling pass %d/4: %s (%s)\n", i + 1, passes[i].file, passes[i].entry);
 		VkShaderModuleCreateInfo    code = FzbRenderer::compileSlangShader(path, {});
 		if (code.pCode == nullptr || code.codeSize == 0) {
 			LOGE("ReSTIR_PT: %s did not compile (see the Slang diagnostics above)\n", path.string().c_str());
@@ -840,28 +1288,43 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 		info.stage.pName  = passes[i].entry;
 		// S1d: every pass uses the two-set layout (set 0 = base pack, set 1 = reservoir).
 		info.layout       = passLayout;
-		const VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &passPipelines[i]);
+		const VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &passPipelines[i + 1]);
 		if (result == VK_SUCCESS)
-			LOGI("ReSTIR_PT: pass %d/%d compiled: %s (%s)\n", i + 1, 5, passes[i].file, passes[i].entry);
+			LOGI("ReSTIR_PT: pass %d/4 compiled: %s (%s)\n", i + 1, passes[i].file, passes[i].entry);
 		else
 			LOGE("ReSTIR_PT: vkCreateComputePipelines failed (%d) for %s\n", int(result), passes[i].file);
 
 		vkDestroyShaderModule(device, module, nullptr);
 	}
 
+	// Step 1: raster velocity pass shaders (shader objects, VK_EXT_shader_object).
+	createVelocityPipeline();
+
 	// F-7: a failed pass must not be dispatched later, so passesReady is only true when every pipeline
-	// exists (the render guard binds both [1] and [4]).
+	// exists (the render guard binds [1] and [4], plus [2]/[3] for the temporal/spatial slots).  Slot 0
+	// is unused.
 	int readyCount = 0;
-	for (VkPipeline pipeline : passPipelines)
-		if (pipeline != VK_NULL_HANDLE)
+	for (int i = 1; i < int(passPipelines.size()); ++i)
+		if (passPipelines[i] != VK_NULL_HANDLE)
 			++readyCount;
-	passesReady = (readyCount == int(passPipelines.size()));
-	LOGI("ReSTIR_PT: compilePasses done (passesReady = %d, pipelines = %d/%zu)\n", int(passesReady), readyCount,
-	     passPipelines.size());
+	passesReady = (readyCount == 4);
+	LOGI("ReSTIR_PT: compilePasses done (passesReady = %d, compute pipelines = %d/4, velocityPassReady = %d)\n",
+	     int(passesReady), readyCount, int(velocityPassReady));
 }
 
 void FzbRenderer::ReSTIR_PT::destroyPasses() {
 	const VkDevice device = Application::app->getDevice();
+	// Step 1: the raster velocity pass owns two shader objects and its G-buffer images.
+	if (vertexShader_createGBuffer != VK_NULL_HANDLE) {
+		vkDestroyShaderEXT(device, vertexShader_createGBuffer, nullptr);
+		vertexShader_createGBuffer = VK_NULL_HANDLE;
+	}
+	if (fragmentShader_createGBuffer != VK_NULL_HANDLE) {
+		vkDestroyShaderEXT(device, fragmentShader_createGBuffer, nullptr);
+		fragmentShader_createGBuffer = VK_NULL_HANDLE;
+	}
+	velocityPassReady = false;
+	destroyVelocityResources();
 	for (VkPipeline& pipeline : passPipelines) {
 		if (pipeline != VK_NULL_HANDLE) {
 			vkDestroyPipeline(device, pipeline, nullptr);
@@ -880,6 +1343,14 @@ void FzbRenderer::ReSTIR_PT::destroyPasses() {
 	passesReady = false;
 	LOGI("ReSTIR_PT: destroyPasses done (passDescPack freed = %d, reservoirBytes = %llu)\n", int(hadPack),
 	     (unsigned long long)reservoirBytes);
+}
+
+void FzbRenderer::ReSTIR_PT::resize(VkCommandBuffer cmd, const VkExtent2D& size) {
+	// Base: gBuffers.update + rewrite the set0 outImage descriptor at eImgRendered.  Step 1 then
+	// (re)creates the renderer-owned velocity/depth images at the real resolution and refreshes the
+	// set1 velocity descriptor.  The PT base class image indices stay untouched.
+	PathTracingRenderer::resize(cmd, size);
+	createVelocityResources(cmd, gBuffers.getSize());
 }
 
 void FzbRenderer::ReSTIR_PT::preRender() {
@@ -929,12 +1400,27 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		}
 	}
 
+	// Step 1: raster the velocity G-buffer of THIS frame *before* the initial pass.  The pass ends
+	// with a COLOR_ATTACHMENT_OUTPUT -> COMPUTE barrier on the velocity image, so the temporal pass
+	// (which reads it as a storage image) is ordered after the raster write.
+	if (velocityPassReady)
+		createGBuffersPass(cmd);
+
 	// M0/M1-B: initial writes the canonical sample into the reservoir, temporal merges the previous
 	// final reservoir, shade turns the final reservoir into outImage.  set 0 (textures + outImage) and
 	// set 1 (TLAS + cur/prev/debug) are the descriptor chain the passes need.
 	if (passesReady && passPipelines[1] != VK_NULL_HANDLE && passPipelines[4] != VK_NULL_HANDLE
 	    && (temporalReuse == 0 || passPipelines[2] != VK_NULL_HANDLE) && passDescPack.getSets().size() >= 2) {
 		const VkExtent2D size = gBuffers.getSize();
+		// VISIBILITY REUSE dynamic gate, re-derived EVERY frame: 1 = an instance moved since the last
+		// frame (or the host could not prove it static) => the temporal pass must never skip a cached
+		// visibility ray.  hybridDynamic stays a suffix-replay switch and is not consulted here.
+		sceneDynamic = sceneHasAnimatedInstance() ? 1 : 0;
+		if (visReuse == 1 && sceneDynamic != 0 && !sceneDynamicLogged) {
+			LOGI("visibility reuse DISABLED by sceneDynamic=1 (frame %d; hitRate would be ~0)\n",
+			     Application::frameIndex);
+			sceneDynamicLogged = true;
+		}
 		// X4: the pass shaders early-return when screenWidth / screenHeight are 0, and push constants
 		// are zero unless pushed.  Every dispatch therefore pushes the full push-constant struct first.
 		shaderio::ReSTIR_PTPushConstant pc{};
@@ -962,6 +1448,18 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.spatialMis       = spatialMis;
 		pc.replayCheck      = replayCheck;
 		pc.misForce         = misForce;
+		pc.mcReverse        = mcReverse;
+		pc.emptySkip        = emptySkip;
+		pc.targetSelfcheck  = targetSelfcheck;
+		pc.padTarget        = 0;
+		pc.hybridShift      = hybridShift;
+		pc.hybridDynamic    = hybridDynamic;
+		pc.visReuse         = visReuse;
+		pc.padVisReuse      = 0;
+		pc.sceneDynamic     = sceneDynamic;
+		pc.padSceneDynamic  = 0;
+		pc.spatialTechMis    = spatialTechMis;
+		pc.padSpatialTechMis = 0;
 		pc.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 		if (verbose != 0)
 			LOGI("ReSTIR_PT: push constant (%zu B): mode = %d, screenWidth = %d, screenHeight = %d, "
@@ -1036,6 +1534,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		// parity ^ 1), otherwise the temporal/initial slot.  This is the "final buffer index" the switch
 		// combinations depend on (temporalReuse=0 / spatialNeighbors=0 must still read the right one).
 		const uint32_t shadeParity = spatialOn ? (parity ^ 1u) : parity;
+
 		VkDescriptorSet shadeSets[2] = { staticDescPack.getSet(0), passDescPack.getSet(shadeParity) };
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passLayout, 0, 2, shadeSets, 0, nullptr);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passPipelines[4]);  // shade
@@ -1051,15 +1550,21 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 	if (Application::frameIndex == 0) {
 		const VkExtent2D size = gBuffers.getSize();
 		LOGI("ReSTIR_PT: first frame dispatched, pixel=%ux%u, mode = %d, pushConstant = %zu B, temporalReuse = %d, "
-		     "mCap = %d, reprojOffset = %d px, forceInvalid = %d\n",
+		     "mCap = %d, reprojOffset = %d px, forceInvalid = %d, visMode = %d\n",
 		     size.width, size.height, mode, sizeof(shaderio::ReSTIR_PTPushConstant), temporalReuse,
-		     ReSTIR_PT_MCap, reprojOffset, forceInvalid);
+		     ReSTIR_PT_MCap, reprojOffset, forceInvalid, visReuse);
 		if (temporalReuse == 0)
-			LOGI("ReSTIR_PT: temporal pass skipped (temporalReuse=0); spatial pass skipped (not implemented in M0)\n");
+			LOGI("ReSTIR_PT: temporal pass skipped (temporalReuse=0); spatial pass %s (spatialNeighbors = %d, "
+			     "pipeline = %s)\n",
+			     spatialNeighbors > 0 ? "enabled" : "skipped", spatialNeighbors,
+			     passPipelines[3] != VK_NULL_HANDLE ? "ok" : "null");
 		else
-			LOGI("ReSTIR_PT: temporal pass enabled (M1-A direction identity, J=1, prevViewProj reprojection, "
-			     "mCap = %d, reprojOffset = %d px); spatial pass skipped (not implemented in M0)\n",
-			     ReSTIR_PT_MCap, reprojOffset);
+			LOGI("ReSTIR_PT: temporal pass enabled (hybrid shift classes: BSDF-vertex / light-endpoint / "
+			     "direction-identity fallback; legacy arm = direction identity, J=1; prevViewProj "
+			     "reprojection, mCap = %d, reprojOffset = %d px); spatial pass %s (spatialNeighbors = %d, "
+			     "pipeline = %s)\n",
+			     ReSTIR_PT_MCap, reprojOffset, spatialNeighbors > 0 ? "enabled" : "skipped", spatialNeighbors,
+			     passPipelines[3] != VK_NULL_HANDLE ? "ok" : "null");
 	}
 
 	Renderer::postProcess(cmd);

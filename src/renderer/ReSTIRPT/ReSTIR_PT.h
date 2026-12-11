@@ -23,6 +23,7 @@ public:
 	void clean() override;
 	void preRender() override;
 	void render(VkCommandBuffer* cmdPtr) override;
+	void resize(VkCommandBuffer cmd, const VkExtent2D& size) override;
 	void uiRender() override;
 	void compileAndCreateShaders() override;
 
@@ -32,6 +33,14 @@ private:
 	void createPassResources();
 	void updatePassDescriptors();
 	void destroyPassResources();
+	// Step 1 (velocity G-buffer): the raster pass writes velocityImage (colour) + velocityDepthImage
+	// (depth only, to keep the nearest fragment).  Both are owned by this renderer, not by gBuffers,
+	// so the PT base class' {eImgRendered, eImgTonemapped} indices stay untouched.
+	void createVelocityResources(VkCommandBuffer cmd, VkExtent2D size);
+	void destroyVelocityResources();
+	void updateVelocityDescriptor();
+	void createVelocityPipeline();
+	void createGBuffersPass(VkCommandBuffer cmd);
 	void writeDump(int frameNumber);
 	void logM1AStats(const shaderio::PTDebugPixel* dbgPixels, uint32_t width, uint32_t height);
 	void logM1AStatsOnly(int frameNumber);
@@ -79,6 +88,15 @@ private:
 	// S1b-2 binary search (RESTIR_PT_MIS_FORCE, default 0): 1 = m_prev=0 (canonical only),
 	// 2 = m_prev=1 where a candidate hit (E2).  Test-only, never a production default.
 	int misForce = 0;
+	// D1 (RESTIR_PT_MC_REVERSE, default 1): 1 = the canonical MIS share is evaluated at its own y,
+	// m_c = p_c / (p_c + c * p_hat_prev(T^-1(y_c))) -- the mathematically correct side, so it is the
+	// default.  0 = the old m_c = 1 - m_prev A/B arm, exact only when
+	// p_hat_prev(y_c) == p_hat_cur(y_p) (the static self-pixel premise of the B1 self check).
+	// The switch only changes m_c; m_prev / w_prev / M are untouched.
+	int mcReverse = 1;
+	// M1.5 (RESTIR_PT_EMPTY_SKIP, default 0): 1 = an empty previous reservoir is not merged at all
+	// (no M += M_prev, no carry); the frame becomes the canonical sample with M = 1.
+	int emptySkip = 0;
 	// Test-only J negative controls (RESTIR_PT_RC_JMODE): 0 = production, 1 = J:=1, 2 = |cos|,
 	// 3 = J sign flipped.  Each must turn the depth3 difference gate red (DEPTH3_CONTRACT §7.5).
 	int rcJMode = 0;
@@ -93,6 +111,41 @@ private:
 	// S1b-1 test-only self-check (RESTIR_PT_REPLAY_CHECK, default 0): replay each pixel's canonical path
 	// from its own x1 and compare vertex-by-vertex.  Off must leave the image byte-identical.
 	int replayCheck = 0;
+	// P0.5 test-only self-check (RESTIR_PT_TARGET_SELFCHECK, default 0): after the tree RIS, initialMain
+	// replays the selected sample with evalPathTarget() from the SAME receiver and compares the two
+	// targets (pHat, relative error <= 1e-5).  Counts into PTDebugPixel.targetCheck{Frames,FailFrames}
+	// and is reported by the "target selfcheck" log line only -- no dump column, no image/RNG effect.
+	int targetSelfcheck = 0;
+	// M5 hybrid shift (RESTIR_PT_HYBRID, default 0): 0 = legacy direction-identity (temporal) /
+	// reconnection (spatial) paths, 1 = hybrid shift (prefix replay + single reconnection +
+	// copied/replayed suffix) in both passes.  0 must stay bit-identical to the legacy behavior.
+	int hybridShift = 0;
+	// M5 (RESTIR_PT_HYBRID_DYNAMIC, default 0): 1 = the TEMPORAL pass replays the suffix
+	// (evalPathTarget(..., allowSuffixReplay = true)); the spatial pass never reads it.
+	int hybridDynamic = 0;
+	// VISIBILITY REUSE / visMode (RESTIR_PT_VISIBILITY_REUSE, default 0): 0 = off, 1 = A arm (cache
+	// bit: the TEMPORAL pass may SKIP the static connection-segment visibleSegmentPT() ray when the
+	// stored vis bit is 1 and the sample is unshifted).  A is BIASED (Course Notes S8 p.47); 0 must
+	// keep the existing behavior byte-for-byte, and spatial never skips a ray.  The former B arm
+	// (visMode 2, a separate visibility pass) was removed -- 2 is logged and clamped to 1.
+	int visReuse = 0;
+	// T1 test-only switch (RESTIR_PT_SPATIAL_TECH_MIS, default 0): 1 = multiply the spatial pass's
+	// reconnection target (candPhat) and the m_c pull target (phatPre) by the last segment's
+	// technical MIS factor m_t, the factor initialMain already includes in nb.pHat / candPj.
+	// 0 must keep the legacy bare target byte-identical; the switch never changes the spatialMis
+	// negative-control semantics (Eq 38 / J / m_j / m_c formulas untouched).
+	int spatialTechMis = 0;
+	// VISIBILITY REUSE dynamic gate (pushConst.sceneDynamic): 1 = at least one instance moved between
+	// this frame and the last (transform_lastTime != transform), or the host could not prove the scene
+	// static.  Recomputed every frame in render(); the shader may skip a cached visibility ray ONLY
+	// when it is 0.  hybridDynamic is NOT a static-scene flag (a dynamic scene can run with it 0).
+	int sceneDynamic = 0;
+	// One-shot latch for the "visibility reuse DISABLED by sceneDynamic=1" log line (render()).
+	bool sceneDynamicLogged = false;
+	// NOTE: the static hybrid branch's J is no longer selectable.  It is Eq 52 when the previous
+	// reservoir has a connectable vertex (rcId != 0xFF) and J = 1 for the direction-identity shift
+	// (rcId == 0xFF); the dynamic arm keeps rcJ + the [JMin, JMax] window.  The old RESTIR_PT_J_STATIC
+	// env / push-constant field was removed together with the 1/m^2 rcJ static arm.
 	int spp = 1;
 	// X4: 0 = f/p_source (raw canonical contribution), 1 = f*W (through the reservoir).
 	// rendererInfo.xml is frozen, so <mode> is only a fallback and RESTIR_PT_MODE overrides it.
@@ -106,6 +159,7 @@ private:
 
 	bool passesReady = false;
 	VkPipelineLayout passLayout = VK_NULL_HANDLE;
+	// slot 0 unused; 1 = initial, 2 = temporal, 3 = spatial, 4 = shade.
 	std::array<VkPipeline, 5> passPipelines{};
 
 	// M1-B: ping-pong reservoir pair + host-visible debug channel (m_prev self check).  set 0 stays
@@ -118,6 +172,15 @@ private:
 	nvvk::DescriptorPack passDescPack;
 	VkDeviceSize reservoirBytes = 0;
 	VkDeviceSize debugBytes = 0;
+
+	// Step 1: velocity G-buffer + depth, and the shader objects of the raster pass
+	// (createGBuffers.slang vertexMain/fragmentMain, VK_EXT_shader_object like GI2).
+	nvvk::Image velocityImage{};
+	nvvk::Image velocityDepthImage{};
+	VkExtent2D  velocityExtent{};
+	VkShaderEXT vertexShader_createGBuffer{};
+	VkShaderEXT fragmentShader_createGBuffer{};
+	bool        velocityPassReady = false;
 };
 
 }

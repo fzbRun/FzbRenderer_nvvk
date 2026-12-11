@@ -4,8 +4,9 @@ FzbRenderer 1.0 —— 基于 nvpro_core2 的 Vulkan 渲染器集合（光栅化
 **一个可执行文件，通过 `rendererInfo/rendererInfo.xml` 在十余个渲染器之间切换。**
 本文件是给 AI 代理的项目地图与工作约定。动手前先读这里，不要靠猜。
 
-> **ReSTIR 相关任务**先读 `src/renderer/ReSTIRPT/资料/ReSTIR_GI_PT_收尾与交接_2026-12-09.md`（约 4k token）。
-> 该目录其余 md 按需 grep，**不要整读**；读文档与开子 agent 的规矩见同目录 `如何访问信息.md`。
+> **ReSTIR 相关任务**先读 `src/renderer/ReSTIRPT/资料/会话执行前的必读清单.md`（约 6k token）。
+> 查公式/理论位置用同目录 `资料查询.md`（索引），**不要整读** `ReSTIR_PT_资料整理.md`；落地方案见
+> `ReSTIR_PT_落地方案.md`。读文档与开子 agent 的规矩见必读清单 §7。
 
 ## 目录地图
 
