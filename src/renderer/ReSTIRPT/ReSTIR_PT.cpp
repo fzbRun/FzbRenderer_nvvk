@@ -3,6 +3,9 @@
 #include <common/Application/Application.h>
 #include <common/Shader/Shader.h>
 
+#include <imgui.h>
+#include <nvgui/property_editor.hpp>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +37,11 @@ int readXmlInt(const pugi::xml_node& node, const char* name, int fallback) {
 		return fallback;
 	return child.attribute("value").as_int(fallback);
 }
+
+// Runtime M_cap range (same [1, 512] as ReSTIR_GI2's <mCap>): 1 = trust one candidate, 512 already
+// spans the default maxFrames window; larger values only add temporal lag.
+constexpr int kPTMCapMin = 1;
+constexpr int kPTMCapMax = 512;
 
 // VISIBILITY REUSE dynamic gate: "this scene has NO instance animation at all".  Uses the SAME
 // instance-index -> InstanceSet mapping as createGBuffersPass (period / static sets), and compares
@@ -70,6 +78,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	ptSaveFrame      = readXmlInt(block, "saveFrame", -1);
 	debugDump        = readXmlInt(block, "debugDump", 0);
 	temporalReuse    = readXmlInt(block, "temporalReuse", 0);
+	mCap             = readXmlInt(block, "mCap", ReSTIR_PT_MCap);
 	spatialNeighbors = readXmlInt(block, "spatialNeighbors", 0);
 	seedBase         = readXmlInt(block, "seedBase", 0);
 	spp              = readXmlInt(block, "spp", 1);
@@ -79,6 +88,7 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	ptSaveFrame      = readEnvInt("RESTIR_PT_SAVE_FRAME", ptSaveFrame);
 	debugDump        = readEnvInt("RESTIR_PT_DEBUG_DUMP", debugDump);
 	temporalReuse    = readEnvInt("RESTIR_PT_TEMPORAL_REUSE", temporalReuse);
+	mCap             = readEnvInt("RESTIR_PT_MCAP", mCap);
 	spatialNeighbors = readEnvInt("RESTIR_PT_SPATIAL_NEIGHBORS", spatialNeighbors);
 	// M1.5: seedBase feeds the RNG seed, so clamp the env override to >= 0 (a negative value would
 	// wrap in the shader's uint conversion).  The 0 default is unchanged.
@@ -123,7 +133,9 @@ FzbRenderer::ReSTIR_PT::ReSTIR_PT(pugi::xml_node& rendererNode) : PathTracingRen
 	}
 
 	// M0 skeleton: reuse is parsed so the xml/env contract is stable, but nothing consumes it yet.
+	mCap = std::clamp(mCap, kPTMCapMin, kPTMCapMax);
 	spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
+	spatialNeighborsBackup = (spatialNeighbors > 0) ? spatialNeighbors : 4;
 	// M2: pixel radius of the neighbour offset table (1..127, GI2 clamping) and the test-only MIS switch.
 	spatialRadius = std::clamp(readEnvInt("RESTIR_PT_SPATIAL_RADIUS", spatialRadius), 1, 127);
 	// Three-valued on purpose: 0 = Eq 38 defensive pairwise, 1 = temporal c/(1+c) control,
@@ -332,6 +344,8 @@ void FzbRenderer::ReSTIR_PT::createNeighborOffsets() {
 		           | (uint32_t(offsets[4 * i + 2]) << 16) | (uint32_t(offsets[4 * i + 3]) << 24);
 
 	const VkDeviceSize tableBytes = VkDeviceSize(sizeof(uint32_t)) * words.size();
+	if (neighborOffsetBuf.buffer != VK_NULL_HANDLE)
+		Application::allocator.destroyBuffer(neighborOffsetBuf);
 	if (Application::allocator.createBuffer(neighborOffsetBuf, tableBytes, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
 	        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
 	        VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
@@ -367,7 +381,7 @@ void FzbRenderer::ReSTIR_PT::createPassResources() {
 	debugBytes     = VkDeviceSize(size.width) * VkDeviceSize(size.height) * sizeof(shaderio::PTDebugPixel);
 	LOGI("ReSTIR_PT: createPassResources: reservoir pair (%llu B each, PTReservoir = %zu B, M1-B mCap = %d) + "
 	     "staging + debug (%llu B)\n",
-	     (unsigned long long)reservoirBytes, sizeof(shaderio::PTReservoir), ReSTIR_PT_MCap,
+	     (unsigned long long)reservoirBytes, sizeof(shaderio::PTReservoir), mCap,
 	     (unsigned long long)debugBytes);
 	for (int i = 0; i < 2; ++i) {
 		if (Application::allocator.createBuffer(reservoirBufs[i], reservoirBytes,
@@ -745,6 +759,10 @@ void FzbRenderer::ReSTIR_PT::destroyPassResources() {
 		LOGI("ReSTIR_PT: destroyPassResources: free debug staging (%llu B)\n", (unsigned long long)debugBytes);
 		Application::allocator.destroyBuffer(debugStagingBuf);
 	}
+	if (neighborOffsetBuf.buffer != VK_NULL_HANDLE) {
+		LOGI("ReSTIR_PT: destroyPassResources: free neighbour offsets\n");
+		Application::allocator.destroyBuffer(neighborOffsetBuf);
+	}
 	reservoirBytes = 0;
 	debugBytes     = 0;
 }
@@ -872,7 +890,7 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	float    mPrevMax = 0.0f;
 	std::vector<float> mPrevMerged;
 	mPrevMerged.reserve(size_t(size.width) * size.height / 4);
-	const float capExpected = float(ReSTIR_PT_MCap) / float(ReSTIR_PT_MCap + 1);
+	const float capExpected = float(mCap) / float(mCap + 1);
 	char line[1536];  // 49 columns, worst case ~18 chars each + newline (883): 1024 was tight at 49
 	for (uint32_t y = 0; y < size.height; ++y) {
 		for (uint32_t x = 0; x < size.width; ++x) {
@@ -996,12 +1014,12 @@ void FzbRenderer::ReSTIR_PT::writeDump(int frameNumber) {
 	{
 		LOGI("ReSTIR_PT: m_prev selfcheck: violations = %llu, max|diff| = %.9g, pixels = %u, premise mismatches = "
 		     "%u, mCap = %d\n",
-		     (unsigned long long)violations, maxDiff, mergedPixels, premiseMismatch, ReSTIR_PT_MCap);
+		     (unsigned long long)violations, maxDiff, mergedPixels, premiseMismatch, mCap);
 	}
 	LOGI("ReSTIR_PT: m_prev distribution: median = %.9g, min = %.9g, max = %.9g, at cap = %.2f%%, c = "
 	     "min(M_prev, %d)\n",
 	     mPrevMedian, mPrevMin > 1.0e38f ? 0.0f : mPrevMin, mPrevMax,
-	     mergedPixels ? 100.0f * float(atCap) / float(mergedPixels) : 0.0f, ReSTIR_PT_MCap);
+	     mergedPixels ? 100.0f * float(atCap) / float(mergedPixels) : 0.0f, mCap);
 	// MA1/MA4 lines: attempted (A) is the acceptance-rate denominator, never P.
 	logM1AStats(dbgPixels, size.width, size.height);
 	std::error_code dumpEc;
@@ -1433,7 +1451,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		pc.spatialNeighbors = spatialNeighbors;
 		pc.seedBase         = seedBase;
 		pc.mode             = mode;
-		pc.mCap             = ReSTIR_PT_MCap;
+		pc.mCap             = mCap;
 		pc.reprojOffset     = reprojOffset;
 		pc.forceInvalid     = forceInvalid;
 		pc.forceEmptySrc    = forceEmptySrc;
@@ -1508,7 +1526,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 			vkCmdDispatch(cmd, gx, gy, 1);
 			if (verbose != 0)
 				LOGI("ReSTIR_PT: temporal dispatched, pixel=%ux%u (groups %ux%u), mCap = %d\n", size.width,
-				     size.height, gx, gy, ReSTIR_PT_MCap);
+				     size.height, gx, gy, mCap);
 			nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
 			                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 		}
@@ -1552,7 +1570,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 		LOGI("ReSTIR_PT: first frame dispatched, pixel=%ux%u, mode = %d, pushConstant = %zu B, temporalReuse = %d, "
 		     "mCap = %d, reprojOffset = %d px, forceInvalid = %d, visMode = %d\n",
 		     size.width, size.height, mode, sizeof(shaderio::ReSTIR_PTPushConstant), temporalReuse,
-		     ReSTIR_PT_MCap, reprojOffset, forceInvalid, visReuse);
+		     mCap, reprojOffset, forceInvalid, visReuse);
 		if (temporalReuse == 0)
 			LOGI("ReSTIR_PT: temporal pass skipped (temporalReuse=0); spatial pass %s (spatialNeighbors = %d, "
 			     "pipeline = %s)\n",
@@ -1563,7 +1581,7 @@ void FzbRenderer::ReSTIR_PT::render(VkCommandBuffer* cmdPtr) {
 			     "direction-identity fallback; legacy arm = direction identity, J=1; prevViewProj "
 			     "reprojection, mCap = %d, reprojOffset = %d px); spatial pass %s (spatialNeighbors = %d, "
 			     "pipeline = %s)\n",
-			     ReSTIR_PT_MCap, reprojOffset, spatialNeighbors > 0 ? "enabled" : "skipped", spatialNeighbors,
+			     mCap, reprojOffset, spatialNeighbors > 0 ? "enabled" : "skipped", spatialNeighbors,
 			     passPipelines[3] != VK_NULL_HANDLE ? "ok" : "null");
 	}
 
@@ -1591,4 +1609,150 @@ void FzbRenderer::ReSTIR_PT::writeSnapshot(int frameNumber) {
 
 void FzbRenderer::ReSTIR_PT::uiRender() {
 	PathTracingRenderer::uiRender();
+
+	bool& UIModified = Application::UIModified;
+	namespace PE = nvgui::PropertyEditor;
+
+	if (ImGui::Begin("ReSTIR_PT")) {
+		ImGui::TextDisabled("Frame: %d   temporalReuse = %d   spatialNeighbors = %d   mCap = %d",
+							Application::frameIndex, temporalReuse, spatialNeighbors, mCap);
+
+		if (ImGui::CollapsingHeader("Estimator", ImGuiTreeNodeFlags_DefaultOpen)) {
+			UIModified |= ImGui::Combo("Mode", &mode, "0: f / p_source (no reservoir)\0" "1: f * W (reservoir)\0");
+			PE::begin();
+			UIModified |= PE::DragInt("SPP (PT)", &spp, 1, 1, 16);
+			UIModified |= PE::DragInt("Seed Base", &seedBase, 1, 0, 1 << 20);
+			UIModified |= PE::DragInt("Max Path Length", &maxPathLength, 1, 2, 8);
+			PE::end();
+			ImGui::TextDisabled("maxPathLength = segments (camera->x1 = 1); hops = %d, depth3 = %d",
+								maxPathLength - 1, maxPathLength >= 3 ? 1 : 0);
+		}
+
+		if (ImGui::CollapsingHeader("Temporal Reuse", ImGuiTreeNodeFlags_DefaultOpen)) {
+			bool temporalOn = temporalReuse != 0;
+			if (ImGui::Checkbox("Temporal reuse", &temporalOn)) {
+				temporalReuse = temporalOn ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("OFF: the temporal pass does not merge the previous reservoir at all; "
+								  "M stays 1 and weightSum is the canonical sample's only.");
+			ImGui::BeginDisabled(temporalReuse == 0);
+			PE::begin();
+			UIModified |= PE::DragInt("M Cap", &mCap, 1, kPTMCapMin, kPTMCapMax);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("M cap %d: M = min(1 + M_prev, mCap); temporal c = min(M_prev, mCap). "
+								  "Changing it resets the temporal history.", mCap);
+			PE::end();
+			ImGui::EndDisabled();
+		}
+
+		if (ImGui::CollapsingHeader("Spatial Reuse", ImGuiTreeNodeFlags_DefaultOpen)) {
+			bool spatialOn = spatialNeighbors > 0;
+			if (ImGui::Checkbox("Spatial reuse", &spatialOn)) {
+				if (spatialOn) {
+					spatialNeighbors = std::clamp(spatialNeighborsBackup, 1, ReSTIR_PT_MaxSpatialNeighbors);
+				} else {
+					spatialNeighborsBackup = std::max(1, spatialNeighbors);
+					spatialNeighbors = 0;
+				}
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("OFF: spatialNeighbors = 0; the last non-zero count (%d) is restored on re-enable.",
+								  spatialNeighborsBackup);
+			ImGui::BeginDisabled(spatialNeighbors == 0);
+			PE::begin();
+			int neighbors = spatialNeighbors;
+			if (PE::DragInt("Spatial Neighbors", &neighbors, 1, 0, ReSTIR_PT_MaxSpatialNeighbors)) {
+				spatialNeighbors = std::clamp(neighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("k = number of neighbours in the defensive pairwise MIS (Eq 38).");
+			int radius = spatialRadius;
+			if (PE::DragInt("Spatial Radius (restart)", &radius, 1, 1, 127)) {
+				spatialRadius = std::clamp(radius, 1, 127);
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("radius %d px; the neighbour offset table is baked at start-up, so a new "
+								  "radius needs a restart.", spatialRadius);
+			PE::end();
+			bool visRay = visibility != 0;
+			if (ImGui::Checkbox("Visibility ray (connection)", &visRay)) {
+				visibility = visRay ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("OFF = BIASED: the omitted connection shadow ray keeps f and p_hat positive on "
+								  "occluded connections. Diagnostic only.");
+			ImGui::EndDisabled();
+		}
+
+		if (ImGui::CollapsingHeader("Hybrid Shift / Visibility Reuse")) {
+			bool hybrid = hybridShift != 0;
+			if (ImGui::Checkbox("Hybrid shift (prefix replay + single reconnection)", &hybrid)) {
+				hybridShift = hybrid ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("OFF = legacy direction-identity (temporal) / reconnection (spatial).");
+			ImGui::BeginDisabled(hybridShift == 0);
+			bool dynamic = hybridDynamic != 0;
+			if (ImGui::Checkbox("Dynamic suffix replay (temporal only)", &dynamic)) {
+				hybridDynamic = dynamic ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Only the temporal pass replays the suffix; the spatial pass always reuses the "
+								  "static suffix.");
+			ImGui::EndDisabled();
+
+			bool visReuseOn = visReuse != 0;
+			if (ImGui::Checkbox("Visibility reuse A (biased)", &visReuseOn)) {
+				visReuse = visReuseOn ? 1 : 0;
+				UIModified = true;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("BIASED (Course Notes S8): reuses the temporal connection visibility bit. "
+								  "The temporal pass refreshes it when the scene is dynamic.");
+			ImGui::TextDisabled("sceneDynamic = %d (1 disables visibility reuse)", sceneDynamic);
+		}
+
+		if (ImGui::CollapsingHeader("Debug")) {
+			PE::begin();
+			UIModified |= PE::DragInt("Save Frame", &ptSaveFrame, 1, -1, 100000);
+			PE::end();
+			bool dump = debugDump != 0;
+			if (ImGui::Checkbox("Debug dump", &dump)) {
+				debugDump = dump ? 1 : 0;
+				UIModified = true;
+			}
+			bool verboseOn = verbose != 0;
+			if (ImGui::Checkbox("Verbose logging", &verboseOn)) {
+				verbose = verboseOn ? 1 : 0;
+				UIModified = true;
+			}
+			ImGui::TextDisabled("snapshot / debug dump are written after 'Save Frame'.");
+		}
+
+		// Unconditional clamps: they must run even when the owning header is collapsed.
+		temporalReuse  = temporalReuse ? 1 : 0;
+		spatialNeighbors = std::clamp(spatialNeighbors, 0, ReSTIR_PT_MaxSpatialNeighbors);
+		spatialRadius  = std::clamp(spatialRadius, 1, 127);
+		mCap           = std::clamp(mCap, kPTMCapMin, kPTMCapMax);
+		maxPathLength  = std::clamp(maxPathLength, 2, 8);
+		depth3         = maxPathLength >= 3 ? 1 : 0;
+		seedBase       = std::clamp(seedBase, 0, 1 << 20);
+		spp            = std::clamp(spp, 1, 16);
+		mode           = std::clamp(mode, 0, 1);
+		visReuse       = visReuse ? 1 : 0;
+		hybridShift    = hybridShift ? 1 : 0;
+		hybridDynamic  = hybridDynamic ? 1 : 0;
+	}
+	ImGui::End();
+
+	if (UIModified)
+		resetFrame();
 }

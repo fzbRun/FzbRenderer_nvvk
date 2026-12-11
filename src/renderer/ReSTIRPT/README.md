@@ -3,6 +3,20 @@
 > **2026-12-10 清理**：`build/logs/` 与 `_bin/` 下的旧参考图、dump、日志已全部删除（约 3.5 GB），
 > 下面所有 SHA / 基线 / 参考图路径**均已失效**，重新测试前必须按 `资料/ReSTIR_PT_落地方案.md` 的 M0 重冻。
 
+## UI（2026-12-11）
+
+ImGui 窗口 `ReSTIR_PT` 按模块分组：
+
+- **Estimator**：mode、SPP、Seed Base、Max Path Length；
+- **Temporal Reuse**：开关、**M Cap**（1–512；默认 20，可用 `<mCap>` / `RESTIR_PT_MCAP` 覆盖）；
+- **Spatial Reuse**：开关、Spatial Neighbors（0 = 关）、Spatial Radius（改半径需重启，偏移表在启动时烘焙）、
+  connection visibility ray（关 = 有偏，仅诊断）；
+- **Hybrid Shift / Visibility Reuse**：hybrid shift、dynamic suffix replay（仅 temporal）、
+  visibility reuse A（**有偏**，`sceneDynamic=1` 时自动刷新）、sceneDynamic 提示；
+- **Debug**：Save Frame、Debug dump、Verbose logging。
+
+所有改动走 `resetFrame()`，不会拿旧的 `M` 值去比新的 `mCap`。
+
 **状态（2026-12-09，M0 收口 + M1-B + M1-A）**：`initial` / `temporal` / `shade` 三个 compute pass 已 dispatch（spatial 仍为空，
 M2）。`initial` RayQuery 主光线 → x1 → BSDF 采样一条 ω → x2，命中发光体写 `f = bsdf·cos·emissive`、`pHat=lum(f)`、
 `p_source=p_bsdf(ω)`、`omega=ω`；`temporal` 是 **M1-A 方向恒等版**（复用世界方向 ω，换接收点不改变方向/立体角测度

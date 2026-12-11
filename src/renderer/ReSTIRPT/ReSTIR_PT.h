@@ -52,7 +52,12 @@ private:
 	int ptSaveFrame = -1;
 	int debugDump = 0;
 	int temporalReuse = 0;
+	// M_cap is a runtime push constant (default ReSTIR_PT_MCap = 20); the UI can change it and
+	// resetFrame() drops the temporal history so old M values are not compared against a new cap.
+	int mCap = ReSTIR_PT_MCap;
 	int spatialNeighbors = 0;
+	// Last non-zero spatial neighbour count, restored when the UI re-enables spatial reuse.
+	int spatialNeighborsBackup = 4;
 	int seedBase = 0;
 	// M1-A offset diagnostic (RESTIR_PT_REPROJ_OFFSET, pixels, default 0): shifts the temporal source
 	// pixel in x so cross-pixel direction reuse can be measured on the static fixture.  Test only;
