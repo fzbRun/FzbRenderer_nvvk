@@ -1251,12 +1251,15 @@ void FzbRenderer::ReSTIR_PT::compilePasses() {
 	     (void*)passDescPack.getLayout(), passDescPack.getSets().size());
 
 	VkPushConstantRange range{};
-	// Step 1: stageFlags is ALL and the range is the LARGER of the two push-constant structs --
-	// the compute passes (128 B ReSTIR_PTPushConstant) and the raster velocity pass (144 B
-	// CreateGBufferPushConstant_ReSTIR_PT) share this pipeline layout.
+	// Step 1: stageFlags is ALL and the range must contain BOTH structs that share this layout --
+	// the compute passes (sizeof(ReSTIR_PTPushConstant), now 152 B with sceneDynamic + spatialTechMis)
+	// and the raster velocity pass (sizeof(CreateGBufferPushConstant_ReSTIR_PT), 144 B).  Using the
+	// raster struct alone left the layout at 144 B and triggered
+	// VUID-VkComputePipelineCreateInfo-layout-10069 for the 152 B compute block.
 	range.stageFlags = VK_SHADER_STAGE_ALL;
 	range.offset     = 0;
-	range.size       = sizeof(shaderio::CreateGBufferPushConstant_ReSTIR_PT);
+	range.size       = std::max(sizeof(shaderio::ReSTIR_PTPushConstant),
+	                            sizeof(shaderio::CreateGBufferPushConstant_ReSTIR_PT));
 
 	VkDescriptorSetLayout setLayouts[2] = { staticDescPack.getLayout(), passDescPack.getLayout() };
 	VkPipelineLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
