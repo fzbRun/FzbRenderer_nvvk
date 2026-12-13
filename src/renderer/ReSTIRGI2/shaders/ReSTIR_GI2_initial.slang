@@ -80,21 +80,8 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
 
         const bool isLightSurface = luminance(payload.material.emissive) > 0.0f;
         if (!isLightSurface) {
-            // Direct light at x1 (SPEC 2.2: separate pass, never folded into radiance or W).
-            // Phase D: pushConst.neeAtX1 = 0 (diagnostic switch) drops the term.  evalNEE() is called
-            // unconditionally and its random stream is then rolled back, because evalNEE() consumes a
-            // *geometry dependent* number of rand() draws (it returns early before the light sample
-            // when there is no light / no sample / etc.), so merely skipping the call would shift every
-            // downstream draw (r1/r2 of the hemisphere sample and the x2 payload seed).
-            const uint seedBeforeNEE = randomSeed;
-            const float3 nee = evalNEE(randomSeed, payload.hitPos, payload.hitNormal,
+            pixelData.directLight = getDirectLight(randomSeed, payload.hitPos, payload.hitNormal,
                                        payload.outgoing, payload.TBN, payload.material, payload.isExt);
-            // neeAtX1 = 0: drop the direct term AND roll the RNG back, so x2 / downstream draws are
-            // bit identical to the neeAtX1 = 1 case.  The two modes then differ by exactly the direct
-            // term.  The shadow ray is still traced on purpose: keeping the random stream identical
-            // matters more than the saved work for a diagnostic switch -- do NOT "optimise" this away.
-            pixelData.directLight = (pushConst.neeAtX1 != 0) ? nee : float3(0.0f);
-            if (pushConst.neeAtX1 == 0) randomSeed = seedBeforeNEE;
 
             // Phase B: the canonical direction is sampled from the BSDF instead of a uniform
             // hemisphere.  The six material branches are *not* rewritten here: BSDF_SAMPLE() (the
@@ -160,17 +147,7 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                 if (traceSurface(ray2, payload2, materialIndex2, texCoords2)) {
                     samplePos = payload2.hitPos;
                     sampleNormal = payload2.hitNormal;
-                    // x2 送回 x1 的辐射度：默认取该点的自发光（发光体才非零，普通面天然为 0）。
                     radiance = payload2.material.emissive;
-                    // 唯一需要覆盖的情况：x2 落在声明过的面光上，且 x1 的 NEE 正在工作
-                    //   => 同一条传输（该发光体 -> x1 -> eye）已被 NEE 估计过，再烘一次就是重复计数。
-                    // 门控必须同时要求 neeAtX1 != 0：neeAtX1 = 0（默认）时 x1 根本没有 NEE，这条
-                    // 传输必须由 BSDF 采样保留，否则默认配置的灯会被整个抹掉（见 push constant 注释）。
-                    // traceSurface() 已把背面的 material emissive 乘 0，所以这里不会取到身后的发光面。
-                    if (pushConst.zeroDeclaredEmitterHit != 0 && pushConst.neeAtX1 != 0 &&
-                        isPosOnNeeLightList(payload2.hitPos, sceneInfo)) {
-                        radiance = float3(0.0f);
-                    }
                 } else {
                     // Background / sky is never part of the analytic NEE, so it is sampled here.
                     // M1 leftover A: there is no surface point behind this radiance, so the sample

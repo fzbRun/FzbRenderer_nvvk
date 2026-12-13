@@ -693,6 +693,54 @@ bool isPosOnNeeLightList(float3 pos, SceneInfo s) {
     return false;
 }
 
+float3 getDirectLight(inout uint randomSeed, float3 pos, float3 normal, float3 outgoing, float3x3 TBN, BSDFMaterial material, bool isExt) {
+    const int numLights = pushConst.sceneInfoAddress[0].numLights;
+    if (numLights <= 0) return float3(0.0f);
+    const uint lightCount = min(uint(numLights), uint(LIGHT_COUNT));
+    if (lightCount == 0u) return float3(0.0f);
+
+    const uint mask = pushConst.lightMask;
+    const uint maskBits = min(lightCount, 32u);
+
+    uint allowedCount = 0u;
+    for (uint i = 0u; i < maskBits; ++i) allowedCount += (mask >> i) & 1u;
+    if (allowedCount == 0u) return float3(0.0f); // no allowed light: contribute 0 (never divide by zero); logged once on the CPU
+
+    const uint k = min(uint(rand(randomSeed) * float(allowedCount)), allowedCount - 1u);
+    uint lightIndex = 0u;
+    uint seen = 0u;
+    for (uint i = 0u; i < maskBits; ++i){
+        if (((mask >> i) & 1u) == 0u) continue;
+        if (seen == k){
+            lightIndex = i;
+            break;
+        }
+        ++seen;
+    }
+
+    if (pushConst.lightHistogram != 0) InterlockedAdd(lightHistogramBuffer[lightIndex], 1u);
+
+    const Light light = pushConst.sceneInfoAddress[0].lights[lightIndex];
+    const float3 radiance = light.color * light.intensity;
+
+    if (light.type == int(LightType::Direction)) {
+        // delta light: its pdf is 1 (the selection probability 1/N is applied by the light mask /
+        // allowedCount normalisation).  Do NOT also divide by 1/(4*pi*d^2): the delta already collapses
+        // the solid-angle measure, dividing again would be 4*pi too bright.
+        const float3 wi = -light.direction; // light.direction points from the light into the scene
+        const float cosAtReceiver = dot(wi, normal);
+        if (!(cosAtReceiver > 0.0f)) return float3(0.0f);
+        if (neeOccludedToInfinity(pos, wi)) return float3(0.0f);
+
+        const float3 bsdf = getBSDF(material, wi, normal, outgoing, TBN, isExt);
+        const float3 result = radiance * bsdf * cosAtReceiver; // / pdf, pdf = 1
+        if (any(isnan(result)) || any(isinf(result))) return float3(0.0f);
+        return result;
+    }
+
+    return float3(0.0f);
+}
+
 // One next event estimation sample against the scene light list (see the block comment above).
 // Uniform light selection * per light sampling, so
 //   p = (1 / allowedCount) * p_light(wi)

@@ -1,29 +1,13 @@
 <rendererInfo>
-	<name value = "VRPG" />
+	<name value = "VRPGExp" />
 	<resolution width = "1280" height = "720" />
-	<sceneXML path = "veach-ajar" />	<!--simpleTest bearBox veach-ajar-dynamic  veach-ajar-2  veach-mis staircase_change staircase-dynamic dining-room veach-bidir yanYun ReSTIR_Test_Scene-->
+	<sceneXML path = "staircase_change" />
 
-	<renderer type = "ReSTIR_PT">  <!--LPV VRPG VXPG NPMPathGuiding PathTracing PathTracing_KPCNNDenoising VolumetricFog StochasticLightcuts ReSTIR_GI ReSTIR_GI2 ReSTIR_PT Deferred  Mesh  NeuralTextureCompression ZhiHuCode-->
-		<maxDepth value = "2" />
+	<renderer type = "VRPG">
+		<maxDepth value = "4" />
 		<useNEE value = "true" />
 		<spp value = "1" />
-		<LPV>
-			<cascades value = "1" />
-			<!-- 1..4 层嵌套网格，随相机移动并按格对齐 -->
-			<resolution value = "32" />
-			<!-- 每层网格分辨率 N（N^3 个格子），必须是 8 的倍数 -->
-			<rsmResolution value = "256" />
-			<!-- 每盏灯虚拟 RSM 的分辨率，等于注入的 VPL 数量上限 -->
-			<iterations value = "8" />
-			<!-- 光传播迭代次数（论文 3.3：级联下 8 次）；0 = 只注入不传播，用来看注入本身 -->
-			<!-- 最细层的格子边长（米）；填 0 则按场景包围盒自动取值（约 场景直径 / N） -->
-			<useOcclusion value = "true" />
-			<useDampening value = "false" />
-			<saveFrame value = "-1" />
-			<!-- 在第 n 帧把 tonemap 后的结果存成 exe 目录下的 lpv_snapshot.png（-1 关闭） -->
-			<!-- 其余量（半格偏移、5 个出口面、2/s 距离假设、级联两级插值）都由论文固定，不再暴露为参数 -->
-		</LPV>
-
+		<saveFrame value = "30" />
 		<VRPG>
 			<GeometryInjection>
 				<resolution value = "1024, 1024" />
@@ -32,14 +16,6 @@
 			<GeometryClustering>
 				<clusteringThreshold value="0.75" />
 				<clusteringTopLayer value="3" />
-				<!-- 距离自适应聚类（默认开启，设为 false 关闭）：
-				     近处严格（切得更细）、远处宽松（合并更多）。
-				     [clusteringThresholdNear] 近端相似度阈值（越接近 1 越严格）；
-				     [clusteringThreshold]    远端阈值（保持原行为用 0.75）；
-				     [near/farDistanceRatio]  以场景对角线为单位的距离区间；
-				     [near/farMaxAngleDeg]    允许停止切分的屏幕空间角尺寸上限（度）：
-				                              近处小 => 切得更细，远处大 => 更粗；
-				     [rebuildEpsilonRatio]    相机移动超过该比例（场景对角线）才重建聚类。
 				<clusteringAdaptive value="true" />
 				<clusteringThresholdNear value="0.9" />
 				<clusteringNearDistanceRatio value="0.02" />
@@ -47,72 +23,24 @@
 				<clusteringRebuildEpsilonRatio value="0.02" />
 				<clusteringNearMaxAngleDeg value="1.0" />
 				<clusteringFarMaxAngleDeg value="30.0" />
-				-->
 			</GeometryClustering>
 			<LightInjection>
 				<sampleCountPerVoxel value = "32" />
 				<bounces value="1" />
 			</LightInjection>
 			<LightClustering>
-				<!-- 光树叶层复用几何体素层：不额外配置分辨率，深度取 geometryOctreeDepth -->
 			</LightClustering>
 			<RIS>
-				<!-- 候选选择策略是编译期宏：src/renderer/VRPG/RIS/RISShaderio.h
-				     VRPG_Candidate_Samples_SampleMode = 1 (bounded pool light cut, M = 32)
-				                                     = 0 (greedy relative error cut, M = 64) -->
 			</RIS>
 			<PathGuiding>
 				<jitterRadiusScale value="3.0f"/>
 			</PathGuiding>
 		</VRPG>
-
-		<ReSTIR_GI2>
-			<spp value = "1" />
-			<maxFrames value = "512" />
-			<mode value = "1" />
-			<!-- 0 = 直接 NEE 着色（f/p），1 = 经 reservoir 着色（f*W） -->
-			<saveFrame value = "-1" />
-			<!-- 在第 n 帧把 tonemap 结果存成 _bin/Release/restir_gi2_snapshot.png（-1 关闭）；RESTIR_GI2_SAVE_FRAME 可覆盖 -->
-			<debugDump value = "0" />
-			<!-- 1 = 在 saveFrame 那一帧把 W/p_source/M/pHat 网格点读回成 restir_gi2_debug.txt；RESTIR_GI2_DEBUG_DUMP 可覆盖 -->
-			<debugDumpStride value = "32" />
-			<!-- dump 采样步长：32 = 约 920 网格点；2 = 25% 像素（230400 点）；1 = 整幅。RESTIR_GI2_DEBUG_DUMP_STRIDE 可覆盖 -->
-			<spatialNeighbors value = "4" />
-			<!-- 每像素空间复用的邻居数（0 = 关闭空间复用，退化为时间复用）；RESTIR_GI2_SPATIAL_NEIGHBORS 可覆盖 -->
-			<spatialRadius value = "20" />
-			<!-- 邻居偏移表的像素半径（只在 init 建表时生效，改它要重启）；RESTIR_GI2_SPATIAL_RADIUS 可覆盖 -->
-			<spatialVisibility value = "1" />
-			<!-- 1 = 空间复用打 x_v→x_2 的 shadow ray（SPEC V19，必须）；0 = 省略可见性 = f 丢 V = 有偏（阴影边界漏光、方向偏亮） -->
-		</ReSTIR_GI2>
-
-		<ReSTIR_PT>
-			<spp value = "1" />
-			<!-- M0: frames accumulated by the PathTracingRenderer base; 1 = per-frame replace -->
-			<maxFrames value = "1" />
-			<saveFrame value = "-1" />
-			<!-- 在第 n 帧把 tonemap 结果存成 _bin/Release/restir_pt_snapshot.png（-1 关闭）；RESTIR_PT_SAVE_FRAME 可覆盖 -->
-			<debugDump value = "0" />
-			<!-- 1 = saveFrame 那一帧写 restir_pt_debug.txt；RESTIR_PT_DEBUG_DUMP 可覆盖 -->
-			<temporalReuse value = "0" />
-			<!-- M1 才实现；M0 必须 0 -->
-			<spatialNeighbors value = "0" />
-			<!-- M2 才实现；M0 必须 0（RESTIR_PT_SPATIAL_NEIGHBORS 可覆盖） -->
-			<seedBase value = "0" />
-			<mode value = "1" />
-		</ReSTIR_PT>
-
 		<VXPG>
 			<voxelResolution value = "64" />
-			<!-- 8..128，2 的幂 -->
 			<spixelSize value = "32" />
-			<!-- 4..256；会自动放大以免网格过大 -->
 			<bounce value = "3" />
-			<!-- 首个间接顶点后的额外 BSDF+NEE 弹射 -->
 			<misMode value = "1" />
-			<!-- 0 = one-sample, 1 = balance, 2 = power -->
 		</VXPG>
-		<LightInject></LightInject>
-		<Octree></Octree>
 	</renderer>
-	
 </rendererInfo>

@@ -313,29 +313,9 @@ struct ReSTIR_GI2Constant {
 	//                The bit range is numLights (SceneInfo.numLights, at most LIGHT_COUNT).
 	int        directOnly        = 0;   // 88
 	uint       lightMask         = 0xFFFFFFFFu;  // 92  all lights allowed
-	// Phase A of the BSDF-only direct light: the default is now 0, i.e. the shipped estimator samples
-	// the direct light with the BSDF and drops the x1 NEE sample.  Source priority:
-	// env RESTIR_GI2_NEE_X1 > xml <neeAtX1> > default 0.
-	//   1 = initialMain runs evalNEE() at x1 and shadeMain adds the direct term (the pre-Phase-A
-	//       behaviour; the Phase C / M6a baselines were produced with this value).
-	//   0 = the direct term is DROPPED, not re-estimated: pixelData.directLight = 0 and initialMain
-	//       rolls the random stream back to the state before evalNEE(), so x2 and every downstream
-	//       pass draw exactly the same numbers as with 1 -- the two modes then differ by the direct
-	//       term only.  The declared <light> emitters are then covered by the BSDF sample at x2
-	//       (rule 1 is gated off with neeAtX1 == 0), which is what makes this a pure BSDF-sampled
-	//       direct light estimator.
-	int        neeAtX1           = 0;   // 96
-	// Phase D: rule 1 switch (Phase C: "x2 on a declared emitter -> radiance 0").
-	//   1 = the historical rule: the emitter -> x1 -> eye transport is what the NEE at x1 already
-	//       estimated, so baking the emitter's radiance into the x2 BSDF sample would count it twice.
-	//   0 = x2 takes the material emissive of the declared emitter instead.  Together with
-	//       neeAtX1 = 0 this is a genuine BSDF-only estimator (unbiased, noisy): both arms estimate
-	//       the same integral, so the two converged images must agree -- that agreement is the check.
-	// Phase A: rule 1 is additionally gated on neeAtX1 -- with neeAtX1 = 0 the x1 NEE does not exist,
-	// so "the NEE already covered this transport" is false and the BSDF sample must keep the emitter.
-	// Rules 2/3/4 (unlisted emitter, environment miss, ordinary surface) are NOT affected by either
-	// switch and stay exactly as Phase C defined them.
-	int        zeroDeclaredEmitterHit = 1;  // 100
+	
+	int2 padding;
+
 	// Phase D follow-up (measurement only): 1 = spatialMain writes the per pixel MIS statistics into
 	// misStatsBuffer (env RESTIR_GI2_MIS_STATS, default 0 = one bool test, nothing written).  Two
 	// float4 per pixel: (sumMSurviving, misSum, rejectedAfterMIS, C) and the rejection reason counts
@@ -447,8 +427,6 @@ static_assert(offsetof(ReSTIR_GI2Constant, termStats) == 76, "pc.termStats");
 static_assert(offsetof(ReSTIR_GI2Constant, seedBase) == 80, "pc.seedBase");
 static_assert(offsetof(ReSTIR_GI2Constant, directOnly) == 88, "pc.directOnly");
 static_assert(offsetof(ReSTIR_GI2Constant, lightMask) == 92, "pc.lightMask");
-static_assert(offsetof(ReSTIR_GI2Constant, neeAtX1) == 96, "pc.neeAtX1");
-static_assert(offsetof(ReSTIR_GI2Constant, zeroDeclaredEmitterHit) == 100, "pc.zeroDeclaredEmitterHit");
 static_assert(offsetof(ReSTIR_GI2Constant, misStats) == 104, "pc.misStats");
 static_assert(offsetof(ReSTIR_GI2Constant, dumpAccum) == 108, "pc.dumpAccum");
 static_assert(offsetof(ReSTIR_GI2Constant, diagSelfNeighbor) == 112, "pc.diagSelfNeighbor");

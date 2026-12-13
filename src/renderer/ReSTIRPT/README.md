@@ -1,5 +1,9 @@
 # ReSTIR_PT
 
+> **2026-12-11 清理**：`PTDebugPixel` / debug buffer（约 300 MB）/ 49 列 dump、`writeDump()`、
+> `logM1AStats*()` 已删除；`debugDump` / `targetSelfcheck` 开关保留但为 no-op。下文凡提到 dump 列号、
+> `DEBUG_DUMP`、debug buffer 的内容均为历史记录。
+
 > **2026-12-10 清理**：`build/logs/` 与 `_bin/` 下的旧参考图、dump、日志已全部删除（约 3.5 GB），
 > 下面所有 SHA / 基线 / 参考图路径**均已失效**，重新测试前必须按 `资料/ReSTIR_PT_落地方案.md` 的 M0 重冻。
 
@@ -13,7 +17,8 @@ ImGui 窗口 `ReSTIR_PT` 按模块分组：
   connection visibility ray（关 = 有偏，仅诊断）；
 - **Hybrid Shift / Visibility Reuse**：hybrid shift、dynamic suffix replay（仅 temporal）、
   visibility reuse A（**有偏**，`sceneDynamic=1` 时自动刷新）、sceneDynamic 提示；
-- **Debug**：Save Frame、Debug dump、Verbose logging。
+- **Debug**：Save Frame、Verbose logging；49 列 dump / debug buffer 已移除，`debugDump` / `targetSelfcheck`
+  开关保留但不再产生输出。
 
 所有改动走 `resetFrame()`，不会拿旧的 `M` 值去比新的 `mCap`。
 
@@ -76,11 +81,11 @@ M2）。`initial` RayQuery 主光线 → x1 → BSDF 采样一条 ω → x2，�
     `return m_sets[setIndex]`，默认构造时 `m_sets` 是空 vector ⇒ 越界解引用（Release 实测
     `0xc0000005`，崩在 `createPassResources()`，日志停在 `compilePasses enter`）。
     "还没初始化"要判 `getLayout() == VK_NULL_HANDLE`，不能判 `getSet(0) == VK_NULL_HANDLE`。
-11. **set 1 的 binding 0 必须是 TLAS，且 1/2/3 固定为 cur/prev/debug**：`pathTracingCommon.slang:14` 把 `topLevelAS`
-    硬编码在 set 1 binding 0。M1-B 的 set1 = `{0 = TLAS, 1 = reservoir_cur, 2 = reservoir_prev, 3 = debug}`，两个
-    parity set 只把 binding 1/2 的物理 buffer 互换（`updatePassDescriptors()` 一次写好）。shader 里
-    `[[vk::binding(binding, set)]]` 的**第二个参数是 set 号**：写成 2/3 会让 prev/debug 静默绑定到不存在的 set
-    （读到 0、m_prev 全 0），第一版就踩过。
+11. **set 1 的 binding 0 必须是 TLAS，1/2 固定为 cur/prev，3 已删除**：`pathTracingCommon.slang:14` 把 `topLevelAS`
+    硬编码在 set 1 binding 0。当前 set1 = `{0 = TLAS, 1 = reservoir_cur, 2 = reservoir_prev, 4 = neighbour
+    offsets, 5 = velocity}`，两个 parity set 只把 binding 1/2 的物理 buffer 互换（`updatePassDescriptors()` 一次写好）。
+    shader 里 `[[vk::binding(binding, set)]]` 的**第二个参数是 set 号**：写成 2/3 会让 prev/neighbour 静默绑定到
+    不存在的 set（读到 0、m_prev 全 0），第一版就踩过。
 12. **dump 列 12-14 不是单帧 `f·W`**：是 save 帧的**累积线性图**（`eImgRendered` 用 `nvvk::imageToLinear`
     读回）。门1 比的是 4096 帧均值对闭式解；写成单帧 `f·W` 会让能量比差一个 ~1/P(hit) 的因子。
 13. **门1 的闭式解依赖 `light[0]` 启动日志**：`compare_energy.parse_light` 从 log 用正则抓

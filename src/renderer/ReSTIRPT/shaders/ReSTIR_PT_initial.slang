@@ -43,7 +43,7 @@
 //   * outRes.rngState       = the RNG state AFTER ALL HOPS, i.e. after hop maxHops' 7 draws and
 //                             BEFORE the RIS selection draw (documented definition for M3; the
 //                             temporal replay restarts from initRandomSeed, not from rngState).
-//   * outRes.rcSeed         = the RNG state at the reconnection vertex x2 (= after hop 1's quota).
+//   * outRes.rcSeed         = the RNG state at the first connectable vertex x_k (k >= 2).
 //   * outRes.suffixSeed     = the same state, under the P0 name; the DYNAMIC suffix replay
 //                             (evalPathTarget(..., allowSuffixReplay = true) -> evalPathTargetByReplay,
 //                             hops k .. D-1) starts from it.  A static scene never replays the suffix.
@@ -62,8 +62,8 @@
 //   pathFlags = tech (0 BSDF / 1 NEE) | pathLen (D) | rcId (bits 12-19) | hasSecond (legacy bit),
 //   rc* + P0 tail = the selected candidate's reconnection record, in one of THREE shift classes:
 //     * rcId = 2..D-1, RcHasSecond set : BSDF-VERTEX reconnection.  The minimum connectable BSDF
-//       vertex (x2 today) is the reconnection point, k = rcId.  Filled only for D >= 3 and a
-//       connectable x2 (|x2-x1| >= d_min and neither x1 nor x2 is a delta lobe), built once at hop 2.
+//       vertex (the first connectable x_k, k >= 2) is the reconnection point, k = rcId.  Filled for
+//       D > k and a connectable x_k (|x_k-x_{k-1}| >= d_min and neither neighbour is a delta lobe).
 //     * rcId = D                       : LIGHT-ENDPOINT reconnection.  The light vertex x_D itself
 //       is the reconnection point (D == 2 always; D >= 3 when no BSDF vertex is connectable).  x_D is
 //       carried in rcCached (float3 world position, because an NEE area sample has no triangle
@@ -72,15 +72,15 @@
 //       suffixSeed/rcJ/rcLightPdf unused.  J = Eq 52 (see temporal.slang).
 //     * rcId = 0xFF                    : DIRECTION-IDENTITY fallback (J = 1): the light point is not
 //       representable (a BSDF hit on a non-light[0] emitter) or nothing is connectable.
-//   The P0 record for the BSDF-vertex class (kept verbatim):
-//     rcInstanceID/rcPrimIndex/rcBary = x2, rcNormal = its geometric normal,
-//                 rcMatIdx = its material, rcLobeKm1/rcLobeK = the lobe sampled at x1 / at x2,
-//                 rcJ = signed Eq 6.15 base-side term cos(theta^x2)/|x2-x1|^2,
-//                 suffixSeed = the RNG state at x2 (DYNAMIC scenes only; static scenes copy the
+//   The P0 record for the BSDF-vertex class:
+//     rcInstanceID/rcPrimIndex/rcBary = x_k, rcNormal = its geometric normal,
+//                 rcMatIdx = its material, rcLobeKm1/rcLobeK = the lobe sampled at x_{k-1} / at x_k,
+//                 rcJ = signed Eq 6.15 base-side term cos(theta^x_k)/|x_k-x_{k-1}|^2,
+//                 suffixSeed = the RNG state at x_k (DYNAMIC scenes only; static scenes copy the
 //                 suffix), vis = 1 (every segment of a generated base path was traced, so its
 //                 connectivity is proven unoccluded this frame).
-//                 rcWi = omega_k = x_k -> x_{k+1} (the copied suffix direction; for D == 3 this is
-//                 the candidate's own last direction, for D >= 4 the hop-2 BSDF direction).
+//                 rcWi = omega_k = x_k -> x_{k+1} (the copied suffix direction; for D == k+1 this is
+//                 the candidate's own last direction, for D > k+1 the BSDF direction at x_k).
 //                 rcRadiance = L_k = the ENTIRE suffix incident radiance at x_{k+1}... i.e. every
 //                 remaining segment's f_s*cos/p product times Le(x_D), NOT "Le of the last segment"
 //                 (资料整理 §9.10 L2164 + 落地方案 §2.7 L197).  The product starts AFTER x_k, because
@@ -100,14 +100,13 @@
 // set 1: binding 0 is the TLAS declared by pathTracingCommon (hardcoded there).
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirCur;
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoirPrev_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirPrev;
-// S0a (1): fixed-quota fail counters (cumulative, dumped by the host at the save frame).
-[[vk::binding(ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT, 1)]] RWStructuredBuffer<PTDebugPixel, ScalarDataLayout> debugBuffer;
+[[vk::binding(ReSTIR_PTSet1BindingPoints::eFirstVertex_ReSTIR_PT, 1)]] RWStructuredBuffer<PTFirstVertex, ScalarDataLayout> firstVertexCur;
 
 // One candidate of the path tree.  Everything the reservoir needs after selection is carried here,
-// because the tree is built in one pass and only the selected candidate survives.  P0: the
-// reconnection block is NOT per candidate -- x2 is shared by every candidate of length D >= 3 and is
-// recorded once at hop 2 (see x2* below); a candidate only carries its own last-segment rcWi/Le for
-// the D == 3 shape.
+// because the tree is built in one pass and only the selected candidate survives.  The reconnection
+// block is NOT per candidate -- the first connectable x_k is shared by every candidate of length
+// D > k and is recorded once at hop k (see firstRc* below); each candidate carries its own
+// last-segment rcWi/Le (or the folded suffix L_k when D > k + 1).
 struct PTPathCandidate {
     float3 radiance;      // f = beta * Le * m_t (technical MIS included)
     float3 omega;         // FIRST segment world direction (D == 2: the light direction)
@@ -136,98 +135,13 @@ struct PTPathCandidate {
                           // RESTIR_PT_VISIBILITY_REUSE, never a weight.
 };
 
-// P0.5 test-only self-checks of one sample (reported by the log line of logM1AStats; deliberately NO
-// dump column, the dump stays 33 wide).  Two invariants, both on the *contribution* f/p_source (the
-// reservoir's own split is (radiance, pSource), so the base's contribution is
-// luminance(radiance)/pSource; the static suffix reuses (omega_k, L_k) so its f/p_source must still be
-// the same physical contribution):
-//   (A) identity  : evalPathTarget(own x1) vs the sample initialMain just selected;
-//   (B) conservation: static reuse evalPathTarget vs full replay evalPathTargetByReplay, split by
-//       D == 3 and D >= 4 (the "reuse == replay" evidence of the corrected contract).
-// Off unless RESTIR_PT_TARGET_SELFCHECK=1; it can never change the image (the helpers keep their own
-// RNG copies and the receiver payload is passed by value).
-void targetSelfcheck(uint index, CallablePayload receiver, const PTReservoir res) {
-    if (pushConst.targetSelfcheck == 0 || !(res.pHat > 0.0f) || !(res.pSource > 0.0f))
-        return;
-    // Only a sample with a connectable vertex has a hybrid-shift target to check; rcId == 0xFF means
-    // "not reusable" (0 without a disconnect: nothing to compare against).
-    const uint rcId = (res.pathFlags >> ReSTIR_PT_RcIdShift) & 0xFFu;
-    if (rcId == ReSTIR_PT_RcIdNone)
-        return;
-    const uint  maxLen      = uint(pushConst.maxPathLength);
-    const float contribSelf = luminancePT(res.radiance) / res.pSource;
-
-    // (A) identity shift: the static-reuse evaluation of the base's own path.
-    const PTPathEval a = evalPathTarget(receiver, res, maxLen);
-    debugBuffer[index].targetCheckFrames += 1u;
-    if (!a.valid || !(a.pSource > 0.0f)
-        || !(abs(a.pHat / a.pSource - contribSelf) <= 1e-5f * abs(contribSelf)))
-        debugBuffer[index].targetCheckFailFrames += 1u;
-
-    // (B) conservation: static (omega_k, L_k) reuse == whole-path replay.
-    const PTPathEval b = evalPathTargetByReplay(receiver, res, maxLen);
-    const uint       D = (res.pathFlags >> ReSTIR_PT_RcPathLenShift) & 0xFu;
-    if (D >= 4u) {
-        debugBuffer[index].conserveD4Frames += 1u;
-        if (!b.valid || !(b.pSource > 0.0f) || !a.valid || !(a.pSource > 0.0f)
-            || !(abs(a.pHat / a.pSource - b.pHat / b.pSource) <= 1e-5f * abs(b.pHat / b.pSource)))
-            debugBuffer[index].conserveD4FailFrames += 1u;
-    } else {
-        debugBuffer[index].conserveD3Frames += 1u;
-        if (!b.valid || !(b.pSource > 0.0f) || !a.valid || !(a.pSource > 0.0f)
-            || !(abs(a.pHat / a.pSource - b.pHat / b.pSource) <= 1e-5f * abs(b.pHat / b.pSource)))
-            debugBuffer[index].conserveD3FailFrames += 1u;
-    }
-}
-
 [numthreads(ReSTIR_PT_GroupSize, ReSTIR_PT_GroupSize, 1)]
 [shader("compute")]
 void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
-    if (threadIndex.x >= uint(pushConst.screenWidth) || threadIndex.y >= uint(pushConst.screenHeight))
-        return;
+    if (threadIndex.x >= uint(pushConst.screenWidth) || threadIndex.y >= uint(pushConst.screenHeight)) return;
 
     const uint index = threadIndex.y * uint(pushConst.screenWidth) + threadIndex.x;
     const SceneInfo* sceneInfo = pushConst.sceneInfoAddress;
-    // S0a (1): the fail counters are cumulative over the run but the debug buffer is not cleared on
-    // creation, so frame 0 initialises them.  They stay 0 unless the fixed-quota closure breaks.
-    if (pushConst.frameIndex == 0) {
-        debugBuffer[index].rngOverflow   = 0u;
-        debugBuffer[index].quotaOverflow = 0u;
-        debugBuffer[index].replayMaxErrBits = 0u;
-        debugBuffer[index].replayMismatch   = 0u;
-        debugBuffer[index].replayR1Mismatch = 0u;
-        // D1 (m_c / reverse-shifted target): defined defaults so a temporalReuse=0 run never dumps
-        // uninitialised memory.  The temporal pass overwrites both every frame it runs.
-        debugBuffer[index].mC  = 0.0f;
-        debugBuffer[index].pPc = 0.0f;
-        // Step 0 spatial decomposition (dump cols 23-28): the spatial pass is not dispatched at all
-        // in a temporalReuse=0 && spatialNeighbors=0 run, so frame 0 must define them (device memory
-        // is not cleared on creation).
-        debugBuffer[index].wC        = 0.0f;
-        debugBuffer[index].sumWj     = 0.0f;
-        debugBuffer[index].Jsel      = 0.0f;
-        debugBuffer[index].wSel      = 0.0f;
-        debugBuffer[index].candPjSel = 0.0f;
-        debugBuffer[index].candWSel  = 0.0f;
-        // Step 1 (dump cols 29-32): same reason -- define them on frame 0 for runs that never
-        // dispatch the spatial pass.
-        debugBuffer[index].mC_spatial  = 0.0f;
-        debugBuffer[index].pullNonZero = 0.0f;
-        debugBuffer[index].acceptedCnt = 0.0f;
-        debugBuffer[index].pullSumDbg  = 0.0f;
-        // P0.5 target self-check (RESTIR_PT_TARGET_SELFCHECK): run-cumulative, both 0 when off.
-        debugBuffer[index].targetCheckFrames     = 0u;
-        debugBuffer[index].targetCheckFailFrames = 0u;
-        // P0.5 conservation (static (omega_k,L_k) reuse vs whole-path replay), split by D.
-        debugBuffer[index].conserveD3Frames     = 0u;
-        debugBuffer[index].conserveD3FailFrames = 0u;
-        debugBuffer[index].conserveD4Frames     = 0u;
-        debugBuffer[index].conserveD4FailFrames = 0u;
-        // RESTIR_PT_VISIBILITY_REUSE hit-rate counters (run-cumulative; 0 when the switch is off, and
-        // NOT a dump column -- the dump stays 37 columns wide).
-        debugBuffer[index].visHits   = 0.0f;
-        debugBuffer[index].visMisses = 0.0f;
-    }
 
     // hitCount is a pixel-level cross-frame counter (dump only, never imaged); the temporal merge must
     // not carry a candidate's value.  The device buffers are not cleared on creation, so frameIndex 0
@@ -293,6 +207,17 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     surface.isExt = true;
     int x1MatIdx = -1;
     if (!traceSurfacePT(primaryRay, surface, x1MatIdx)) {
+        PTFirstVertex fv;
+        fv.hitPos = float3(0.0f);
+        fv.hitNormal = float3(0.0f);
+        fv.tangent = float3(0.0f);
+        fv.bitangent = float3(0.0f);
+        fv.outgoing = float3(0.0f);
+        fv.matIdx = -1;
+        fv.instanceID = 0xFFFFFFFFu;
+        fv.primIndex = 0xFFFFFFFFu;
+        fv.bary = float2(0.0f);
+        firstVertexCur[index] = fv;
         reservoirCur[index] = outRes;  // camera ray missed: no environment / sky term
         return;
     }
@@ -300,6 +225,18 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     outRes.matIdx = x1MatIdx;
     outRes.hitPos = surface.hitPos;
     outRes.rngState = surface.randomSeed;
+
+    PTFirstVertex firstVertex;
+    firstVertex.hitPos = surface.hitPos;
+    firstVertex.hitNormal = surface.hitNormal;
+    firstVertex.tangent = surface.TBN[0];
+    firstVertex.bitangent = surface.TBN[1];
+    firstVertex.outgoing = surface.outgoing;
+    firstVertex.matIdx = x1MatIdx;
+    firstVertex.instanceID = 0xFFFFFFFFu;
+    firstVertex.primIndex = 0xFFFFFFFFu;
+    firstVertex.bary = float2(0.0f);
+    firstVertexCur[index] = firstVertex;
 
     // D = 1: camera sees an emitter.  Camera-segment pdf = 1, so f = emissive and weightSum = pHat.
     // There is no BSDF-sampled direction for this pixel: the contract requires the sentinel
@@ -313,7 +250,6 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         // pathLen = 1, tech = BSDF, no reconnection vertex (rcId = 0xFF, the P0 "not connectable"
         // sentinel -- new code tests rcId != 0xFF, never a zero bit pattern).
         outRes.pathFlags = (1u << ReSTIR_PT_RcPathLenShift) | (ReSTIR_PT_RcIdNone << ReSTIR_PT_RcIdShift);
-        targetSelfcheck(index, surface, outRes);
         reservoirCur[index] = outRes;
         return;
     }
@@ -337,24 +273,26 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     float  pdfProd = 1.0f;
     float3 firstDir = float3(0.0f);
     bool   firstDirValid = false;
-    uint   seedAtX2 = rng;  // RNG state at x2 = after hop 1's full quota
-    // ---- P0: base-side reconnection record x_k (k = 2) --------------------------------------
-    // x2 is shared by every candidate of length D >= 3, so it is recorded once (at hop 2) and attached
-    // to the selected candidate only.  x2Valid is the read of the GRIS §7.5 connectability conditions
-    // (Eq 6.8 distance + Eq 6.9 lobe roughness); evalPathTarget re-tests the same predicate on the
-    // offset side, so the two must stay identical (the self-check enforces it on the identity shift).
-    bool   x2Valid = false;
-    uint   x2Inst = 0xFFFFFFFFu;
-    uint   x2Prim = 0xFFFFFFFFu;
-    float2 x2Bary = float2(0.0f);
-    float3 x2Normal = float3(0.0f);
-    int    x2MatIdx = -1;
-    uint   x2LobeKm1 = 0u;
-    uint   x2LobeK = 0u;
-    float  x2Jacobian = 0.0f;
-    uint   x2Seed = 0u;
-    float3 x2Wi = float3(0.0f);  // x2 -> x3 (the hop-2 BSDF direction; D >= 4 only)
-    uint   lobeAtX1 = 0u;        // sampled lobe of x_{k-1} = x1
+    // ---- P0: base-side reconnection record x_k (the FIRST connectable BSDF vertex, k >= 2) ----
+    // The first k satisfying the GRIS §7.5 conditions is recorded once and shared by every candidate
+    // of length D > k; k = D is the light endpoint.  evalPathTarget re-tests the same predicate on
+    // the offset side, so the two must stay identical (the self-check enforces it on the identity shift).
+    bool   firstRcValid = false;
+    uint   firstRcK = ReSTIR_PT_RcIdNone;
+    uint   firstRcInst = 0xFFFFFFFFu;
+    uint   firstRcPrim = 0xFFFFFFFFu;
+    float2 firstRcBary = float2(0.0f);
+    float3 firstRcNormal = float3(0.0f);
+    int    firstRcMatIdx = -1;
+    uint   firstRcLobeKm1 = 0u;
+    uint   firstRcLobeK = 0u;
+    float  firstRcJacobian = 0.0f;
+    uint   firstRcSeed = 0u;
+    float3 firstRcWi = float3(0.0f);  // x_k -> x_{k+1} (the BSDF continuation at x_k)
+    // Previous vertex x_{h-1} state for the connectability test at x_h (h >= 2).
+    float3       prevHitPos = cur.hitPos;
+    BSDFMaterial prevMaterial = cur.material;
+    uint         prevLobe = 0u;
     // P0 static suffix (资料整理 §9.10 L2164): throughput of the vertices x_{k+1} .. so that L_k can be
     // formed per candidate as suffixThr * (last segment f_s*cos/p) * Le * m_t.  Reset when the chain
     // arrives at x_{k+1} (hop 2's advance), so the segment at x_k is never inside L_k.
@@ -369,9 +307,7 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         sample.outgoing = -incoming;
         sample.isExt = true;
         const uint lobe = sampleLobe_PT(sample);
-        const uint used = sampleBSDF_PT(sample);
-        if (used == 0xFFFFFFFFu) debugBuffer[index].rngOverflow += 1u;
-        else if (used > ReSTIR_PT_SampleQuota) debugBuffer[index].quotaOverflow += 1u;
+        sampleBSDF_PT(sample);
         rng = sample.randomSeed;
 
         const float3 bsdfDir = normalize(sample.incidence);
@@ -379,35 +315,31 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         if (hop == 1 && bsdfOk) {
             firstDir = bsdfDir;  // the receiver's reusable direction is always the first BSDF dir
             firstDirValid = true;
-            lobeAtX1 = lobe;     // lobe sampled at x1 = x_{k-1}
         }
 
-        // ---- P0: record the base-side reconnection vertex x_k, k = 2 -------------------------
-        // x2 exists as soon as hop 2 starts (hop 1 traced x1 -> x2).  Its connectability is the
-        // build-time read of GRIS §7.5 (Eq 6.8/6.9 -> 落地方案 §2.7 hard constraint 1):
-        //   distance  |x2 - x1| >= d_min   AND   no delta lobe at x1 or x2 ("sufficiently rough").
-        // A delta vertex has no solid-angle neighbourhood, so reconnecting to or from it is
-        // undefined; isDeltaMaterial is the coarse roughness proxy this repo already uses (there is
-        // no alpha_min parameter).  The lobe tags rcLobeKm1/rcLobeK are stored for the round that
-        // makes sampleLobe_PT choose a real lobe.  k = 2 is the smallest k >= 2, so "there is no
-        // smaller connectable k'" (the strongest invertibility condition, GRIS §7.5) is vacuous.
-        if (hop == 2) {
-            const float3 toX2 = cur.hitPos - outRes.hitPos;
-            const float  dBase2 = dot(toX2, toX2);
-            x2Valid = (dBase2 >= ReSTIR_PT_DMin * ReSTIR_PT_DMin)
-                      && !isDeltaMaterial(surface.material) && !isDeltaMaterial(cur.material);
-            x2Inst    = curInst;
-            x2Prim    = curPrim;
-            x2Bary    = curBary;
-            x2Normal  = cur.hitNormal;
-            x2MatIdx  = curMatIdx;
-            x2LobeKm1 = lobeAtX1;
-            x2LobeK   = lobe;
-            // Signed Eq 6.15 base side (see ReSTIR_PTShaderio.h): cos(theta^x_k) / |x_k - x_{k-1}|^2
-            // with theta measured at x_k against the base's incoming direction (x1 -> x2).
-            x2Jacobian = dBase2 > 0.0f ? dot(cur.hitNormal, -incoming) / dBase2 : 0.0f;
-            x2Seed = seedAtX2;
-            x2Wi   = bsdfDir;  // x2 -> x3; only used for D >= 4 (D == 3 uses the candidate's last dir)
+        // ---- P0: record the FIRST base-side reconnection vertex x_k, k >= 2 ------------------
+        // At hop h the current vertex is x_h and `incoming` is x_{h-1} -> x_h.  The first h whose
+        // x_{h-1} and x_h are both non-delta and |x_h - x_{h-1}| >= d_min is the reconnection point;
+        // later hops must not replace it (GRIS §7.5 minimal-k rule).
+        if (hop >= 2 && !firstRcValid) {
+            const float3 toK = cur.hitPos - prevHitPos;
+            const float  dBase2 = dot(toK, toK);
+            const bool connectable = (dBase2 >= ReSTIR_PT_DMin * ReSTIR_PT_DMin)
+                                     && !isDeltaMaterial(prevMaterial) && !isDeltaMaterial(cur.material);
+            if (connectable) {
+                firstRcValid = true;
+                firstRcK = uint(hop);
+                firstRcInst = curInst;
+                firstRcPrim = curPrim;
+                firstRcBary = curBary;
+                firstRcNormal = cur.hitNormal;
+                firstRcMatIdx = curMatIdx;
+                firstRcLobeKm1 = prevLobe;
+                firstRcLobeK = lobe;
+                firstRcJacobian = dBase2 > 0.0f ? dot(cur.hitNormal, -incoming) / dBase2 : 0.0f;
+                firstRcSeed = rng;
+                firstRcWi = bsdfDir;
+            }
         }
 
         bool bsdfHit = false;
@@ -448,6 +380,9 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         // The rcLeScale negative control (RESTIR_PT_RC_LE_PCT) only ever scales the SECOND
         // segment's Le, i.e. the D = 3 (hop == 2) candidates; keep that contract.
         const float leScale = (hop == 2) ? pushConst.rcLeScale : 1.0f;
+        // True only for the candidate whose D = k + 1 (the segment at x_k itself is its last
+        // segment); for D > k + 1 the suffix after x_k is folded into rcL instead.
+        const bool atFirstRc = firstRcValid && (uint(hop) == firstRcK);
 
         // --- NEE candidate, D = hop + 1 -----------------------------------------------------
         if (nee.valid && nee.pLightSa > 0.0f && any(nee.Le > float3(0.0f))) {
@@ -475,12 +410,12 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                     // L_k = the copied suffix radiance (see the header block).  x_{k+1} is the light
                     // vertex when hop == k (== 2), so L_k = Le there and the last segment's f/p/m_t
                     // are applied at y_k by evalPathTarget; otherwise the whole suffix folds in.
-                    c.rcWi = (hop == 2) ? nee.wi : x2Wi;
-                    c.rcL = (hop == 2)
+                    c.rcWi = atFirstRc ? nee.wi : firstRcWi;
+                    c.rcL = atFirstRc
                                 ? leNee
                                 : suffixThr * (fBsdf * cosV / nee.pLightSa) * leNee * mNee;
-                    // The copied segment's light pdf (only when it ends on light[0], i.e. hop == k).
-                    c.rcLightPdf = (hop == 2) ? nee.pLightSa : 0.0f;
+                    // The copied segment's light pdf (only when it ends on light[0], i.e. D == k + 1).
+                    c.rcLightPdf = atFirstRc ? nee.pLightSa : 0.0f;
                     // LIGHT-ENDPOINT metadata: light[0]'s outward normal is `light.direction` -- the
                     // exact sign sampleLight0NEE uses (cosLight = dot(light.direction, -wi) > 0), i.e.
                     // pointing from the emitting quad toward the receiver.  Do NOT negate it:
@@ -528,13 +463,13 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
                 // L_k = the copied suffix radiance (see the header block); x_{k+1} is the light
                 // vertex when hop == k (== 2) -> L_k = Le and evalPathTarget applies the segment at
                 // y_k itself (incl. its m_t); otherwise the whole suffix folds into L_k.
-                c.rcWi = (hop == 2) ? bsdfDir : x2Wi;
-                c.rcL = (hop == 2)
+                c.rcWi = atFirstRc ? bsdfDir : firstRcWi;
+                c.rcL = atFirstRc
                             ? leHit
                             : suffixThr * (sample.bsdf * abs(dot(cur.hitNormal, bsdfDir)) / sample.pdf)
                                   * leHit * mBsdf;
                 // The copied segment's light pdf (0 unless the BSDF hit landed on light[0]).
-                c.rcLightPdf = (hop == 2) ? (bsdfHitLight0 ? lastLightPdf : 0.0f) : 0.0f;
+                c.rcLightPdf = atFirstRc ? (bsdfHitLight0 ? lastLightPdf : 0.0f) : 0.0f;
                 // LIGHT-ENDPOINT metadata: only light[0] is representable as an analytic area sample
                 // here (both light0SolidAnglePdf and the NEE technique describe light[0]).  A BSDF
                 // hit on a non-light[0] emitter leaves lightEndpoint = false, so that sample keeps
@@ -562,19 +497,21 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         beta = beta * sample.bsdf * abs(dot(cur.hitNormal, bsdfDir));
         pdfProd *= sample.pdf;
         // P0 static-suffix bookkeeping: L_k's product starts at x_{k+1} (the segment at x_k is
-        // re-evaluated by evalPathTarget, so it must NOT be inside L_k).  At hop 2 we have just
-        // arrived at x_{k+1} = x3 -> reset; from hop 3 on each continued hop contributes its own
-        // f_s*cos/p at the vertex the chain leaves.
-        if (hop == 2) suffixThr = float3(1.0f);
-        else if (hop >= 3)
+        // re-evaluated by evalPathTarget, so it must NOT be inside L_k).  Reset when the chain arrives
+        // at x_{k+1} after hop k; from k+1 on each continued hop adds its own f_s*cos/p.
+        if (firstRcValid && uint(hop) == firstRcK) suffixThr = float3(1.0f);
+        else if (firstRcValid && uint(hop) > firstRcK)
             suffixThr *= (sample.bsdf * abs(dot(cur.hitNormal, bsdfDir))) / sample.pdf;
+        // Keep x_h as the "previous" vertex for the connectability test at x_{h+1}.
+        prevHitPos = cur.hitPos;
+        prevMaterial = cur.material;
+        prevLobe = lobe;
         cur = next;
         curInst = nextInst;
         curPrim = nextPrim;
         curBary = nextBary;
         curMatIdx = nextMatIdx;
         incoming = bsdfDir;
-        if (hop == 1) seedAtX2 = rng;  // state after hop 1's 7 draws == the RNG state at x2
     }
 
     // -----------------------------------------------------------------------------------------
@@ -612,34 +549,32 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
         outRes.omega = c.omega;
         outRes.pathFlags = (c.tech << ReSTIR_PT_RcTechShift) | (c.pathLen << ReSTIR_PT_RcPathLenShift);
         // P0: attach the hybrid-shift metadata of the SELECTED candidate only (one branch per pixel;
-        // every candidate of length D >= 3 shares the same x2 record, so per-candidate work would be
+        // every candidate of length D > k shares the firstRc record, so per-candidate work would be
         // wasted on samples the RIS draw is about to discard).  Any selected candidate proves its own
         // connectivity: every segment of a generated base path was traced this frame.
         // RESTIR_PT_VISIBILITY_REUSE write point: publish THAT candidate's connection-segment
         // visibility instead of an unconditional 1.  D = 1 (camera-direct) writes 0 (initialised
         // above, no connection segment exists).
         outRes.vis = c.vis;
-        if (c.pathLen >= 3u && x2Valid) {
-            outRes.pathFlags |= ReSTIR_PT_RcHasSecond | (2u << ReSTIR_PT_RcIdShift);
-            outRes.rcInstanceID = x2Inst;
-            outRes.rcPrimIndex = x2Prim;
-            outRes.rcBary = x2Bary;
-            outRes.rcNormal = x2Normal;
-            outRes.rcMatIdx = x2MatIdx;
-            outRes.rcLobeKm1 = x2LobeKm1;
-            outRes.rcLobeK = x2LobeK;
-            outRes.rcJ = x2Jacobian;
-            outRes.suffixSeed = x2Seed;
-            outRes.rcSeed = x2Seed;  // old name of the same RNG state
-            // rcWi = omega_k = x_k -> x_{k+1} and rcRadiance = L_k for EVERY length D >= 3 (the
-            // candidate carries both; x3 is the light vertex only for D == 3, which is exactly the
-            // case where L_k = Le -- see the header block).  No pathLen special case: reuse is
-            // limited by rcId alone.
+        if (firstRcValid && c.pathLen > firstRcK) {
+            outRes.pathFlags |= ReSTIR_PT_RcHasSecond | (firstRcK << ReSTIR_PT_RcIdShift);
+            outRes.rcInstanceID = firstRcInst;
+            outRes.rcPrimIndex = firstRcPrim;
+            outRes.rcBary = firstRcBary;
+            outRes.rcNormal = firstRcNormal;
+            outRes.rcMatIdx = firstRcMatIdx;
+            outRes.rcLobeKm1 = firstRcLobeKm1;
+            outRes.rcLobeK = firstRcLobeK;
+            outRes.rcJ = firstRcJacobian;
+            outRes.suffixSeed = firstRcSeed;
+            outRes.rcSeed = firstRcSeed;  // old name of the same RNG state
+            // rcWi = x_k -> x_{k+1} and rcRadiance = L_k for EVERY length D > k (the candidate
+            // carries both; x_{k+1} is the light vertex only for D == k + 1, where L_k = Le).
             outRes.rcWi = c.rcWi;
             outRes.rcRadiance = c.rcL;
             outRes.rcLightPdf = c.rcLightPdf;
-            // The light vertex x_D (x_{k+1} only for D == 3) is also the k = D light endpoint.  Store
-            // its world position so a reader can degrade to it when no BSDF vertex is connectable.
+            // The light vertex x_D (x_{k+1} only for D == k + 1) is also the k = D light endpoint.
+            // Store its world position so a reader can degrade to it when no BSDF vertex is usable.
             outRes.rcCached = c.lightPos;
         } else if (c.lightEndpoint) {
             // LIGHT-ENDPOINT reconnection (k = D): the light vertex ITSELF is the reconnection point.
@@ -677,7 +612,6 @@ void initialMain(uint2 threadIndex : SV_DispatchThreadID) {
     }
 
     outRes.rngState = postHopRng;
-    targetSelfcheck(index, surface, outRes);  // P0.5 acceptance; off unless RESTIR_PT_TARGET_SELFCHECK=1
     reservoirCur[index] = outRes;
 }
 

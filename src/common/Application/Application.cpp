@@ -30,6 +30,7 @@
 #include <imgui_internal.h>
 #include <cstdlib>
 #include <string>
+#include <chrono>
 
 void FzbRenderer::Application::getAppInfoFromXML(nvapp::ApplicationCreateInfo& appInfo) {
 	std::filesystem::path exePath = nvutils::getExecutablePath().parent_path();
@@ -192,6 +193,7 @@ void FzbRenderer::Application::onAttach(nvapp::Application* app) {
 	}
 
 	sceneResource.createSceneFromXML();
+	std::fprintf(stderr, "FZB TRACE: scene loaded\n");
 
 	skySimple.init(&allocator, std::span(sky_simple_slang));
 	tonemapper.init(&allocator, std::span(tonemapper_slang));
@@ -201,7 +203,9 @@ void FzbRenderer::Application::onAttach(nvapp::Application* app) {
 	FzbRenderer::aftermathRegisterShaderBinary(tonemapper_slang, sizeof(tonemapper_slang), "<built-in>/nvshaders/tonemapper.slang");
 	FzbRenderer::aftermathRegisterShaderBinary(sky_simple_slang, sizeof(sky_simple_slang), "<built-in>/nvshaders/sky_simple.slang");
 
+	std::fprintf(stderr, "FZB TRACE: renderer->init() begin\n");
 	renderer->init();
+	std::fprintf(stderr, "FZB TRACE: renderer->init() done\n");
 }
 void FzbRenderer::Application::initSlangCompiler() {
 	//必须要有一个，否则在查询shader的for循环不会进入（数量为0），那么直接找不到;
@@ -347,17 +351,41 @@ void FzbRenderer::Application::onUIRender() {
 	ImGui::PopStyleVar();
 }
 void FzbRenderer::Application::onResize(VkCommandBuffer cmd, const VkExtent2D& size) {
+	std::fprintf(stderr, "FZB TRACE: onResize begin (%ux%u)\n", size.width, size.height);
 	renderer->resize(cmd, renderResolution);	//这一步会初始化gBuffer
 	if (sceneResource.cameraManip)
 		sceneResource.cameraManip->setWindowSize({ renderResolution.width, renderResolution.height });
+	std::fprintf(stderr, "FZB TRACE: onResize done\n");
 }
 void FzbRenderer::Application::onPreRender() {
 	frameIndex = std::min(++frameIndex, MAX_FRAME);
 	++randomFrameIndex;
+	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onPreRender frame=%d begin\n", frameIndex);
 	sceneResource.preRender();
 	renderer->preRender();
+	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onPreRender frame=%d done\n", frameIndex);
 }
 void FzbRenderer::Application::onRender(VkCommandBuffer* cmd) {
+	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onRender frame=%d begin\n", frameIndex);
+	// Experiment instrumentation: FZB_FRAME_LOG=1 prints the wall clock interval between two
+	// onRender() calls (i.e. one presented frame, no vsync: appInfo.vSync is false). Used by the
+	// VRPG experiment harness to get a median frame time for every renderer with one definition.
+	static const bool frameLogEnabled = [] { const char* e = std::getenv("FZB_FRAME_LOG"); return e != nullptr && std::atoi(e) != 0; }();
+	static std::chrono::steady_clock::time_point frameLogLast{};
+	static bool frameLogArmed = false;
+	if (frameLogEnabled)
+	{
+		const auto frameLogNow = std::chrono::steady_clock::now();
+		if (frameLogArmed)
+		{
+			const double dtMs = std::chrono::duration<double, std::milli>(frameLogNow - frameLogLast).count();
+			std::fprintf(stderr, "FZB FRAME: frame=%d dt_ms=%.3f\n", frameIndex, dtMs);
+			std::fflush(stderr);
+		}
+		frameLogLast  = frameLogNow;
+		frameLogArmed = true;
+	}
+
 	// The renderer reuses single-copy per-frame resources (G-buffers, RIS candidate buffers,
 	// tonemapper images, ...). nvapp only synchronizes the ring slot reuse, so consecutive
 	// frames in flight would read/write those resources concurrently and the driver faulted
@@ -377,6 +405,7 @@ void FzbRenderer::Application::onRender(VkCommandBuffer* cmd) {
 
 	sceneResource.updateDataPerFrame(cmd[0]);
 	renderer->render(cmd);
+	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onRender frame=%d done\n", frameIndex);
 }
 
 void FzbRenderer::Application::onUIMenu() {

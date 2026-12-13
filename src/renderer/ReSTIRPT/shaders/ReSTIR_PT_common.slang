@@ -120,6 +120,7 @@ bool reconstructVertex(uint instanceID, uint primIndex, float2 bary, out float3 
 // Reconnection vertex + its material, with the stored normal's facing convention restored.
 bool reconnectionVertex(const PTReservoir r, out float3 pos, out float3 normal, out int matIdx) {
     matIdx = -1;
+    normal = 0.0f;
     if ((r.pathFlags & ReSTIR_PT_RcHasSecond) == 0u) return false;
     if (!reconstructVertex(r.rcInstanceID, r.rcPrimIndex, r.rcBary, pos, normal)) return false;
     matIdx = int(pushConst.sceneInfoAddress[0].instances[r.rcInstanceID].materialIndex);
@@ -648,41 +649,34 @@ PTPathEval evalPathTargetLightEndpoint(CallablePayload receiver, const PTReservo
     const uint D    = (base.pathFlags >> ReSTIR_PT_RcPathLenShift) & 0xFu;
     const uint tech = (base.pathFlags >> ReSTIR_PT_RcTechShift) & 0xFu;
     const uint rcId = (base.pathFlags >> ReSTIR_PT_RcIdShift) & 0xFFu;
-    if (D < 2u || D != rcId || D > maxPathLength || D > uint(ReSTIR_PT_MaxPathLength))
-        return out;
+    if (D < 2u || D != rcId || D > maxPathLength || D > uint(ReSTIR_PT_MaxPathLength)) return out;
     // TODO(debug): this target has NO prefix replay, so it is the correct shift only for D == 2
     // (there x_{k-1} == x1 == the receiver: one BSDF segment).  For D >= 3 the base path has prefix
     // vertices x2..x_{D-1} that this function would drop, and Eq 52 would need x_{D-1}, which the
     // reservoir does not store (only hitPos = x1).  Such samples therefore fall back to the
     // direction-identity class in temporal.slang.  First check: the rcId histogram of a D >= 3 run
     // in which x2 is not connectable.
-    if (D != 2u)
-        return out;
+    if (D != 2u) return out;
 
     const float3 xkPos = base.rcCached;
-    if (!(dot(xkPos, xkPos) >= 1e-12f))
-        return out;  // x_k not stored
+    if (!(dot(xkPos, xkPos) >= 1e-12f)) return out;  // x_k not stored
     float3 xkNormal = base.rcNormal;
-    if (!(dot(xkNormal, xkNormal) > 0.5f))
-        return out;  // light normal not stored: never guess
+    if (!(dot(xkNormal, xkNormal) > 0.5f)) return out;  // light normal not stored: never guess
     xkNormal = normalize(xkNormal);
     const float3 le = base.rcRadiance;
-    if (!any(le > float3(0.0f)))
-        return out;  // Le(x_k) not stored
+    if (!any(le > float3(0.0f))) return out;  // Le(x_k) not stored
 
     const float3 toK   = xkPos - receiver.hitPos;
     const float  dCur2 = dot(toK, toK);
-    if (!(dCur2 >= ReSTIR_PT_DMin * ReSTIR_PT_DMin))
-        return out;  // d_min (Eq 6.10): undefined, never clamped
+    if (!(dCur2 >= ReSTIR_PT_DMin * ReSTIR_PT_DMin)) return out;  // d_min (Eq 6.10): undefined, never clamped
+
     const float3 omega = toK * rsqrt(dCur2);
     const float  cosY  = dot(receiver.hitNormal, omega);
-    if (!(cosY > 0.0f))
-        return out;  // receiver below its horizon
+    if (!(cosY > 0.0f)) return out;  // receiver below its horizon
+
     const float cosK = dot(xkNormal, -omega);
-    if (!(cosK > 0.0f))
-        return out;  // light point not front-facing the new segment (SIGNED cosine)
-    if (isDeltaMaterial(receiver.material))
-        return out;  // delta lobe: no solid-angle neighbourhood
+    if (!(cosK > 0.0f)) return out;  // light point not front-facing the new segment (SIGNED cosine)
+    if (isDeltaMaterial(receiver.material)) return out;  // delta lobe: no solid-angle neighbourhood
     if (pushConst.visibility != 0) {
         // RESTIR_PT_VISIBILITY_REUSE (BIASED perf option, default 0): the caller may skip this ray
         // when the cached PTReservoir.vis bit already proves the stored segment visible.  When it
@@ -698,8 +692,7 @@ PTPathEval evalPathTargetLightEndpoint(CallablePayload receiver, const PTReservo
     }
 
     // Both pdfs on the NEW segment (the connection moved, so neither may be copied from the base).
-    const float pBsdf = bsdfPdfPT(receiver.material, omega, receiver.hitNormal, -receiver.outgoing,
-                                  receiver.TBN);
+    const float pBsdf = bsdfPdfPT(receiver.material, omega, receiver.hitNormal, -receiver.outgoing, receiver.TBN);
     float  pLight  = 0.0f;
     float3 leAtHit = float3(0.0f);
     const bool onLight = light0SolidAnglePdf(receiver.hitPos, xkPos, omega, pLight, leAtHit);
@@ -730,8 +723,7 @@ PTPathEval evalPathTargetLightEndpoint(CallablePayload receiver, const PTReservo
     return out;
 }
 
-PTPathEval evalPathTargetStatic(CallablePayload receiver, const PTReservoir base, uint maxPathLength,
-                                bool skipConnectionVis = false) {
+PTPathEval evalPathTargetStatic(CallablePayload receiver, const PTReservoir base, uint maxPathLength, bool skipConnectionVis = false) {
     PTPathEval out;
     out.f       = float3(0.0f);
     out.pHat    = 0.0f;
@@ -993,8 +985,7 @@ PTPathEval evalPathTargetStatic(CallablePayload receiver, const PTReservoir base
 // light0SolidAnglePdf() -- the same pdf source initialMain used.  A stored positive rcLightPdf still
 // wins when it exists.
 // ---------------------------------------------------------------------------------------------
-bool directionIdentityMt(const PTReservoir base, CallablePayload receiver, float3 dir, float3 hitPos,
-                         out float mT, out float pBsdf, out float pLight) {
+bool directionIdentityMt(const PTReservoir base, CallablePayload receiver, float3 dir, float3 hitPos, out float mT, out float pBsdf, out float pLight) {
     const uint tech = (base.pathFlags >> ReSTIR_PT_RcTechShift) & 0xFu;
     mT     = 1.0f;
     // bsdfPdfPT takes the direction ARRIVING at the vertex (outgoing = -incoming), while the payload
@@ -1026,8 +1017,7 @@ bool directionIdentityMt(const PTReservoir base, CallablePayload receiver, float
     return true;
 }
 
-PTPathEval evalPathTargetDirectionIdentity(CallablePayload receiver, const PTReservoir base,
-                                           uint maxPathLength) {
+PTPathEval evalPathTargetDirectionIdentity(CallablePayload receiver, const PTReservoir base, uint maxPathLength) {
     PTPathEval out;
     out.f       = float3(0.0f);
     out.pHat    = 0.0f;

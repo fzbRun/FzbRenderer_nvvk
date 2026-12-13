@@ -18,9 +18,9 @@ NAMESPACE_SHADERIO_BEGIN()
 //       PTReservoir.vis bit is 1 (reuses the same gate: sceneDynamic == 0 + pixel velocity ~0 +
 //       same world point + representable geometry key).
 // ANY visibility reuse introduces BIAS (Course Notes S8 p.47).  The switch is a
-// PERFORMANCE/comparison option only -- never a correctness one.  See PTReservoir.vis,
-// ReSTIR_PTPushConstant.visReuse and PTDebugPixel.visHits / visMisses for the exact write / read /
-// refresh contract.  The former B arm (visMode 2) was removed from the renderer.
+// PERFORMANCE/comparison option only -- never a correctness one.  See PTReservoir.vis and
+// ReSTIR_PTPushConstant.visReuse for the exact write / read / refresh contract.  The former B arm
+// (visMode 2) was removed from the renderer.
 // =============================================================================================
 
 // Compute tile size shared by all four ReSTIR_PT passes.
@@ -96,18 +96,23 @@ NAMESPACE_SHADERIO_BEGIN()
 // Set 1 bindings of the ReSTIR_PT passes.  binding 0 must stay the TLAS because
 // feature/PathTracing/shaders/pathTracingCommon.slang hardcodes it
 // (DynamicSetBindingPoints_PT::eTlas_PT), and initial/shade include that header for RayQuery.
-// M1-B adds the ping-pong pair (cur / prev) and the debug channel used by the m_prev self check.
+// M1-B adds the ping-pong pair (cur / prev).  Binding 3 was the debug channel (PTDebugPixel); the
+// debug buffer was removed, so 3 is intentionally unused and 4/5 keep their values.
 enum ReSTIR_PTSet1BindingPoints {
 	eTlas_ReSTIR_PT          = 0,  // RaytracingAccelerationStructure (pathTracingCommon)
 	eReservoir_ReSTIR_PT     = 1,  // RWStructuredBuffer<PTReservoir>, current frame (canonical -> final)
 	eReservoirPrev_ReSTIR_PT = 2,  // RWStructuredBuffer<PTReservoir>, previous frame's final reservoir
-	eDebug_ReSTIR_PT         = 3,  // RWStructuredBuffer<PTDebugPixel>, m_prev self check channel
 	eNeighborOffsets         = 4,  // StructuredBuffer<uint>, M2 neighbour offsets (int8 pairs)
 	// Step 1: the raster velocity G-buffer written by createGBuffers.slang (vertexMain/fragmentMain)
 	// and read ONLY by ReSTIR_PT_temporal.slang (reprojection).  It is a storage image so the same
 	// binding can be read by the compute pass; the raster pass writes the same image as a colour
 	// attachment, alternating GENERAL <-> COLOR_ATTACHMENT_OPTIMAL in createGBuffersPass().
 	eVelocityImage           = 5,
+	// First vertex (x1) geometry, ping-pong pair like the reservoirs: initial writes binding 6,
+	// temporal reads binding 7 (the previous frame's current).  Set 0 = {6 = A, 7 = B},
+	// set 1 = {6 = B, 7 = A}.
+	eFirstVertex_ReSTIR_PT     = 6,  // RWStructuredBuffer<PTFirstVertex>, current frame
+	eFirstVertexPrev_ReSTIR_PT = 7,  // RWStructuredBuffer<PTFirstVertex>, previous frame
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -209,155 +214,32 @@ struct PTReservoir {
 };                          // 168 B
 CHECK_STRUCT_ALIGNMENT(PTReservoir)
 
-// m_prev self-check channel + M1-A acceptance / reprojection counters, one entry per pixel (set 1
-// binding 3).  The temporal pass writes it every frame; the dump reads the save frame and the run
-// cumulative counters.  Not part of the reservoir: m_prev is a per-frame MIS bookkeeping value, not
-// reservoir state (dump col 16 reads it), and the M1-A counters are diagnostics only.
-//
-// Two groups, never mixed:
-//   * `*Save`      -- 0/1 for the frame being dumped (col 17 = acceptSave);
-//   * `*Frames`    -- per-pixel count of frames with that event; summed on the host into the run totals.
-// "attempted" = MA1's A: the reprojected previous pixel holds a reusable direction sample
-// (M_prev>0 && pHat_prev>0 && pSource_prev>0 && |omega_prev| ~ 1).  "accept"/hit = MA1's H: A and the
-// same world direction, re-traced from the current x1, hits an emissive body with f_cur>0.  The
-// acceptance rate is H/A (never H/P) -- both are reported from these counters.
-struct PTDebugPixel {
-	uint  violations;               //  0  frames (per pixel) with |m_prev - c/(1+c)| > 1e-6 (self pixel only)
-	uint  maxDiffBits;              //  4  asuint(max |m_prev - c/(1+c)|) over frames (floats monotone for >= 0)
-	float mPrev;                    //  8  m_prev of the save frame (0 when no temporal candidate merged)
-	float pHatCurPrev;              // 12  p_hat_cur(omega_prev) recomputed at the current receiver (save frame)
-	float pPrevMapped;              // 16  stored previous p_hat (the pulled-back P_prev, save frame)
-	uint  merged;                   // 20  1 when the save frame had a temporal candidate slot (mergeFrame)
-	// M1-A save-frame flags (feed dump col 17 and the "m1a accept stats" log line).
-	uint  acceptSave;               // 24  1 iff the save frame's temporal candidate was accepted (H) -> col 17
-	uint  attemptSave;              // 28  1 iff the save frame attempted reuse (A)
-	uint  reprojOkSave;             // 32  1 iff MA4 reprojection succeeded (in bounds + previous receiver)
-	uint  receiverSave;             // 36  1 iff the save frame had a receiver x1 (P)
-	uint  crossAttemptSave;         // 40  1 iff attemptSave and the reprojected pixel != current pixel
-	uint  crossHitSave;             // 44  1 iff acceptSave and cross pixel
-	// M1-A run-cumulative counters (per-pixel event counts, summed by the dump).
-	uint  receiverFrames;                    // 48  P frames: temporal frame with a receiver x1
-	uint  reprojOkFrames;                    // 52  reprojection geometry success (MA4 numerator)
-	uint  reprojFailDegenerateFrames;        // 56  non-finite clip / w <= 0 / receiver re-trace failed
-	uint  reprojFailBoundsFrames;            // 60  projected outside [0,w) x [0,h)
-	uint  reprojFailNoPrevReceiverFrames;    // 64  previous pixel had no receiver (matIdx < 0)
-	uint  attemptFrames;                     // 68  A frames
-	uint  hitFrames;                         // 72  H frames
-	uint  candidateInvalidFrames;            // 76  candidate slot but no reusable direction (e.g. no omega)
-	uint  failBacksideFrames;                // 80  H rejected: cos(theta_x1) <= 0
-	uint  failMissFrames;                    // 84  H rejected: re-traced ray missed the scene
-	uint  failNonEmissiveFrames;             // 88  H rejected: re-traced ray hit a non-emissive body
-	uint  selectedFrames;                    // 92  frames where Talbot resampling selected the temporal sample
-	// depth3 (route A) support counters: does the second segment actually produce a light hit?
-	uint  hit2Save;                          // 96  1 iff the save frame's canonical sample has a second segment
-	uint  suffixAttemptFrames;               //100  canonical samples that reached a non-emissive x2 (suffix possible)
-	uint  suffixHitFrames;                   //104  reused suffixes whose re-traced x3 was emissive
-	uint  hit2Frames;                        //108  frames where the canonical sample has a second segment
-	uint  jSaveBits;                         //112  asuint(J) of the save frame (dump col 19); 0 = no candidate
-	uint  jEvalFrames;                       //116  route B frames where J was evaluated (rejection denominators)
-	uint  jRejectFrames;                     //120  route B frames where J fell outside [Jmin, Jmax] (failJ)
-	uint  fallbackFrames;                    //124  M1-A policy: frames where the cross-pixel source was empty and
-	                                         //     the merge fell back to this pixel's own previous reservoir
-	uint  crossGuardFrames;                  //128  GUARD: cross-pixel temporal candidates discarded
-	uint  rSave;                             //132  M2: rejected neighbour slots of the save frame
-	// M2 rejection classes (independent; never reuse the temporal counters as scratch)
-	uint  rejDmin;                           //136  reconnection rejected: d < ReSTIR_PT_DMin
-	uint  rejCos;                            //140  reconnection rejected: a signed cosine <= 0
-	uint  rejJ;                              //144  reconnection rejected: J <= 0 / non-finite / out of window
-	uint  rejVis;                            //148  reconnection rejected: visibility ray blocked
-	uint  rejAlpha;                          //152  reconnection rejected: bend at x2 > alpha_min
-	uint  rejNoSuffix;                       //156  candidate rejected: neighbour has no depth3 suffix
-	// S0a (1) fixed-quota failures, cumulative over the run; both must stay 0.  Non-zero means
-	// ReSTIR_PT_SampleQuota (3) is too small for some (type, delta) pair: raise it and re-measure.
-	uint  rngOverflow;                       //160  hops where rngDrawCount could not resolve the count
-	uint  quotaOverflow;                     //164  hops where the read-back count exceeded the quota
-	// S1b-1 replay self-check (RESTIR_PT_REPLAY_CHECK; all 0 when the switch is off):
-	uint  replayMaxErrBits;                  //168  asuint(max |replay - base| over all vertices) of the save frame
-	uint  replayMismatch;                    //172  1 iff any vertex was invalid/mismatched or maxErr > 1e-6
-	uint  replayR1Mismatch;                  //176  1 iff the two same-parameter replays differ bitwise (R1)
-	uint  failReplay;                        //180  S1b-2: reconnection deferred to replay (d_min / delta lobe)
-	// D1 reverse shift: the canonical's MIS share and the previous-domain target of the canonical
-	// sample, both of the save frame.  The temporal pass sets mC = 1 (canonical full share) before the
-	// merge and only a merge overwrites it; initialMain clears mC = pPc = 0 on frame 0, so a
-	// temporalReuse=0 run reads defined values and dumps col 21 = 0 (not 1).
-	float mC;                                //184  m_c of the save frame (dump col 21; 1 = canonical full share)
-	float pPc;                               //188  p_hat_prev(T^-1(y_c)) of the save frame (dump col 22)
-	// Step 0 spatial-pass decomposition, per frame (written every frame by spatialMain; NOT part of
-	// any weight formula).  The dumped spatial weightSum splits exactly into the canonical term and
-	// the candidate terms, and the selected slot's own factors are needed to make the CPU oracle
-	// identifiable: with only w (col 24) and J (col 25) the pair (candPj, candW) is two unknowns in
-	// one equation.  See build/logs/restir_pt/m15_gates.py decompose.
-	float wC;                                //192  mCanonical * canonical.weightSum (dump col 23)
-	float sumWj;                             //196  Sum of the candidate terms w_j, wC excluded (dump col 24)
-	float Jsel;                              //200  candJ[i] of the selected candidate; 0 if canonical (col 25)
-	float wSel;                              //204  w of the selected candidate; 0 if canonical (col 26)
-	float candPjSel;                         //208  candPj[i] (= neighbour pHat) of the selection; 0 if canonical (col 27)
-	float candWSel;                          //212  candW[i] (= nb.weightSum/nb.pHat) of the selection; 0 if canonical (col 28)
-	// Step 1 decision input (append-only, dump cols 29-32): the spatial pass's OWN m_c and the pull
-	// bookkeeping the m_c loop already computes.  Diagnostics only, never read by any weight formula.
-	// Col 29 is spatialMain's mCanonical -- NOT the temporal pass's dbg.mC (col 21); col29 = 1 on the
-	// traceSurfacePT passthrough (the canonical takes the whole share there).
-	float mC_spatial;                        //216  mCanonical of the spatial pass (dump col 29)
-	float pullNonZero;                       //220  accepted candidates with pull > 0 in the m_c loop (col 30)
-	float acceptedCnt;                       //224  accepted candidate count of this pixel (dump col 31)
-	float pullSumDbg;                        //228  pullSum incl. the rejected slots' 1 (dump col 32)
-	// P0.5 target self-check (RESTIR_PT_TARGET_SELFCHECK, default 0; no dump column -- the dump column
-	// count stays 33 and is reported by the log line of logM1AStats).  All four are 0 when off.
-	uint  targetCheckFrames;                 //232  identity-shift checks run (selected sample replayed)
-	uint  targetCheckFailFrames;             //236  of those, |f/p_source - base contribution| > 1e-5 relative
-	// P0.5 conservation check: static (omega_k, L_k) reuse vs a whole-path replay must give the same
-	// contribution f/p_source.  Split by length so D = 3 and D >= 4 are both evidenced.
-	uint  conserveD3Frames;                  //240  D = 3 conservation checks
-	uint  conserveD3FailFrames;              //244  D = 3 conservation violations
-	uint  conserveD4Frames;                  //248  D >= 4 conservation checks
-	uint  conserveD4FailFrames;              //252  D >= 4 conservation violations
-	// J-forensics (append-only, dump cols 33-36).  Written ONLY when hybridShift != 0 and the
-	// temporal pass took the STATIC hybrid branch (hybridDynamic == 0); every other case writes 0,
-	// so a hybrid=0 or dynamic run reports "not applicable" rather than a stale number.  These four
-	// are per-frame diagnostics of the save frame, never read by any weight formula.
-	float rcMatIdxDbg;                       //256  previous.rcMatIdx (the reconnected x_k's material), -1 = none
-	float JcodeDbg;                          //260  the J the code actually multiplies into w_prev: Eq 52 for a
-	                                         //     connectable vertex (static branch), 1 = direction identity
-	                                         //     (rcId == 0xFF), rcJ only on the dynamic arm
-	float Jeq52Dbg;                          //264  Eq 52 geometric J |cos^y_k/cos^x_k| * |x_k-x_{k-1}|^2/|x_k-y_{k-1}|^2,
-	                                         //     0 = degenerate (signed cosine <= 0 / non-finite / no x_k)
-	float JpssDbg;                           //268  PSS pdf-ratio product (p^y_{k-1}/p^x_{k-1})*(p^y_k/p^x_k);
-	                                         //     -1 = NOT AVAILABLE (the reservoir stores no per-hop pdf product)
-	// RESTIR_PT_VISIBILITY_REUSE hit-rate counters (append-only; NO dump column -- the dump stays 37
-	// columns wide).  Both are per-pixel RUN-CUMULATIVE counts incremented by the temporal pass at the
-	// static connection-visibility test stage (the only place the switch can skip a ray):
-	//   visHits   -- the connection visibility ray was SKIPPED because previous.vis == 1 held;
-	//   visMisses -- the candidate reached that stage and the ray was traced anyway (a refresh).
-	// They are exact: common.slang sets PTPathEval.visRaySkipped / visRayTested AT the branch that
-	// suppresses / issues the ray, so an early reject before the ray counts in neither.  Only the
-	// hybrid branch (hybridShift != 0) on a scene reported static by the host (sceneDynamic == 0,
-	// a per-pixel zero velocity and the same world point) can produce non-zero values.
-	float visHits;                           //272  count: the static connection ray was SKIPPED (cached)
-	float visMisses;                         //276  count: the static connection ray was traced (refresh)
-	// ---------------------------------------------------------------------------------------------
-	// ORACLE APPEND (dump cols 37-48, append-only, 12 columns).  A SELF-CONTAINED record of the
-	// spatial pass's SELECTED candidate (the one that beat the canonical in the Talbot test), so a
-	// CPU oracle can re-derive Eq 38 / w_j from the dump alone.  Every value is the one the shader
-	// actually used: candPhat is the p_hat in mJ's denominator, pjPull = candPj/candJ, candJ is the
-	// Jsel the weight multiplies, tech is the neighbour's pathFlags tech bits, nbPHat/nbPSource are
-	// nb.pHat / nb.pSource BEFORE the outRes.pSource /= J division.  All zero when no candidate was
-	// selected (Jsel == 0), so a zero row means "canonical kept", exactly like cols 25-28.
-	// Diagnostics only: nothing here is read by any weight formula.
-	float candPhatSel;                       //280  the candPhat used by mJ (= the target's luminance)
-	float pjPullSel;                         //284  candPj/candJ (the pull-back the Eq 38 term uses)
-	float candPjDump;                        //288  candPj = nb.pHat at its own sample (== nbPHat below)
-	float candWDump;                         //292  candW = nb.weightSum/nb.pHat of the selection
-	float JselDump;                          //296  candJ of the selection (duplicate of col 25)
-	float mJSel;                             //300  m_j of the selection, the Eq 38 pairwise share
-	float wSelDump;                          //304  w = mJ*candPhat*candW*candJ of the selection (col 26 dup)
-	float techSel;                           //308  (nb.pathFlags >> 4) & 0xF: 0 = BSDF hit, 1 = NEE
-	float nbPHatSel;                         //312  nb.pHat of the selection (== candPjDump, same quantity)
-	float nbPSourceSel;                      //316  nb.pSource of the selection (temporal=0 => candW = 1/nbPSource)
-	float techMtSel;                         //320  candMt of the selection: the m_t the target used (1.0 when
-	                                         //     RESTIR_PT_SPATIAL_TECH_MIS == 0 or on the hybrid arm)
-	float rcLightPdfSel;                     //324  nb.rcLightPdf of the selection (the COPIED segment light pdf)
-};                                          //328 B
-CHECK_STRUCT_ALIGNMENT(PTDebugPixel)
+// First vertex x1 of the current/previous frame.  Stored per pixel so temporal can rebuild the
+// receiver payload without tracing the source pixel's primary ray (needed for the full PSS J).
+struct PTFirstVertex {
+	float3 hitPos;     //   0
+	float3 hitNormal;  //  12  shading/geometric normal at x1
+	float3 tangent;    //  24  TBN column 0
+	float3 bitangent;  //  36  TBN column 1
+	float3 outgoing;   //  48  -primary ray direction
+	int    matIdx;     //  60  -1 = miss / invalid
+	uint   instanceID; //  64  0xFFFFFFFF = unknown (primary trace has no instance output)
+	uint   primIndex;  //  68  0xFFFFFFFF = unknown
+	float2 bary;       //  72
+};                     //  80 B
+CHECK_STRUCT_ALIGNMENT(PTFirstVertex)
+#ifdef __cplusplus
+static_assert(offsetof(PTFirstVertex, hitPos) == 0, "PTFirstVertex.hitPos");
+static_assert(offsetof(PTFirstVertex, hitNormal) == 12, "PTFirstVertex.hitNormal");
+static_assert(offsetof(PTFirstVertex, tangent) == 24, "PTFirstVertex.tangent");
+static_assert(offsetof(PTFirstVertex, bitangent) == 36, "PTFirstVertex.bitangent");
+static_assert(offsetof(PTFirstVertex, outgoing) == 48, "PTFirstVertex.outgoing");
+static_assert(offsetof(PTFirstVertex, matIdx) == 60, "PTFirstVertex.matIdx");
+static_assert(offsetof(PTFirstVertex, instanceID) == 64, "PTFirstVertex.instanceID");
+static_assert(offsetof(PTFirstVertex, primIndex) == 68, "PTFirstVertex.primIndex");
+static_assert(offsetof(PTFirstVertex, bary) == 72, "PTFirstVertex.bary");
+static_assert(sizeof(PTFirstVertex) == 80, "PTFirstVertex sizeof changed");
+#endif
 
 // Push constant of the four ReSTIR_PT compute passes.  The base class has its own
 // PathTracingPushConstant for the ray tracing pipeline; this one is only for our passes.
@@ -404,11 +286,10 @@ struct ReSTIR_PTPushConstant {
 	                       //     no sample (weightSum <= 0 || pHat <= 0) does NOT enter the merge at
 	                       //     all -- the frame is the canonical sample alone (M = 1, no carry, no
 	                       //     M += M_prev).  Reuses the old pad0 slot so sizeof stays 112 B.
-	int targetSelfcheck;   //112  P0.5 test-only (RESTIR_PT_TARGET_SELFCHECK, default 0): 1 = after the
-	                       //     tree RIS, replay the selected sample with evalPathTarget() from the
-	                       //     SAME receiver and compare its pHat with the written one (rel. err
-	                       //     <= 1e-5).  Counts into PTDebugPixel.targetCheck*; never affects the
-	                       //     image, the RNG stream or any weight.
+	int targetSelfcheck;   //112  P0.5 test-only (RESTIR_PT_TARGET_SELFCHECK, default 0).  RETAINED as a
+	                       //     switch only: the debug-buffer self-check it armed (replay the selected
+	                       //     sample and compare pHat) was removed with the debug channel, so the
+	                       //     field is parsed, logged and pushed but no shader reads it.
 	int padTarget;         //116  explicit padding: CHECK_STRUCT_ALIGNMENT requires sizeof % 8 == 0
 	                       //     (112 + 4 would be 116).  Declared on both sides; never read.
 	// --- M5 hybrid shift (GRIS §7.4 / CN §6.6): two run-level switches, appended so every existing
@@ -501,90 +382,6 @@ static_assert(offsetof(PTReservoir, rcJ) == 152, "PTReservoir.rcJ");
 static_assert(offsetof(PTReservoir, suffixSeed) == 156, "PTReservoir.suffixSeed");
 static_assert(offsetof(PTReservoir, vis) == 160, "PTReservoir.vis");
 static_assert(offsetof(PTReservoir, rcLightPdf) == 164, "PTReservoir.rcLightPdf");
-static_assert(offsetof(PTDebugPixel, violations) == 0, "PTDebugPixel.violations");
-static_assert(offsetof(PTDebugPixel, maxDiffBits) == 4, "PTDebugPixel.maxDiffBits");
-static_assert(offsetof(PTDebugPixel, mPrev) == 8, "PTDebugPixel.mPrev");
-static_assert(offsetof(PTDebugPixel, pHatCurPrev) == 12, "PTDebugPixel.pHatCurPrev");
-static_assert(offsetof(PTDebugPixel, pPrevMapped) == 16, "PTDebugPixel.pPrevMapped");
-static_assert(offsetof(PTDebugPixel, merged) == 20, "PTDebugPixel.merged");
-static_assert(offsetof(PTDebugPixel, acceptSave) == 24, "PTDebugPixel.acceptSave");
-static_assert(offsetof(PTDebugPixel, attemptSave) == 28, "PTDebugPixel.attemptSave");
-static_assert(offsetof(PTDebugPixel, reprojOkSave) == 32, "PTDebugPixel.reprojOkSave");
-static_assert(offsetof(PTDebugPixel, receiverSave) == 36, "PTDebugPixel.receiverSave");
-static_assert(offsetof(PTDebugPixel, crossAttemptSave) == 40, "PTDebugPixel.crossAttemptSave");
-static_assert(offsetof(PTDebugPixel, crossHitSave) == 44, "PTDebugPixel.crossHitSave");
-static_assert(offsetof(PTDebugPixel, receiverFrames) == 48, "PTDebugPixel.receiverFrames");
-static_assert(offsetof(PTDebugPixel, reprojOkFrames) == 52, "PTDebugPixel.reprojOkFrames");
-static_assert(offsetof(PTDebugPixel, reprojFailDegenerateFrames) == 56, "PTDebugPixel.reprojFailDegenerateFrames");
-static_assert(offsetof(PTDebugPixel, reprojFailBoundsFrames) == 60, "PTDebugPixel.reprojFailBoundsFrames");
-static_assert(offsetof(PTDebugPixel, reprojFailNoPrevReceiverFrames) == 64,
-              "PTDebugPixel.reprojFailNoPrevReceiverFrames");
-static_assert(offsetof(PTDebugPixel, attemptFrames) == 68, "PTDebugPixel.attemptFrames");
-static_assert(offsetof(PTDebugPixel, hitFrames) == 72, "PTDebugPixel.hitFrames");
-static_assert(offsetof(PTDebugPixel, candidateInvalidFrames) == 76, "PTDebugPixel.candidateInvalidFrames");
-static_assert(offsetof(PTDebugPixel, failBacksideFrames) == 80, "PTDebugPixel.failBacksideFrames");
-static_assert(offsetof(PTDebugPixel, failMissFrames) == 84, "PTDebugPixel.failMissFrames");
-static_assert(offsetof(PTDebugPixel, failNonEmissiveFrames) == 88, "PTDebugPixel.failNonEmissiveFrames");
-static_assert(offsetof(PTDebugPixel, selectedFrames) == 92, "PTDebugPixel.selectedFrames");
-static_assert(offsetof(PTDebugPixel, hit2Save) == 96, "PTDebugPixel.hit2Save");
-static_assert(offsetof(PTDebugPixel, suffixAttemptFrames) == 100, "PTDebugPixel.suffixAttemptFrames");
-static_assert(offsetof(PTDebugPixel, suffixHitFrames) == 104, "PTDebugPixel.suffixHitFrames");
-static_assert(offsetof(PTDebugPixel, hit2Frames) == 108, "PTDebugPixel.hit2Frames");
-static_assert(offsetof(PTDebugPixel, jSaveBits) == 112, "PTDebugPixel.jSaveBits");
-static_assert(offsetof(PTDebugPixel, jEvalFrames) == 116, "PTDebugPixel.jEvalFrames");
-static_assert(offsetof(PTDebugPixel, jRejectFrames) == 120, "PTDebugPixel.jRejectFrames");
-static_assert(offsetof(PTDebugPixel, fallbackFrames) == 124, "PTDebugPixel.fallbackFrames");
-static_assert(offsetof(PTDebugPixel, crossGuardFrames) == 128, "PTDebugPixel.crossGuardFrames");
-static_assert(offsetof(PTDebugPixel, rSave) == 132, "PTDebugPixel.rSave");
-static_assert(offsetof(PTDebugPixel, rejDmin) == 136, "PTDebugPixel.rejDmin");
-static_assert(offsetof(PTDebugPixel, rejCos) == 140, "PTDebugPixel.rejCos");
-static_assert(offsetof(PTDebugPixel, rejJ) == 144, "PTDebugPixel.rejJ");
-static_assert(offsetof(PTDebugPixel, rejVis) == 148, "PTDebugPixel.rejVis");
-static_assert(offsetof(PTDebugPixel, rejAlpha) == 152, "PTDebugPixel.rejAlpha");
-static_assert(offsetof(PTDebugPixel, rejNoSuffix) == 156, "PTDebugPixel.rejNoSuffix");
-static_assert(offsetof(PTDebugPixel, rngOverflow) == 160, "PTDebugPixel.rngOverflow");
-static_assert(offsetof(PTDebugPixel, quotaOverflow) == 164, "PTDebugPixel.quotaOverflow");
-static_assert(offsetof(PTDebugPixel, replayMaxErrBits) == 168, "PTDebugPixel.replayMaxErrBits");
-static_assert(offsetof(PTDebugPixel, replayMismatch) == 172, "PTDebugPixel.replayMismatch");
-static_assert(offsetof(PTDebugPixel, replayR1Mismatch) == 176, "PTDebugPixel.replayR1Mismatch");
-static_assert(offsetof(PTDebugPixel, failReplay) == 180, "PTDebugPixel.failReplay");
-static_assert(offsetof(PTDebugPixel, mC) == 184, "PTDebugPixel.mC");
-static_assert(offsetof(PTDebugPixel, pPc) == 188, "PTDebugPixel.pPc");
-static_assert(offsetof(PTDebugPixel, wC) == 192, "PTDebugPixel.wC");
-static_assert(offsetof(PTDebugPixel, sumWj) == 196, "PTDebugPixel.sumWj");
-static_assert(offsetof(PTDebugPixel, Jsel) == 200, "PTDebugPixel.Jsel");
-static_assert(offsetof(PTDebugPixel, wSel) == 204, "PTDebugPixel.wSel");
-static_assert(offsetof(PTDebugPixel, candPjSel) == 208, "PTDebugPixel.candPjSel");
-static_assert(offsetof(PTDebugPixel, candWSel) == 212, "PTDebugPixel.candWSel");
-static_assert(offsetof(PTDebugPixel, mC_spatial) == 216, "PTDebugPixel.mC_spatial");
-static_assert(offsetof(PTDebugPixel, pullNonZero) == 220, "PTDebugPixel.pullNonZero");
-static_assert(offsetof(PTDebugPixel, acceptedCnt) == 224, "PTDebugPixel.acceptedCnt");
-static_assert(offsetof(PTDebugPixel, pullSumDbg) == 228, "PTDebugPixel.pullSumDbg");
-static_assert(offsetof(PTDebugPixel, targetCheckFrames) == 232, "PTDebugPixel.targetCheckFrames");
-static_assert(offsetof(PTDebugPixel, targetCheckFailFrames) == 236, "PTDebugPixel.targetCheckFailFrames");
-static_assert(offsetof(PTDebugPixel, conserveD3Frames) == 240, "PTDebugPixel.conserveD3Frames");
-static_assert(offsetof(PTDebugPixel, conserveD3FailFrames) == 244, "PTDebugPixel.conserveD3FailFrames");
-static_assert(offsetof(PTDebugPixel, conserveD4Frames) == 248, "PTDebugPixel.conserveD4Frames");
-static_assert(offsetof(PTDebugPixel, conserveD4FailFrames) == 252, "PTDebugPixel.conserveD4FailFrames");
-static_assert(offsetof(PTDebugPixel, rcMatIdxDbg) == 256, "PTDebugPixel.rcMatIdxDbg");
-static_assert(offsetof(PTDebugPixel, JcodeDbg) == 260, "PTDebugPixel.JcodeDbg");
-static_assert(offsetof(PTDebugPixel, Jeq52Dbg) == 264, "PTDebugPixel.Jeq52Dbg");
-static_assert(offsetof(PTDebugPixel, JpssDbg) == 268, "PTDebugPixel.JpssDbg");
-static_assert(offsetof(PTDebugPixel, visHits) == 272, "PTDebugPixel.visHits");
-static_assert(offsetof(PTDebugPixel, visMisses) == 276, "PTDebugPixel.visMisses");
-static_assert(offsetof(PTDebugPixel, candPhatSel) == 280, "PTDebugPixel.candPhatSel");
-static_assert(offsetof(PTDebugPixel, pjPullSel) == 284, "PTDebugPixel.pjPullSel");
-static_assert(offsetof(PTDebugPixel, candPjDump) == 288, "PTDebugPixel.candPjDump");
-static_assert(offsetof(PTDebugPixel, candWDump) == 292, "PTDebugPixel.candWDump");
-static_assert(offsetof(PTDebugPixel, JselDump) == 296, "PTDebugPixel.JselDump");
-static_assert(offsetof(PTDebugPixel, mJSel) == 300, "PTDebugPixel.mJSel");
-static_assert(offsetof(PTDebugPixel, wSelDump) == 304, "PTDebugPixel.wSelDump");
-static_assert(offsetof(PTDebugPixel, techSel) == 308, "PTDebugPixel.techSel");
-static_assert(offsetof(PTDebugPixel, nbPHatSel) == 312, "PTDebugPixel.nbPHatSel");
-static_assert(offsetof(PTDebugPixel, nbPSourceSel) == 316, "PTDebugPixel.nbPSourceSel");
-static_assert(offsetof(PTDebugPixel, techMtSel) == 320, "PTDebugPixel.techMtSel");
-static_assert(offsetof(PTDebugPixel, rcLightPdfSel) == 324, "PTDebugPixel.rcLightPdfSel");
-static_assert(sizeof(PTDebugPixel) == 328, "PTDebugPixel sizeof changed");
 
 static_assert(sizeof(ReSTIR_PTPushConstant) == 152, "ReSTIR_PTPushConstant sizeof changed");
 static_assert(offsetof(ReSTIR_PTPushConstant, screenWidth) == 0, "ReSTIR_PTPushConstant.screenWidth");

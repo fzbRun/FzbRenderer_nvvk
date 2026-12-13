@@ -50,7 +50,6 @@
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoir_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirDst;
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eReservoirPrev_ReSTIR_PT, 1)]] RWStructuredBuffer<PTReservoir, ScalarDataLayout> reservoirSrc;
 [[vk::binding(ReSTIR_PTSet1BindingPoints::eNeighborOffsets, 1)]] StructuredBuffer<uint> neighborOffsetBuffer;
-[[vk::binding(ReSTIR_PTSet1BindingPoints::eDebug_ReSTIR_PT, 1)]] RWStructuredBuffer<PTDebugPixel, ScalarDataLayout> debugBuffer;
 
 // int8 pairs, two per 32 bit word: bits 0..7 = dx(2i), 8..15 = dy(2i), 16..23 = dx(2i+1), 24..31 = dy(2i+1).
 int2 getNeighborOffset(uint index) {
@@ -69,39 +68,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     const uint index = threadIndex.y * uint(pushConst.screenWidth) + threadIndex.x;
     PTReservoir canonical = reservoirSrc[index];
-    PTDebugPixel dbg = debugBuffer[index];  // cumulative counters (route B / reconnection rejects)
-    // Step 0 per-frame decomposition diagnostics (dump cols 23-28) + Step 1 pull diagnostics (cols
-    // 29-32).  They are NOT cumulative: clear them here, after the read and before every early-out
-    // below, so the k<=0 passthrough, a failed receiver trace and a full rejection all write 0
-    // instead of the previous frame's values.  The existing cumulative counters above are
-    // deliberately untouched.
-    dbg.wC        = 0.0f;
-    dbg.sumWj     = 0.0f;
-    dbg.Jsel      = 0.0f;
-    dbg.wSel      = 0.0f;
-    dbg.candPjSel = 0.0f;
-    dbg.candWSel  = 0.0f;
-    // Step 1 diagnostics (dump cols 29-32): same per-frame clear, before the write below.
-    dbg.mC_spatial  = 0.0f;
-    dbg.pullNonZero = 0.0f;
-    dbg.acceptedCnt = 0.0f;
-    dbg.pullSumDbg  = 0.0f;
-    // ORACLE APPEND (dump cols 37-48): self-contained record of the SELECTED candidate.  Same
-    // per-frame clear so a passthrough / no-selection row reports 0 (Jsel == 0) instead of the
-    // previous frame's candidate.  Diagnostics only: nothing here feeds a weight.
-    dbg.candPhatSel   = 0.0f;
-    dbg.pjPullSel     = 0.0f;
-    dbg.candPjDump    = 0.0f;
-    dbg.candWDump     = 0.0f;
-    dbg.JselDump      = 0.0f;
-    dbg.mJSel         = 0.0f;
-    dbg.wSelDump      = 0.0f;
-    dbg.techSel       = 0.0f;
-    dbg.nbPHatSel     = 0.0f;
-    dbg.nbPSourceSel  = 0.0f;
-    dbg.techMtSel     = 0.0f;
-    dbg.rcLightPdfSel = 0.0f;
-    debugBuffer[index] = dbg;  // Step 0: persist the cleared decomposition fields before any early-out
     const int k = pushConst.spatialNeighbors;
     if (k <= 0) {
         reservoirDst[index] = canonical;  // no spatial reuse: pass the frame's reservoir through
@@ -117,18 +83,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     surface.isExt = true;
     int mat = -1;
     if (!traceSurfacePT(primary, surface, mat)) {
-        // Step 0: a passthrough is the degenerate decomposition wC = weightSum, Sum w_j = 0.
-        // Without this the dump reports wC = Sum w_j = 0 while the reservoir keeps its weightSum,
-        // and the `col9*col10 == col23+col24` gate fails on these pixels (16/921600 on MB_k4).
-        dbg.wC    = canonical.weightSum;
-        dbg.sumWj = 0.0f;
-        // Step 1 (col 29): the reservoir is forwarded unchanged, so the canonical takes the WHOLE
-        // share -- m_c = 1 makes col29 defined (= 1) on these pixels instead of 0.  Counts stay 0.
-        dbg.mC_spatial  = 1.0f;
-        dbg.pullNonZero = 0.0f;
-        dbg.acceptedCnt = 0.0f;
-        dbg.pullSumDbg  = 0.0f;
-        debugBuffer[index] = dbg;
+        // A failed receiver reconstruction: pass the canonical reservoir through unchanged.
         reservoirDst[index] = canonical;
         return;
     }
@@ -156,9 +111,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
     // The accepted candidate's pixel: the m_c pull needs the neighbour's receiver, which is rebuilt
     // from that pixel's own primary ray (the reservoir does not store a receiver).
     int2  candNp[ReSTIR_PT_MaxSpatialNeighbors];
-    int pullNonZeroDbg = 0;
     int accepted = 0;
-    int rejected = 0;
 
     uint seed = canonical.rngState;
     const uint start = min(uint(rand(seed) * float(ReSTIR_PT_NeighborOffsetCount)),
@@ -167,7 +120,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const int2 off = getNeighborOffset((start + uint(j)) % uint(ReSTIR_PT_NeighborOffsetCount));
         const int2 np = int2(threadIndex) + off;
         if (np.x < 0 || np.y < 0 || np.x >= pushConst.screenWidth || np.y >= pushConst.screenHeight) {
-            ++rejected;
             continue;
         }
         const PTReservoir nb = reservoirSrc[uint(np.y) * uint(pushConst.screenWidth) + uint(np.x)];
@@ -180,8 +132,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         if (pushConst.hybridShift != 0) {
             const uint nbRcId = (nb.pathFlags >> ReSTIR_PT_RcIdShift) & 0xFFu;
             if (nbRcId == ReSTIR_PT_RcIdNone || !(nb.pHat > 0.0f) || !(nb.pSource > 0.0f)) {
-                dbg.rejNoSuffix += 1u;
-                ++rejected;
                 continue;
             }
             // TODO(debug): only k == 2 is handled on this arm.  The Eq 52 Jacobian needs the BASE
@@ -191,8 +141,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             // base x_{k-1} (or rcJ plus the offset-side term) before this arm can accept it.
             // First check: dump the rcId histogram ((pathFlags >> 12) & 0xFF) of a D = 4 run.
             if (nbRcId != 2u) {
-                dbg.rejNoSuffix += 1u;
-                ++rejected;
                 continue;
             }
             const float3 y1h = surface.hitPos;
@@ -200,20 +148,14 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             float3 x2h, n2h;
             int rcMath = -1;
             if (!reconnectionVertex(nb, x2h, n2h, rcMath)) {
-                dbg.rejNoSuffix += 1u;
-                ++rejected;
                 continue;
             }
             const float3 toCurH = x2h - y1h;
             const float3 toBaseH = x2h - x1bh;
             const float dCurH2 = dot(toCurH, toCurH);
             const float dBaseH2 = dot(toBaseH, toBaseH);
-            dbg.jEvalFrames += 1u;
             if (!(dCurH2 > 0.0f) || !(dBaseH2 > 0.0f)
                 || min(dCurH2, dBaseH2) < ReSTIR_PT_DMin * ReSTIR_PT_DMin) {
-                dbg.jRejectFrames += 1u;
-                dbg.rejDmin += 1u;
-                ++rejected;
                 continue;
             }
             const float3 wyH = toCurH * rsqrt(dCurH2);
@@ -222,15 +164,9 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             const float Jh = eq52Jacobian(y1h, x1bh, x2h, n2h, cos2yH, cos2xH);
             const float cos2OutH = dot(n2h, nb.rcWi);
             if (!(cos1H > 0.0f) || !(cos2yH > 0.0f) || !(cos2xH > 0.0f) || !(cos2OutH > 0.0f)) {
-                dbg.jRejectFrames += 1u;
-                dbg.rejCos += 1u;
-                ++rejected;
                 continue;
             }
             if (dot(-wyH, nb.rcWi) > 1.0f || dot(-wyH, nb.rcWi) < ReSTIR_PT_AlphaMinCos) {
-                dbg.jRejectFrames += 1u;
-                dbg.rejAlpha += 1u;
-                ++rejected;
                 continue;
             }
             // J = Eq 52 (shared helper; source distance on top, signed cosines).  This is the hybrid
@@ -240,15 +176,9 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             // (p^y_k/p^x_k); the reservoir has no per-hop pdf product, so only the geometric term is
             // applied.  First check candW / candJ / wSel (dump cols 28/25/26) against the CPU oracle.
             if (!(Jh > 0.0f) || !isfinite(Jh) || Jh < ReSTIR_PT_JMin || Jh > ReSTIR_PT_JMax) {
-                dbg.jRejectFrames += 1u;
-                dbg.rejJ += 1u;
-                ++rejected;
                 continue;
             }
             if (pushConst.visibility != 0 && !visibleToSample(y1h, x2h)) {
-                dbg.jRejectFrames += 1u;
-                dbg.rejVis += 1u;
-                ++rejected;
                 continue;
             }
             // The shifted target: the SAME evalPathTarget the temporal pass uses, static-suffix
@@ -256,8 +186,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             // with the new incoming direction and the technical MIS factor m_t.
             const PTPathEval ev = evalPathTarget(surface, nb, uint(pushConst.maxPathLength), false);
             if (!ev.valid || !(ev.pHat > 0.0f) || !isfinite(ev.pHat)) {
-                dbg.rejNoSuffix += 1u;
-                ++rejected;
                 continue;
             }
             candW[accepted] = (nb.pHat > 0.0f) ? nb.weightSum / nb.pHat : 0.0f;
@@ -281,8 +209,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         // direction-carry version (which multiplied f by a neighbour-half-space density and came out
         // +40% on the analytic fixture -- frozen as a control arm in git commit c3a9da1).
         if ((nb.pathFlags & ReSTIR_PT_RcHasSecond) == 0u || !(nb.pHat > 0.0f) || !(nb.pSource > 0.0f)) {
-            dbg.rejNoSuffix += 1u;
-            ++rejected;
             continue;
         }
         const float3 y1 = surface.hitPos;
@@ -291,21 +217,15 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         float3 x2, n2;
         int rcMat = -1;
         if (!reconnectionVertex(nb, x2, n2, rcMat)) {
-            dbg.rejNoSuffix += 1u;
-            ++rejected;
             continue;
         }
         const float3 toCur = x2 - y1;
         const float3 toBase = x2 - x1b;
         const float dCur2 = dot(toCur, toCur);
         const float dBase2 = dot(toBase, toBase);
-        dbg.jEvalFrames += 1u;
         // d_min (paper 5.3): a degenerate reconnection vertex would explode J.
         if (!(dCur2 > 0.0f) || !(dBase2 > 0.0f)
             || min(dCur2, dBase2) < ReSTIR_PT_DMin * ReSTIR_PT_DMin) {
-            dbg.jRejectFrames += 1u;
-            dbg.rejDmin += 1u;
-            ++rejected;
             continue;
         }
         const float3 wy = toCur * rsqrt(dCur2);
@@ -315,29 +235,17 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float J = eq52Jacobian(y1, x1b, x2, n2, cos2y, cos2x);  // Eq 52, shared with temporal
         const float cos2Out = dot(n2, nb.rcWi);
         if (!(cos1 > 0.0f) || !(cos2y > 0.0f) || !(cos2x > 0.0f) || !(cos2Out > 0.0f)) {
-            dbg.jRejectFrames += 1u;
-            dbg.rejCos += 1u;
-            ++rejected;
             continue;
         }
         // alpha_min: the bend at x2 must stay below 60 deg (cos >= 0.5), else the reconnection is grazing.
         if (dot(-wy, nb.rcWi) > 1.0f || dot(-wy, nb.rcWi) < ReSTIR_PT_AlphaMinCos) {
-            dbg.jRejectFrames += 1u;
-            dbg.rejAlpha += 1u;
-            ++rejected;
             continue;
         }
         // J comes from the shared eq52Jacobian (source distance on top; FD-validated to 1e-8).
         if (!(J > 0.0f) || !isfinite(J) || J < ReSTIR_PT_JMin || J > ReSTIR_PT_JMax) {
-            dbg.jRejectFrames += 1u;
-            dbg.rejJ += 1u;
-            ++rejected;
             continue;
         }
         if (pushConst.visibility != 0 && !visibleToSample(y1, x2)) {
-            dbg.jRejectFrames += 1u;
-            dbg.rejVis += 1u;
-            ++rejected;
             continue;
         }
         float3 t2, b2;
@@ -369,7 +277,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         const float3 f = bsdf1 * cos1 * bsdf2 * cos2Out * nb.rcRadiance * techMt;  // J goes into the weight
         const float pHat = luminancePT(f);
         if (!(pHat > 0.0f)) {
-            ++rejected;
             continue;
         }
         // The source reservoir's weight must use ITS OWN p_hat (nb.pHat before the overwrite below):
@@ -425,8 +332,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         && reconnectionVertex(canonical, x2c, n2c, matCIdx)) {
         for (int i = 0; i < accepted; ++i) {
             // Rebuild the neighbour's receiver from its own pixel (no RNG).  A failed reconstruction
-            // leaves the pull undefined => term 1 (share back to the canonical); it is counted in
-            // rejNoSuffix (counter reuse only, no new dump column).
+            // leaves the pull undefined => term 1 (share back to the canonical).
             RayDesc nbPrimary = makeStaticPrimaryRayPT(uint2(candNp[i]));
             CallablePayload nbSurf;
             nbSurf.randomSeed = canonical.rngState;  // never advanced: no RNG is consumed here
@@ -434,7 +340,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
             nbSurf.isExt = true;
             int nbMatIdx = -1;
             if (!traceSurfacePT(nbPrimary, nbSurf, nbMatIdx)) {
-                dbg.rejNoSuffix += 1u;
                 pullSum += 1.0f;
                 continue;
             }
@@ -471,7 +376,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
                             const float denP = canonical.pHat + kEff * pull;
                             if (pull > 0.0f && isfinite(pull) && denP > 0.0f) {
                                 term = canonical.pHat / denP;
-                                ++pullNonZeroDbg;
                             }
                         }
                     }
@@ -491,10 +395,7 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
 
     PTReservoir outRes = canonical;
     float weightSum = 0.0f;
-    // Step 0 decomposition (dump cols 23-28): diagnostics only, never read by any weight formula.
-    float wCanonical = 0.0f;   // col 23: the canonical term of weightSum
-    float sumWj      = 0.0f;   // col 24: the candidate terms of weightSum (wC excluded)
-    float selJ = 0.0f, selW = 0.0f, selPj = 0.0f, selCW = 0.0f;  // cols 25-28: the selected candidate
+    float wCanonical = 0.0f;  // the canonical term of weightSum
     // The canonical term must use the reservoir's ACCUMULATED unbiased weight, exactly like the
     // candidates (candW = weightSum/pHat): m_c * p_hat_c * W_c = m_c * (p_hat_c * weightSum_c/pHat_c)
     // = m_c * weightSum_c.  Using p_hat_c/pSource_c is a SINGLE-SAMPLE weight; it is identical only while
@@ -515,50 +416,14 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         }
         const float w = mJ * candPhat[i] * candW[i] * candJ[i];
         weightSum += w;
-        sumWj += w;  // Step 0: col 24, diagnostic accumulation only (same term, same order)
         if (rand(seed) * weightSum < w) {
             outRes = cand[i];
             outRes.pSource = (candJ[i] > 0.0f) ? cand[i].pSource / candJ[i] : cand[i].pSource;
-            dbg.jSaveBits = asuint(candJ[i]);
-            // Step 0: remember the selected slot's own factors for the CPU oracle (cols 25-28).
-            selJ  = candJ[i];
-            selW  = w;
-            selPj = candPj[i];
-            selCW = candW[i];
-            // ORACLE APPEND (dump cols 37-48): the same factors plus the ones the old columns do not
-            // carry (candPhat / pjPull / mJ / tech / nb.pHat / nb.pSource / m_t / rcLightPdf), all
-            // taken from the SAME candidate and the SAME intermediate values the weight used.
-            dbg.candPhatSel   = candPhat[i];
-            dbg.pjPullSel     = pjPull;
-            dbg.candPjDump    = candPj[i];
-            dbg.candWDump     = candW[i];
-            dbg.JselDump      = candJ[i];
-            dbg.mJSel         = mJ;
-            dbg.wSelDump      = w;
-            dbg.techSel       = float((cand[i].pathFlags >> ReSTIR_PT_RcTechShift) & 0xFu);
-            dbg.nbPHatSel     = candPj[i];         // == nb.pHat (cand[i].pHat is the NEW target)
-            dbg.nbPSourceSel  = cand[i].pSource;   // BEFORE outRes.pSource /= candJ below
-            dbg.techMtSel     = candMt[i];
-            dbg.rcLightPdfSel = cand[i].rcLightPdf;
         }
     }
 
     outRes.weightSum = weightSum;
     outRes.M = C;  // slot count (diagnostic); never the temporal confidence
-    // Step 0 decomposition (dump cols 23-28).  Written for the save frame only; the cumulative
-    // counters (jEvalFrames / jRejectFrames / rej* / rSave) keep their old meaning.
-    dbg.wC        = wCanonical;
-    dbg.sumWj     = sumWj;
-    dbg.Jsel      = selJ;
-    dbg.wSel      = selW;
-    dbg.candPjSel = selPj;
-    dbg.candWSel  = selCW;
-    // Step 1 diagnostics (dump cols 29-32): the spatial pass's OWN mCanonical (not temporal's dbg.mC)
-    // and the pull bookkeeping of the m_c loop.  No formula reads these back.
-    dbg.mC_spatial  = mCanonical;
-    dbg.pullNonZero = float(pullNonZeroDbg);
-    dbg.acceptedCnt = float(accepted);
-    dbg.pullSumDbg  = pullSum;
     outRes.rngState = seed;
     // M5: the hybrid arm can overflow the candidate weight (see the J TODO in the gather loop);
     // a non-finite weight is cleared exactly like an empty one.  On the legacy path this cannot
@@ -579,8 +444,6 @@ void spatialMain(uint2 threadIndex : SV_DispatchThreadID) {
         outRes.rcBary = float2(0.0f);
         outRes.rcCached = float3(0.0f);
     }
-    dbg.rSave = uint(rejected);
-    debugBuffer[index] = dbg;
     reservoirDst[index] = outRes;
 }
 

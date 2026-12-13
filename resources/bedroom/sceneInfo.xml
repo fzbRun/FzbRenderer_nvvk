@@ -1,0 +1,768 @@
+<?xml version="1.0" encoding="utf-8"?>
+<scene>
+	<!-- bedroom: converted from Tengen/Tungsten "scene_v3.xml" (the .exe cannot read the Tungsten
+	     dialect directly, so it was translated by hand into this renderer's sceneInfo.xml schema).
+	     - values are copied verbatim from scene_v3.xml; nothing was re-authored.
+	     - the two window "area" emitters of the Tungsten file are the only light sources of the
+	       scene; they are reproduced below as <light type="area"> + an emissive plane instance.
+	     - see the per-bsdf comments for the few conversions that are lossy. -->
+
+	<sensor type="perspective">
+		<!-- Tungsten fov is HORIZONTAL 65 deg; CameraManipulator::setFov takes VERTICAL deg.
+		     vertical = 2*atan(tan(horizontal/2) / (16/9)) = 39.4305 deg, i.e. correct at 1280x720.
+		     If you change <resolution> away from 16:9, re-derive this value. -->
+		<fov value="39.4305"/>
+		<transform type="lookAt">
+			<!-- camera to_world matrix of scene_v3.xml: eye = translation, center = eye + 3 * (+Z axis). -->
+			<eye value="3.45558, 1.21244, 3.29897"/>
+			<center value="1.18537, 1.16148, 1.33848"/>
+			<up value="0.0, 1.0, 0.0"/>
+		</transform>
+		<plane value="0.05 100.0"/>
+	</sensor>
+
+	<bsdfs>
+		<bsdf type="diffuse" id="BoxesBSDF">
+			<albedo value="0.483044, 0.384664, 0.301561, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="PlasticCableBSDF">
+			<albedo value="0.558543, 0.558543, 0.558543, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="LampEmitterBSDF">
+			<albedo value="0.64, 0.64, 0.64, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="BlanketsBSDF">
+			<albedo value="0.485435, 0.456263, 0.428075, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="BedsheetsBSDF">
+			<albedo value="1.0, 1.0, 1.0, 1.0"/>
+			<albedoMap type="texture">
+				<filename value="textures/wallpaper-1.jpg"/>
+			</albedoMap>
+		</bsdf>
+
+		<bsdf type="diffuse" id="WindowBSDF">
+			<albedo value="0.028173, 0.028173, 0.028173, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="PictureBackingBSDF">
+			<albedo value="0.111567, 0.037068, 0.017016, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="PictureBSDF">
+			<albedo value="1.0, 1.0, 1.0, 1.0"/>
+			<albedoMap type="texture">
+				<filename value="textures/Teapot.png"/>
+			</albedoMap>
+		</bsdf>
+
+		<bsdf type="diffuse" id="Rocks1BSDF">
+			<albedo value="0.350827, 0.242986, 0.17883, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="Rocks2BSDF">
+			<albedo value="0.098964, 0.098964, 0.098964, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="Rocks3BSDF">
+			<albedo value="0.558544, 0.558544, 0.558544, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="DecoPlantBSDF">
+			<albedo value="0.041772, 0.011306, 0.007575, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="PaintingBSDF">
+			<albedo value="0.015396, 0.015396, 0.015396, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="CarpetBSDF">
+			<albedo value="0.034499, 0.034499, 0.034499, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="MatressBSDF">
+			<albedo value="0.893289, 0.893289, 0.893289, 1.0"/>
+		</bsdf>
+
+		<bsdf type="roughPlastic" id="WoodFloorBSDF">
+			<roughness value="0.15"/>
+			<int_ior value="1.5"/>
+			<ext_ior value="1.0"/>
+			<albedo value="1.0, 1.0, 1.0, 1.0"/>
+			<albedo_diffuse value="1.0, 1.0, 1.0"/>
+			<albedoMap type="texture">
+				<filename value="textures/wood4.jpg"/>
+			</albedoMap>
+		</bsdf>
+
+		<bsdf type="diffuse" id="Walls2BSDF">
+			<albedo value="0.799999, 0.799999, 0.799999, 1.0"/>
+		</bsdf>
+
+		<bsdf type="roughPlastic" id="WoodFurnitureBSDF">
+			<roughness value="0.15"/>
+			<int_ior value="1.5"/>
+			<ext_ior value="1.0"/>
+			<albedo value="1.0, 1.0, 1.0, 1.0"/>
+			<albedo_diffuse value="1.0, 1.0, 1.0"/>
+			<albedoMap type="texture">
+				<filename value="textures/panel-wood-3.jpg"/>
+			</albedoMap>
+		</bsdf>
+
+		<bsdf type="diffuse" id="WallsBSDF">
+			<albedo value="0.799999, 0.799999, 0.799999, 1.0"/>
+		</bsdf>
+
+		<bsdf type="conductor" id="MirrorBSDF">
+			<!-- Tungsten conductor material="none" without eta/k == perfect mirror -->
+			<albedo value="1.0, 1.0, 1.0, 1.0"/>
+		</bsdf>
+
+		<bsdf type="roughConductor" id="AluminiumBSDF">
+			<roughness value="0.2"/>
+			<eta value="1.65746, 0.880369, 0.521229"/>
+			<k value="9.22387, 6.26952, 4.837"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="BookCoverBSDF">
+			<albedo value="0, 0, 0, 1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="BookPagesBSDF">
+			<albedo value="0.567027, 0.567027, 0.567027, 1.0"/>
+		</bsdf>
+
+		<bsdf type="roughConductor" id="LampMetalBSDF">
+			<roughness value="0.1"/>
+			<eta value="1.65746, 0.880369, 0.521229"/>
+			<k value="9.22387, 6.26952, 4.837"/>
+		</bsdf>
+
+		<bsdf type="roughDielectric" id="LampGlassBSDF">
+			<roughness value="0.1"/>
+			<int_ior value="1.5"/>
+			<ext_ior value="1.0"/>
+		</bsdf>
+
+		<bsdf type="roughConductor" id="PictureFrameBSDF">
+			<roughness value="0.1"/>
+			<eta value="1.65746, 0.880369, 0.521229"/>
+			<k value="9.22387, 6.26952, 4.837"/>
+		</bsdf>
+
+		<bsdf type="dielectric" id="GlassBSDF">
+			<int_ior value="1.5"/>
+			<ext_ior value="1.0"/>
+		</bsdf>
+
+		<bsdf type="dielectric" id="VaseBSDF">
+			<int_ior value="1.5"/>
+			<ext_ior value="1.0"/>
+		</bsdf>
+
+		<bsdf type="diffuse" id="CurtainsBSDF">
+			<!-- Tungsten "mask" (opacity 0.531049) has no equivalent here; approximated by a
+			     diffuse surface whose albedo is scaled by the opacity. -->
+			<albedo value="0.531049, 0.531049, 0.531049, 1.0"/>
+		</bsdf>
+
+		<bsdf type="roughConductor" id="CurtainRodBSDF">
+			<roughness value="0.1"/>
+			<eta value="1.65746, 0.880369, 0.521229"/>
+			<k value="9.22387, 6.26952, 4.837"/>
+		</bsdf>
+
+		<bsdf type="conductor" id="StainlessSmoothBSDF">
+			<!-- Tungsten conductor material="none" without eta/k == perfect mirror -->
+			<albedo value="1.0, 1.0, 1.0, 1.0"/>
+		</bsdf>
+
+		<!-- the emissive window panes (Tungsten <shape type="rectangle"> + <emitter type="area">).
+		     Diffuse albedo 0 so only the emission contributes, like the original black twosided diffuse. -->
+		<bsdf type="diffuse" id="WindowLight1BSDF">
+			<albedo value="0.0, 0.0, 0.0, 1.0"/>
+			<emissive value="16.4648, 16.4648, 16.4648"/>
+		</bsdf>
+		<bsdf type="diffuse" id="WindowLight2BSDF">
+			<albedo value="0.0, 0.0, 0.0, 1.0"/>
+			<emissive value="16.4648, 16.4648, 16.4648"/>
+		</bsdf>
+	</bsdfs>
+
+	<meshes>
+		<mesh type="obj" id="Mesh044">
+			<filename value="models/Mesh044.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh047">
+			<filename value="models/Mesh047.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh032">
+			<filename value="models/Mesh032.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh028">
+			<filename value="models/Mesh028.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh046">
+			<filename value="models/Mesh046.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh027">
+			<filename value="models/Mesh027.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh022">
+			<filename value="models/Mesh022.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh042">
+			<filename value="models/Mesh042.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh036">
+			<filename value="models/Mesh036.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh043">
+			<filename value="models/Mesh043.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh040">
+			<filename value="models/Mesh040.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh037">
+			<filename value="models/Mesh037.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh026">
+			<filename value="models/Mesh026.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh023">
+			<filename value="models/Mesh023.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh059">
+			<filename value="models/Mesh059.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh049">
+			<filename value="models/Mesh049.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh060">
+			<filename value="models/Mesh060.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh033">
+			<filename value="models/Mesh033.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh025">
+			<filename value="models/Mesh025.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh055">
+			<filename value="models/Mesh055.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh035">
+			<filename value="models/Mesh035.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh048">
+			<filename value="models/Mesh048.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh056">
+			<filename value="models/Mesh056.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh058">
+			<filename value="models/Mesh058.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh061">
+			<filename value="models/Mesh061.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh051">
+			<filename value="models/Mesh051.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh066">
+			<filename value="models/Mesh066.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh062">
+			<filename value="models/Mesh062.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh054">
+			<filename value="models/Mesh054.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh063">
+			<filename value="models/Mesh063.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh064">
+			<filename value="models/Mesh064.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh057">
+			<filename value="models/Mesh057.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh041">
+			<filename value="models/Mesh041.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh052">
+			<filename value="models/Mesh052.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh065">
+			<filename value="models/Mesh065.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh067">
+			<filename value="models/Mesh067.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh068">
+			<filename value="models/Mesh068.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh034">
+			<filename value="models/Mesh034.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh021">
+			<filename value="models/Mesh021.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh020">
+			<filename value="models/Mesh020.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh019">
+			<filename value="models/Mesh019.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh018">
+			<filename value="models/Mesh018.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh017">
+			<filename value="models/Mesh017.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh015">
+			<filename value="models/Mesh015.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh014">
+			<filename value="models/Mesh014.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh012">
+			<filename value="models/Mesh012.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh011">
+			<filename value="models/Mesh011.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh013">
+			<filename value="models/Mesh013.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh039">
+			<filename value="models/Mesh039.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh010">
+			<filename value="models/Mesh010.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh031">
+			<filename value="models/Mesh031.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh045">
+			<filename value="models/Mesh045.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh038">
+			<filename value="models/Mesh038.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh009">
+			<filename value="models/Mesh009.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh024">
+			<filename value="models/Mesh024.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh030">
+			<filename value="models/Mesh030.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh029">
+			<filename value="models/Mesh029.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh008">
+			<filename value="models/Mesh008.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh007">
+			<filename value="models/Mesh007.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh006">
+			<filename value="models/Mesh006.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh005">
+			<filename value="models/Mesh005.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh004">
+			<filename value="models/Mesh004.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh050">
+			<filename value="models/Mesh050.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh053">
+			<filename value="models/Mesh053.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh003">
+			<filename value="models/Mesh003.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh002">
+			<filename value="models/Mesh002.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh016">
+			<filename value="models/Mesh016.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh001">
+			<filename value="models/Mesh001.obj"/>
+		</mesh>
+		<mesh type="obj" id="Mesh000">
+			<filename value="models/Mesh000.obj"/>
+		</mesh>
+		<!-- unit square [0,1]^2 in local XY, normal +Z. This is the primitive both the emissive
+		     panes and the <light type="area"> corners are built from (Scene.cpp hard-codes the
+		     corners at (0,0),(1,0),(1,1),(0,1)). Tungsten rectangles are [-1,1]^2, so the matrices
+		     below carry the 2x scale / half-cell offset that maps one convention onto the other;
+		     the resulting light area (1.9330 m^2) equals the Tungsten rectangle area exactly. -->
+		<mesh type="plane" id="LightPlane"/>
+	</meshes>
+
+	<instances>
+		<instance id="Aluminium_0001">
+			<meshRef id="Mesh044"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="Aluminium_0002">
+			<meshRef id="Mesh047"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="WoodFurniture_0001">
+			<meshRef id="Mesh032"/>
+			<materialRef id="WoodFurnitureBSDF"/>
+		</instance>
+		<instance id="StainlessSmooth_0001">
+			<meshRef id="Mesh028"/>
+			<materialRef id="StainlessSmoothBSDF"/>
+		</instance>
+		<instance id="Aluminium_0003">
+			<meshRef id="Mesh046"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="Aluminium_0004">
+			<meshRef id="Mesh027"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="Aluminium_0005">
+			<meshRef id="Mesh022"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="Aluminium_0006">
+			<meshRef id="Mesh042"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="Aluminium_0007">
+			<meshRef id="Mesh036"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="Aluminium_0008">
+			<meshRef id="Mesh043"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="Aluminium_0009">
+			<meshRef id="Mesh040"/>
+			<materialRef id="AluminiumBSDF"/>
+		</instance>
+		<instance id="LampGlass_0001">
+			<meshRef id="Mesh037"/>
+			<materialRef id="LampGlassBSDF"/>
+		</instance>
+		<instance id="LampGlass_0002">
+			<meshRef id="Mesh026"/>
+			<materialRef id="LampGlassBSDF"/>
+		</instance>
+		<instance id="LampMetal_0001">
+			<meshRef id="Mesh023"/>
+			<materialRef id="LampMetalBSDF"/>
+		</instance>
+		<instance id="LampEmitter_0001">
+			<meshRef id="Mesh059"/>
+			<materialRef id="LampEmitterBSDF"/>
+		</instance>
+		<instance id="LampGlass_0003">
+			<meshRef id="Mesh049"/>
+			<materialRef id="LampGlassBSDF"/>
+		</instance>
+		<instance id="WoodFloor">
+			<meshRef id="Mesh060"/>
+			<materialRef id="WoodFloorBSDF"/>
+		</instance>
+		<instance id="DecoPlant">
+			<meshRef id="Mesh033"/>
+			<materialRef id="DecoPlantBSDF"/>
+		</instance>
+		<instance id="Rocks1">
+			<meshRef id="Mesh025"/>
+			<materialRef id="Rocks1BSDF"/>
+		</instance>
+		<instance id="Rocks2">
+			<meshRef id="Mesh055"/>
+			<materialRef id="Rocks2BSDF"/>
+		</instance>
+		<instance id="Rocks3">
+			<meshRef id="Mesh035"/>
+			<materialRef id="Rocks3BSDF"/>
+		</instance>
+		<instance id="LampGlass_0004">
+			<meshRef id="Mesh048"/>
+			<materialRef id="LampGlassBSDF"/>
+		</instance>
+		<instance id="LampMetal_0002">
+			<meshRef id="Mesh056"/>
+			<materialRef id="LampMetalBSDF"/>
+		</instance>
+		<instance id="PlasticCable_0001">
+			<meshRef id="Mesh058"/>
+			<materialRef id="PlasticCableBSDF"/>
+		</instance>
+		<instance id="LampEmitter_0002">
+			<meshRef id="Mesh061"/>
+			<materialRef id="LampEmitterBSDF"/>
+		</instance>
+		<instance id="LampGlass_0005">
+			<meshRef id="Mesh051"/>
+			<materialRef id="LampGlassBSDF"/>
+		</instance>
+		<instance id="LampMetal_0003">
+			<meshRef id="Mesh066"/>
+			<materialRef id="LampMetalBSDF"/>
+		</instance>
+		<instance id="PlasticCable_0002">
+			<meshRef id="Mesh062"/>
+			<materialRef id="PlasticCableBSDF"/>
+		</instance>
+		<instance id="LampEmitter_0003">
+			<meshRef id="Mesh054"/>
+			<materialRef id="LampEmitterBSDF"/>
+		</instance>
+		<instance id="BookCover">
+			<meshRef id="Mesh063"/>
+			<materialRef id="BookCoverBSDF"/>
+		</instance>
+		<instance id="BookPages">
+			<meshRef id="Mesh064"/>
+			<materialRef id="BookPagesBSDF"/>
+		</instance>
+		<!-- Curtains_0001: Tungsten "mask" (opacity 0.531049) is a translucent sheet, and it covers
+		     100% of the window opening, i.e. it sits in front of the only two light
+		     sources of the scene. This renderer has no alpha, so an opaque curtain here
+		     would swallow all the light and the room renders (nearly) black.
+		     Kept disabled; re-enable it together with an opaque CurtainsBSDF below if you
+		     would rather see the fabric than have the window light. -->
+		<!--
+		<instance id="Curtains_0001">
+			<meshRef id="Mesh057"/>
+			<materialRef id="CurtainsBSDF"/>
+		</instance>
+		-->
+		<instance id="Bedsheets_0001">
+			<meshRef id="Mesh041"/>
+			<materialRef id="BedsheetsBSDF"/>
+		</instance>
+		<instance id="Glass">
+			<meshRef id="Mesh052"/>
+			<materialRef id="GlassBSDF"/>
+		</instance>
+		<instance id="Vase_0001">
+			<meshRef id="Mesh065"/>
+			<materialRef id="VaseBSDF"/>
+		</instance>
+		<instance id="Vase_0002">
+			<meshRef id="Mesh067"/>
+			<materialRef id="VaseBSDF"/>
+		</instance>
+		<instance id="Bedsheets_0002">
+			<meshRef id="Mesh068"/>
+			<materialRef id="BedsheetsBSDF"/>
+		</instance>
+		<instance id="Bedsheets_0003">
+			<meshRef id="Mesh034"/>
+			<materialRef id="BedsheetsBSDF"/>
+		</instance>
+		<instance id="Matress">
+			<meshRef id="Mesh021"/>
+			<materialRef id="MatressBSDF"/>
+		</instance>
+		<instance id="Carpet_0001">
+			<meshRef id="Mesh020"/>
+			<materialRef id="CarpetBSDF"/>
+			<transform name="to_world">
+				<matrix value="1 0 0 -0.441852 0 1 0 0 0 0 1 0 0 0 0 1"/>
+			</transform>
+		</instance>
+		<instance id="Carpet_0002">
+			<meshRef id="Mesh019"/>
+			<materialRef id="CarpetBSDF"/>
+			<transform name="to_world">
+				<matrix value="1 0 0 -0.441852 0 1 0 0 0 0 1 0 0 0 0 1"/>
+			</transform>
+		</instance>
+		<instance id="Painting_0001">
+			<meshRef id="Mesh018"/>
+			<materialRef id="PaintingBSDF"/>
+			<transform name="to_world">
+				<matrix value="1 0 0 -0.11 0 1 0 0 0 0 1 0 0 0 0 1"/>
+			</transform>
+		</instance>
+		<instance id="Painting_0002">
+			<meshRef id="Mesh017"/>
+			<materialRef id="PaintingBSDF"/>
+			<transform name="to_world">
+				<matrix value="1 0 0 -0.235899 0 1 0 0 0 0 1 0 0 0 0 1"/>
+			</transform>
+		</instance>
+		<instance id="CurtainRod_0001">
+			<meshRef id="Mesh015"/>
+			<materialRef id="CurtainRodBSDF"/>
+		</instance>
+		<instance id="CurtainRod_0002">
+			<meshRef id="Mesh014"/>
+			<materialRef id="CurtainRodBSDF"/>
+		</instance>
+		<instance id="WoodFurniture_0002">
+			<meshRef id="Mesh012"/>
+			<materialRef id="WoodFurnitureBSDF"/>
+		</instance>
+		<instance id="Mirror_0001">
+			<meshRef id="Mesh011"/>
+			<materialRef id="MirrorBSDF"/>
+		</instance>
+		<instance id="Walls">
+			<meshRef id="Mesh013"/>
+			<materialRef id="WallsBSDF"/>
+		</instance>
+		<instance id="Window_0001">
+			<meshRef id="Mesh039"/>
+			<materialRef id="WindowBSDF"/>
+		</instance>
+		<instance id="Window_0002">
+			<meshRef id="Mesh010"/>
+			<materialRef id="WindowBSDF"/>
+		</instance>
+		<instance id="WoodFurniture_0003">
+			<meshRef id="Mesh031"/>
+			<materialRef id="WoodFurnitureBSDF"/>
+		</instance>
+		<instance id="StainlessSmooth_0002">
+			<meshRef id="Mesh045"/>
+			<materialRef id="StainlessSmoothBSDF"/>
+		</instance>
+		<instance id="Mirror_0002">
+			<meshRef id="Mesh038"/>
+			<materialRef id="MirrorBSDF"/>
+		</instance>
+		<instance id="WoodFurniture_0004">
+			<meshRef id="Mesh009"/>
+			<materialRef id="WoodFurnitureBSDF"/>
+		</instance>
+		<instance id="StainlessSmooth_0003">
+			<meshRef id="Mesh024"/>
+			<materialRef id="StainlessSmoothBSDF"/>
+		</instance>
+		<instance id="WoodFurniture_0005">
+			<meshRef id="Mesh030"/>
+			<materialRef id="WoodFurnitureBSDF"/>
+		</instance>
+		<instance id="StainlessSmooth_0004">
+			<meshRef id="Mesh029"/>
+			<materialRef id="StainlessSmoothBSDF"/>
+		</instance>
+		<instance id="Walls2">
+			<meshRef id="Mesh008"/>
+			<materialRef id="Walls2BSDF"/>
+		</instance>
+		<instance id="WoodFurniture_0006">
+			<meshRef id="Mesh007"/>
+			<materialRef id="WoodFurnitureBSDF"/>
+		</instance>
+		<instance id="WoodFurniture_0007">
+			<meshRef id="Mesh006"/>
+			<materialRef id="WoodFurnitureBSDF"/>
+		</instance>
+		<instance id="StainlessSmooth_0005">
+			<meshRef id="Mesh005"/>
+			<materialRef id="StainlessSmoothBSDF"/>
+		</instance>
+		<!-- Curtains_0002: Tungsten "mask" (opacity 0.531049) is a translucent sheet, and it covers
+		     100% of the window opening, i.e. it sits in front of the only two light
+		     sources of the scene. This renderer has no alpha, so an opaque curtain here
+		     would swallow all the light and the room renders (nearly) black.
+		     Kept disabled; re-enable it together with an opaque CurtainsBSDF below if you
+		     would rather see the fabric than have the window light. -->
+		<!--
+		<instance id="Curtains_0002">
+			<meshRef id="Mesh004"/>
+			<materialRef id="CurtainsBSDF"/>
+		</instance>
+		-->
+		<instance id="PictureFrame">
+			<meshRef id="Mesh050"/>
+			<materialRef id="PictureFrameBSDF"/>
+		</instance>
+		<instance id="PictureBacking">
+			<meshRef id="Mesh053"/>
+			<materialRef id="PictureBackingBSDF"/>
+		</instance>
+		<instance id="Picture">
+			<meshRef id="Mesh003"/>
+			<materialRef id="PictureBSDF"/>
+		</instance>
+		<instance id="Boxes">
+			<meshRef id="Mesh002"/>
+			<materialRef id="BoxesBSDF"/>
+		</instance>
+		<instance id="Blankets_0001">
+			<meshRef id="Mesh016"/>
+			<materialRef id="BlanketsBSDF"/>
+		</instance>
+		<instance id="Blankets_0002">
+			<meshRef id="Mesh001"/>
+			<materialRef id="BlanketsBSDF"/>
+		</instance>
+		<instance id="Blankets_0003">
+			<meshRef id="Mesh000"/>
+			<materialRef id="BlanketsBSDF"/>
+		</instance>
+		<instance id="Painting_0003">
+			<meshRef id="Mesh018"/>
+			<materialRef id="PaintingBSDF"/>
+			<transform name="to_world">
+				<matrix value="1 0 0 -1.1021 0 1 0 0.0958043 0 0 1 0 0 0 0 1"/>
+			</transform>
+		</instance>
+
+		<!-- the two window emitters: an emissive plane instance doubles as the area light below.
+		     The matrix is the scene_v3.xml rectangle transform converted from [-1,1]^2 to [0,1]^2. -->
+		<instance id="WindowLight1">
+			<transform name="to_world">
+				<matrix value="1.06482 0 0 -2.00785 0 1.81559 1.78252e-08 0.281886 0 3.56504e-08 0.5 -1.26735 0 0 0 1"/>
+			</transform>
+			<meshRef id="LightPlane"/>
+			<materialRef id="WindowLight1BSDF"/>
+		</instance>
+		<instance id="WindowLight2">
+			<transform name="to_world">
+				<matrix value="1.06482 0 0 0.91138 0 1.81559 1.78252e-08 0.281886 0 3.56504e-08 0.5 -1.26735 0 0 0 1"/>
+			</transform>
+			<meshRef id="LightPlane"/>
+			<materialRef id="WindowLight2BSDF"/>
+		</instance>
+	</instances>
+
+	<lights>
+		<useSky value="false"/>
+		<backgroundColor value="0.0, 0.0, 0.0"/>
+		<!-- Tungsten <emitter type="area"><rgb name="radiance" .../>: that radiance is emitted
+		     radiance, so it maps 1:1 onto emissive * intensity (pathTracingCommon.slang:
+		     radiance = light.color * light.intensity). No extra scaling by area: the rectangle
+		     geometry above already has the original 1.9330 m^2 extent. -->
+		<light type="area" id="WindowLight1">
+			<emissive value="1.0, 1.0, 1.0"/>
+			<intensity value="16.4648"/>
+			<SphericalRectangleSample value="true"/>
+			<instanceRef id="WindowLight1"/>
+		</light>
+		<!-- Tungsten <emitter type="area"><rgb name="radiance" .../>: that radiance is emitted
+		     radiance, so it maps 1:1 onto emissive * intensity (pathTracingCommon.slang:
+		     radiance = light.color * light.intensity). No extra scaling by area: the rectangle
+		     geometry above already has the original 1.9330 m^2 extent. -->
+		<light type="area" id="WindowLight2">
+			<emissive value="1.0, 1.0, 1.0"/>
+			<intensity value="16.4648"/>
+			<SphericalRectangleSample value="true"/>
+			<instanceRef id="WindowLight2"/>
+		</light>
+	</lights>
+</scene>

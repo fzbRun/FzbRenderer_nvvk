@@ -25,10 +25,10 @@ public:
 	void render(VkCommandBuffer* cmdPtr) override;
 	void resize(VkCommandBuffer cmd, const VkExtent2D& size) override;
 	void uiRender() override;
-	void compileAndCreateShaders() override;
 
 private:
-	void compilePasses();
+	void compileAndCreateShaders();
+
 	void createNeighborOffsets();  // M2: R2/int8-packed neighbour table (GI2 port)
 	void createPassResources();
 	void updatePassDescriptors();
@@ -41,9 +41,6 @@ private:
 	void updateVelocityDescriptor();
 	void createVelocityPipeline();
 	void createGBuffersPass(VkCommandBuffer cmd);
-	void writeDump(int frameNumber);
-	void logM1AStats(const shaderio::PTDebugPixel* dbgPixels, uint32_t width, uint32_t height);
-	void logM1AStatsOnly(int frameNumber);
 	void destroyPasses();
 	void writeSnapshot(int frameNumber);
 
@@ -116,15 +113,14 @@ private:
 	// S1b-1 test-only self-check (RESTIR_PT_REPLAY_CHECK, default 0): replay each pixel's canonical path
 	// from its own x1 and compare vertex-by-vertex.  Off must leave the image byte-identical.
 	int replayCheck = 0;
-	// P0.5 test-only self-check (RESTIR_PT_TARGET_SELFCHECK, default 0): after the tree RIS, initialMain
-	// replays the selected sample with evalPathTarget() from the SAME receiver and compares the two
-	// targets (pHat, relative error <= 1e-5).  Counts into PTDebugPixel.targetCheck{Frames,FailFrames}
-	// and is reported by the "target selfcheck" log line only -- no dump column, no image/RNG effect.
+	// P0.5 test-only self-check switch (RESTIR_PT_TARGET_SELFCHECK, default 0).  RETAINED as a config
+	// switch only: the debug-buffer self-check it used to arm (replay the selected sample and compare
+	// pHat) was removed together with the debug channel, so the value has no consumer any more.
 	int targetSelfcheck = 0;
 	// M5 hybrid shift (RESTIR_PT_HYBRID, default 0): 0 = legacy direction-identity (temporal) /
 	// reconnection (spatial) paths, 1 = hybrid shift (prefix replay + single reconnection +
 	// copied/replayed suffix) in both passes.  0 must stay bit-identical to the legacy behavior.
-	int hybridShift = 0;
+	int hybridShift = 1;
 	// M5 (RESTIR_PT_HYBRID_DYNAMIC, default 0): 1 = the TEMPORAL pass replays the suffix
 	// (evalPathTarget(..., allowSuffixReplay = true)); the spatial pass never reads it.
 	int hybridDynamic = 0;
@@ -167,16 +163,17 @@ private:
 	// slot 0 unused; 1 = initial, 2 = temporal, 3 = spatial, 4 = shade.
 	std::array<VkPipeline, 5> passPipelines{};
 
-	// M1-B: ping-pong reservoir pair + host-visible debug channel (m_prev self check).  set 0 stays
-	// the base class' pack; set 1 is {0 = TLAS, 1 = cur, 2 = prev, 3 = debug}, bound per frame parity.
+	// M1-B: ping-pong reservoir pair.  set 0 stays the base class' pack; set 1 is
+	// {0 = TLAS, 1 = cur, 2 = prev}, bound per frame parity.  (Binding 3 was the removed debug channel.)
 	nvvk::Buffer reservoirBufs[2]{};
 	nvvk::Buffer stagingBuf{};
-	nvvk::Buffer debugBuf{};       // device-local: written every temporal frame (no PCIe traffic)
-	nvvk::Buffer debugStagingBuf{};  // host-visible copy read back at the save frame only
 	nvvk::Buffer neighborOffsetBuf{};  // M2: 8192 int8-pair neighbour offsets (16 KiB)
 	nvvk::DescriptorPack passDescPack;
 	VkDeviceSize reservoirBytes = 0;
-	VkDeviceSize debugBytes = 0;
+	// First-vertex (x1) geometry ping-pong pair: initial writes binding 6, temporal reads binding 7.
+	// The descriptor parity swaps the physical buffers exactly like reservoirBufs.
+	nvvk::Buffer firstVertexBufs[2]{};
+	VkDeviceSize firstVertexBytes = 0;
 
 	// Step 1: velocity G-buffer + depth, and the shader objects of the raster pass
 	// (createGBuffers.slang vertexMain/fragmentMain, VK_EXT_shader_object like GI2).
