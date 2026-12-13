@@ -156,7 +156,12 @@ bool traceRay(RayDesc ray, inout LightInjectHitPayload payload)
                 int bsdfParamMapIndex = material.materialMapIndex.z;
                 if (bsdfParamMapIndex >= 0) {
                     float4 bsdfParam = textures[bsdfParamMapIndex].SampleLevel(texCoords, 0);
-                    material.eta = bsdfParam.xyz;
+                    // bsdfParamMap eta is authored in the legacy ext_ior/int_ior convention; the stored
+                    // material.eta is int_ior/ext_ior. Conductors store the complex IOR and stay as-is.
+                    if (material.type == MaterialType::Dielectric || material.type == MaterialType::RoughDielectric || material.type == MaterialType::RoughPlastic)
+                        material.eta = float3(1.0f) / bsdfParam.xyz;
+                    else
+                        material.eta = bsdfParam.xyz;
                     material.roughness = bsdfParam.w;
                 }
             }

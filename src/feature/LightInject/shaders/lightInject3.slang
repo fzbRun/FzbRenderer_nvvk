@@ -267,7 +267,7 @@ void conductorMaterialMain(inout CallablePayload payload) {
 }
 [shader("callable")]
 void dielectricMaterialMain(inout CallablePayload payload) {
-    float eta = payload.material.eta.x;
+    float eta = 1.0f / payload.material.eta.x;
     if (!payload.isExt) eta = 1.0f / eta;
 
     float3 incidence = sample_sphere_mean(payload.randomSeed);
@@ -343,7 +343,7 @@ void roughConductorMaterialMain(inout CallablePayload payload) {
 }
 [shader("callable")]
 void roughDielectricMaterialMain(inout CallablePayload payload) {
-    float eta = payload.material.eta.x;
+    float eta = 1.0f / payload.material.eta.x;
     if (!payload.isExt) eta = 1.0f / eta;
 
     float3 incidence = sample_sphere_mean(payload.randomSeed);

@@ -9,6 +9,7 @@ void FzbRenderer::RoughPlasticMaterial::getMaterialInfoFromSceneInfoXML(
 	if (pugi::xml_node roughnessNode = bsdfNode.child("roughness"))
 		material.roughness = std::stof(roughnessNode.attribute("value").value());
 
+	// Explicit <eta> is stored as-is: it must be the int_ior/ext_ior ratio (same as the int_ior/ext_ior path below).
 	if (pugi::xml_node etaNode = bsdfNode.child("eta"))
 		material.eta = FzbRenderer::getRGBFromString(etaNode.attribute("value").value());
 	else {
@@ -21,7 +22,7 @@ void FzbRenderer::RoughPlasticMaterial::getMaterialInfoFromSceneInfoXML(
 			if (intIor == extIor) LOGW("不允许两边折射率相同");
 			if (intIor == 0 || extIor == 0) LOGW("不允许折射率为0");
 
-			material.eta = glm::vec3(extIor / intIor);
+			material.eta = glm::vec3(intIor / extIor);
 		}
 	}
 

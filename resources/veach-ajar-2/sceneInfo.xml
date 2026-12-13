@@ -91,8 +91,8 @@
 		</bsdf>
 		<bsdf type="roughPlastic" id="Pot2BSDF_RoughPlastic">
 			<roughness value="0.05" />
-			<int_ior value="1.5" />
-			<ext_ior value="1.0" />
+			<int_ior value="1.0" />
+			<ext_ior value="1.5" />
 			<albedo value="1, 1, 1" />
 			<albedo_diffuse value="1.0, 0.48235294118, 0.48235294118" />
 		</bsdf>

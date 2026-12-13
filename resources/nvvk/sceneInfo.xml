@@ -28,7 +28,7 @@
 		</bsdf>
 		<bsdf type = "roughDielectric" id = "roughDielectric">
 			<roughness value = "0.2" />
-			<eta value = "0.66667" />
+			<eta value = "1.5" />
 		</bsdf>
 	</bsdfs>
 	<lights>

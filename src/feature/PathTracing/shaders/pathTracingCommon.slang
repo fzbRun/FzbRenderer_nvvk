@@ -141,7 +141,12 @@ void getBSDFTextureData(inout BSDFMaterial material, float2 texCoords) {
     int bsdfParamMapIndex = material.materialMapIndex.z;
     if (bsdfParamMapIndex >= 0) {
         float4 bsdfParam = textures[bsdfParamMapIndex].SampleLevel(texCoords, 0);
-        material.eta = bsdfParam.xyz;
+        // bsdfParamMap eta is authored in the legacy ext_ior/int_ior convention; the stored
+        // material.eta is int_ior/ext_ior. Conductors store the complex IOR and stay as-is.
+        if (material.type == MaterialType::Dielectric || material.type == MaterialType::RoughDielectric || material.type == MaterialType::RoughPlastic)
+            material.eta = float3(1.0f) / bsdfParam.xyz;
+        else
+            material.eta = bsdfParam.xyz;
         material.roughness = bsdfParam.w;
     }
 }
@@ -669,7 +674,7 @@ float3 getBSDF_Dielectric(float eta, float3 albedo, float3 incidence, float3 nor
         float3 refraction = normalize((-incidence * eta + normal * (eta * cosineIN - sqrt(1.0f - SnellFactor))));
         if (dot(outgoing, refraction) < 1.0f - 1e-4f) return float3(0.0f);
 
-        return (1.0f - F) / (eta * eta) / cosineON;
+        return (1.0f - F) * (eta * eta) / cosineON;
     } else {
         float3 reflection = 2.0f * cosineIN * normal - incidence;
         if (dot(outgoing, reflection) < 1.0f - 1e-4f) return float3(0.0f);
@@ -840,12 +845,12 @@ float3 getBSDF(BSDFMaterial material, float3 incidence, float3 normal, float3 ou
         bsdf = getBSDF_RoughPlastic(material.eta.x, material.albedo, material.albedo_specular, material.roughness, incidence, normal, outgoing, TBN);
     else if (material.type == MaterialType::Conductor) bsdf = getBSDF_Conductor(material.albedo, incidence, normal, outgoing);
     else if (material.type == MaterialType::Dielectric) {
-        float eta = material.eta.x;
+        float eta = 1.0f / material.eta.x;
         if (!isExt) eta = 1.0f / eta;
         bsdf = getBSDF_Dielectric(eta, material.albedo, incidence, normal, outgoing);
     }
     else if (material.type == MaterialType::RoughDielectric) {
-        float eta = material.eta.x;
+        float eta = 1.0f / material.eta.x;
         if (!isExt) eta = 1.0f / eta;
         bsdf = getBSDF_RoughDielectric(eta, material.albedo, material.roughness, incidence, normal, outgoing, TBN);
     }
@@ -1035,12 +1040,12 @@ float getPdf(BSDFMaterial material, float3 incidence, float3 normal, float3 outg
         pdf = getPdf_RoughPlastic(material.albedo, material.albedo_specular, material.roughness, incidence, normal, outgoing, TBN, material.eta.x);
     else if (material.type == MaterialType::Conductor) pdf = getPdf_Conductor(incidence, normal, outgoing);
     else if (material.type == MaterialType::Dielectric) {
-        float eta = material.eta.x;
+        float eta = 1.0f / material.eta.x;
         if (!isExt) eta = 1.0f / eta;
         pdf = getPdf_Dielectric(eta, material.albedo, incidence, normal, outgoing);
     }
     else if (material.type == MaterialType::RoughDielectric) {
-        float eta = material.eta.x;
+        float eta = 1.0f / material.eta.x;
         if (!isExt) eta = 1.0f / eta;
         pdf = getPdf_RoughDielectric(eta, material.albedo, material.roughness, incidence, normal, outgoing, TBN);
     }
@@ -1098,7 +1103,7 @@ void PopulateCallablePayload_DielectricMaterial(inout CallablePayload payload) {
     float3 F = schlickFresnel(payload.material.albedo, float3(1.0F), cosineON);
     float F_oneChanel = 0.299 * F.x + 0.587 * F.y + 0.114 * F.z;
 
-    float eta = payload.material.eta.x;
+    float eta = 1.0f / payload.material.eta.x;
     if (!payload.isExt) eta = 1.0f / eta;
 
     // total internal reflection
@@ -1210,7 +1215,7 @@ void PopulateCallablePayload_RoughDielectricMaterial(inout CallablePayload paylo
     float randomNumber2 = rand(payload.randomSeed);
     float roughness = payload.material.roughness;
 
-    float eta = payload.material.eta.x;
+    float eta = 1.0f / payload.material.eta.x;
     if (!payload.isExt) eta = 1.0f / eta;
 
     float3 outgoing_tangentSpace = mul(payload.TBN, payload.outgoing);
@@ -1259,7 +1264,7 @@ void PopulateCallablePayload_RoughDielectricMaterial(inout CallablePayload paylo
 
     if (any(payload.directionLightRadiance > 0.001f)) {
         payload.directionLightRadiance *=
-            getBSDF_RoughDielectric(payload.material.eta.x, payload.material.albedo, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
+            getBSDF_RoughDielectric(eta, payload.material.albedo, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
     }
 
     float D_costhetaNH = hvd_ggx_eval(float2(1.0f / roughness), h_tangentSpace); // h需要在切线空间中

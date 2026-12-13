@@ -1,7 +1,7 @@
 <rendererInfo>
 	<name value = "VRPGExp" />
 	<resolution width = "1280" height = "720" />
-	<sceneXML path = "staircase_change" />
+	<sceneXML path = "veach-ajar-2" />
 
 	<renderer type = "VRPG">
 		<maxDepth value = "4" />

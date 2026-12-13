@@ -113,11 +113,13 @@ gltf��material���ý���-�ֲڶ�ģ�ͣ���˺���֪�
 */
 shaderio::BSDFMaterial loadGltfMaterial(const tinygltf::Material& gltfMaterial) {
 	glm::vec3 albedo = glm::make_vec3(gltfMaterial.pbrMetallicRoughness.baseColorFactor.data());
+	const bool isOpaque = gltfMaterial.alphaMode == "OPAQUE";
 	return {
-		.type = gltfMaterial.alphaMode == "OPAQUE" ? shaderio::MaterialType::Conductor : shaderio::MaterialType::Dielectric,
+		.type = isOpaque ? shaderio::MaterialType::Conductor : shaderio::MaterialType::Dielectric,
 		.albedo = albedo,
 		.emissive = glm::make_vec3(gltfMaterial.emissiveFactor.data()),
-		.eta = (glm::vec3(1.0f) + albedo) / (glm::vec3(1.0f) - albedo),
+		// Dielectric eta is int_ior/ext_ior. This loader has no explicit IOR, so use the glTF default (1.5).
+		.eta = isOpaque ? (glm::vec3(1.0f) + albedo) / (glm::vec3(1.0f) - albedo) : glm::vec3(1.5f),
 		.roughness = float(gltfMaterial.pbrMetallicRoughness.roughnessFactor),
 	};
 }
@@ -290,7 +292,7 @@ shaderio::BSDFMaterial loadMtlMaterial(aiMaterial* mtlMaterial) {
 
 	float eta = 1.5f;
 	mtlMaterial->Get(AI_MATKEY_REFRACTI, eta);
-	material.eta = glm::vec3(1.0f / eta);
+	material.eta = glm::vec3(eta);
 
 	return material;
 }
