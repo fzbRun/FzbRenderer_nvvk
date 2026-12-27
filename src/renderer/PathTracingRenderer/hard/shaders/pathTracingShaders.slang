@@ -47,7 +47,7 @@ void raygenMain()
         payload.isExt = true;
 
         // Iterative reflection loop
-        while (payload.bounceDepth < pushConst.maxDepth && (payload.bsdf_cosine.x + payload.bsdf_cosine.y + payload.bsdf_cosine.z > 0.0001f))
+        while (payload.bounceDepth < pushConst.maxDepth && (payload.bsdf_cosine.x + payload.bsdf_cosine.y + payload.bsdf_cosine.z > 0.0f))
         {
             #ifdef PathTracingMotionBlur
             TraceMotionRay(topLevelAS, rayFlags, 0xff, 0, 0, 0, ray, pushConst.time, payload);
@@ -115,9 +115,9 @@ void rayMissMain(inout HitPayload payload)
     if (sceneInfo.useSky == 1)
     {
         float3 skyColor = evalSimpleSky(sceneInfo.skySimpleParam, WorldRayDirection());
-        payload.radiance += skyColor * payload.bsdf_cosine / payload.pdf;
+        payload.radiance = skyColor * payload.bsdf_cosine / payload.pdf;
     }
-    else payload.radiance += sceneInfo.backgroundColor * payload.bsdf_cosine / payload.pdf;
+    else payload.radiance = sceneInfo.backgroundColor * payload.bsdf_cosine / payload.pdf;
 
     payload.bounceDepth = MISS_DEPTH; // Stop
 }

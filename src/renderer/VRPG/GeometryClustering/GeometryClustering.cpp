@@ -47,6 +47,8 @@ GeometryClustering_VRPG::GeometryClustering_VRPG(pugi::xml_node& featureNode) {
 	if (pugi::xml_node node = featureNode.child("clusteringFarMaxAngleDeg"))
 		VRPGRenderer::setting.clusteringFarMaxAngleDeg = std::stof(node.attribute("value").value());
 	else VRPGRenderer::setting.clusteringFarMaxAngleDeg = 30.0f;
+	std::fprintf(stderr, "VRPG GeometryClustering settings: clusteringAdaptive=%d clusteringThreshold=%.6f\n",
+		VRPGRenderer::setting.clusteringAdaptive ? 1 : 0, VRPGRenderer::setting.clusteringThreshold);
 }
 
 void GeometryClustering_VRPG::init() {
@@ -295,25 +297,43 @@ void GeometryClustering_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 	// The merge threshold depends on the distance to the camera, so a moving camera invalidates
 	// the clustering. LightInjection reads the geometry cluster data at lightOctreeDepth, which
 	// means the light chain has to be rebuilt together with the clustering.
-	if (VRPGRenderer::setting.clusteringAdaptive) {
-		const float rebuildEpsilon = VRPGRenderer::setting.clusteringRebuildEpsilonRatio * sceneDiagonal;
-		if (!hasLastClusterCameraPosition || glm::length(cameraPosition - lastClusterCameraPosition) > rebuildEpsilon) {
-			VRPGRenderer::setting.clusteringChange = true;
-			VRPGRenderer::setting.lightChange = true;
-		}
+	// E1 (2.4): clusteringPerFrame forces the clustering (and therefore the light chain) every
+	// frame while the geometry injection stays cached. Independent of the adaptive threshold.
+	const float rebuildEpsilon = VRPGRenderer::setting.clusteringRebuildEpsilonRatio * sceneDiagonal;
+	const bool cameraMoved = !hasLastClusterCameraPosition
+		|| glm::length(cameraPosition - lastClusterCameraPosition) > rebuildEpsilon;
+	if (VRPGRenderer::setting.clusteringPerFrame
+		|| (VRPGRenderer::setting.clusteringAdaptive && cameraMoved)) {
+		VRPGRenderer::setting.clusteringChange = true;
+		VRPGRenderer::setting.lightChange = true;
 	}
 
 #ifndef NDEBUG
 	// Cluster count feedback for the adaptive strictness ramp: the count was copied to a host
 	// visible buffer at the end of the last clustering rebuild.
+	const bool noAdaptiveRamp = [] {
+		const char* e = std::getenv("VRPG_NO_ADAPTIVE_RAMP");
+		return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+	}();
+	const bool logClusterCount = [] {
+		const char* e = std::getenv("VRPG_CLUSTER_COUNT_LOG");
+		return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+	}();
+
 	if (clusterCountReadbackPending && clusterCountReadbackBuffer.mapping != nullptr) {
 		clusterCountReadbackPending = false;
 		Application::allocator.autoInvalidateBuffer(clusterCountReadbackBuffer);
 		const uint32_t clusterCount = *reinterpret_cast<const uint32_t*>(clusterCountReadbackBuffer.mapping);
 		const uint32_t clusterCap = ClusterMaxCount_VRPG;
+		if (logClusterCount) {
+			std::fprintf(stderr, "VRPG CLUSTER COUNT: frame=%d count=%u\n", Application::frameIndex, clusterCount);
+			std::fflush(stderr);
+		}
 
 		bool rampNeedsRebuild = false;
-		if (clusterCount == 0) {
+		if (noAdaptiveRamp) {
+			adaptiveStrictnessScale = VRPGRenderer::setting.clusteringAdaptive ? 1.0f : 0.0f;
+		} else if (clusterCount == 0) {
 			LOGW("VRPG GeometryClustering: ClusterCount is 0, the cluster budget (%u) was exceeded. Disabling adaptive strictness.\n", clusterCap);
 			adaptiveStrictnessScale = 0.0f;
 			rampNeedsRebuild = true;

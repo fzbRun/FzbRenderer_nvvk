@@ -13,6 +13,10 @@
 #include "RIS/RIS.h"
 #include "PathGuiding/PathGuiding.h"
 
+#include <array>
+#include <chrono>
+#include <vector>
+
 #ifndef FZBRENDERER_VRPG_2_H
 #define FZBRENDERER_VRPG_2_H
 
@@ -27,6 +31,10 @@ struct VRPGSetting {
 
 	bool staticScene = true;
 	bool rebuildPerFrame = false;
+	// E1 (§2.4): rebuild the geometry clustering (and therefore the light chain) every frame while
+	// keeping the geometry injection cached. Default false = unchanged behaviour. Enabled with
+	// VRPG_CLUSTERING_PER_FRAME=1.
+	bool clusteringPerFrame = false;
 	// RIS tables only depend on geometry/light/camera-independent data, so a static scene can
 	// reuse them. risRandomRotateMatrix is the frozen bin rotation shared by RIS and PathGuiding.
 	bool risChange = true;
@@ -119,6 +127,32 @@ public:
 	static VRPGSetting setting;
 	static VRPGSource source;
 private:
+	// Unified snapshot (E0): env > xml <saveFrame> > off; the PNG is written next to the exe.
+	int xmlSaveFrame = -1;
+	int resolvedSaveFrame = -1;
+	int resolvedSaveFrame2 = -1;   // legacy VRPG_SAVE_FRAME2 (environment only)
+
+	// ---- E0 GPU stage timing: one query pool, kStageTimingSlots boundaries per frame ----
+	// 0 frame start (after updateDataPerFrame), 1 geo injection, 2 geo clustering,
+	// 3 light injection, 4 light clustering, 5 RIS, 6 pathGuiding, 7 tonemap.
+	static constexpr int kStageTimingSlots   = 8;
+	static constexpr int kStageTimingWarmup  = 8;
+	static constexpr int kStageTimingSamples = 310;
+	VkQueryPool stageQueryPool = VK_NULL_HANDLE;
+	bool        stageTimingEnabled = false;
+	bool        stageTimingActive = false;
+	bool        stageTimingDone = false;
+	bool        stageTimingCpuFallback = false;
+	double      stageTimestampPeriodNs = 0.0;
+	uint32_t    stageTimestampValidBits = 0;
+	int         stageTimingRecordFrames = 0;   // warmup + samples (+1 when the snapshot frame is inside)
+	int         stageTimingCollectFrame = -1;  // frameIndex at which the pool is read back
+	std::vector<uint64_t> stageTimingTicks;
+	std::vector<double>   stageFrameCpuMs;
+	void initStageTiming();
+	void stageTimingStamp(VkCommandBuffer cmd, int slot);
+	void collectStageTiming();
+
 	std::shared_ptr<GeometryInjection_VRPG> geometryInjection;
 	std::shared_ptr<GeometryClustering_VRPG> geometryClustering;
 	std::shared_ptr<LightInjection_VRPG> lightInjection;

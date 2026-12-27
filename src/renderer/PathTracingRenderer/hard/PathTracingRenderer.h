@@ -11,6 +11,10 @@
 #include "common/Application/Application.h"
 #include "AccelerationStructure.h"
 #include <feature/PathTracing/PathTracing.h>
+#include <feature/FLIP/FLIP.h>
+#include <feature/MSE/MSE.h>
+
+#include <memory>
 
 #ifndef FZB_PATH_TRACING_RENDERER_H
 #define FZB_PATH_TRACING_RENDERER_H
@@ -34,10 +38,27 @@ public:
 	void compileAndCreateShaders() override;
 	void updateDataPerFrame(VkCommandBuffer cmd) override;
 
+	// --- E1: optional in-engine FLIP evaluation of the current frame's tonemapped output -------
+	// Enabled by <perRendererEnv> (e.g. "VRPG_FLIP_EVAL") or FZB_FLIP_EVAL. The reference PNG is
+	// FZB_FLIP_REFERENCE; FZB_FLIP_TEST_IMAGE overrides the test image (validation path).
+	void initFlipEval(const char* perRendererEnv);
+	void cleanFlipEval();
+	void evaluateFlipCurrentFrame(VkCommandBuffer cmd, VkImage tonemapped, const VkDescriptorImageInfo& descriptor);
+	void pollFlipStats();
+	bool flipEvalRequested() const { return flipEvalRequestedFlag; }
+
+	// --- Host-side per-frame MSE against FZB_MSE_REFERENCE; FZB_MSE_EVERY default 1 ---------------
+	void initMseEval(const char* perRendererEnv);
+	void cleanMseEval();
+	void evaluateMseCurrentFrame(VkCommandBuffer cmd, VkImage tonemapped);
+	void pollMseStats();
+	bool mseEvalRequested() const { return mseEvalRequestedFlag; }
+
 	virtual void createRayTracingDescriptorLayout();
 	virtual void createRayTracingDescriptor();
 	virtual void createRayTracingPipeline();
 	void rayTraceScene(VkCommandBuffer cmd);
+	void createPTComputePipeline();
 
 	void resetFrame() { Application::frameIndex = 0; };
 
@@ -55,6 +76,8 @@ public:
 	PathTracingContext ptContext;
 
 	VkPipeline rtPipeline{};
+	VkPipeline ptComputePipeline{}; // optional PT NEE-off CS/RayQuery path (PT_CS_RAYQUERY=1)
+	bool useCsRayQuery = true;
 
 	std::vector<VkAccelerationStructureInstanceKHR> staticTlasInstances;
 
@@ -66,6 +89,12 @@ private:
 
 	bool useNEE = true;
 	bool useRCV = false;
+
+	std::unique_ptr<FzbRenderer::FLIP> flipEval;
+	bool                               flipEvalRequestedFlag = false;
+
+	std::unique_ptr<FzbRenderer::MSE> mseEval;
+	bool                              mseEvalRequestedFlag = false;
 };
 
 }

@@ -4,6 +4,7 @@
 #include <common/Shader/Shader.h>
 #include <nvvk/compute_pipeline.hpp>
 #include <nvvk/default_structs.hpp>
+#include <nvvk/barriers.hpp>
 #include <nvgui/property_editor.hpp>
 
 #include <glm/glm.hpp>
@@ -11,13 +12,31 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 using namespace FzbRenderer;
 
 namespace {
 
 constexpr float FLIP_PI = 3.14159265358979323846f;
+
+// The sRGB->linear conversion is done by flipPreprocess.slang when referenceIsSRGB/testIsSRGB is
+// set. If the input texture is uploaded with a *_SRGB format, the hardware decodes it again on
+// read, i.e. sRGB is decoded twice. Calibration against the official tool (E0) showed the effect:
+// mean FLIP 0.1287 instead of 0.1597. Only warn (do not change behaviour) so existing callers that
+// really do want a double decode keep working.
+void warnIfSRGBFormatIsDoubleDecoded(const nvvk::Image& reference, const nvvk::Image& test, bool referenceIsSRGB, bool testIsSRGB)
+{
+	const auto isSRGBFormat = [](VkFormat format) {
+		return format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB;
+	};
+	if ((referenceIsSRGB && isSRGBFormat(reference.format)) || (testIsSRGB && isSRGBFormat(test.format)))
+		LOGW("FLIP: input image uses a *_SRGB format while referenceIsSRGB/testIsSRGB is set; "
+		     "sRGB would be decoded twice. Upload the image as UNORM and let the preprocess shader convert.\n");
+}
 
 // FLIP 论文中的 CSF 高斯参数：Yy / Cx 各一个高斯，Cz 为两个高斯之和
 constexpr float CSF_B_Y = 0.0047f;
@@ -133,10 +152,26 @@ void normalizeDerivativeKernel(float* kernel, int radius) {
 	}
 }
 
+// 8-bit grayscale writer for the per-frame error map (FZB_FLIP_ERROR_MAP). PGM keeps the feature
+// free of an image-writer dependency; the experiment harness converts it to PNG.
+void writeErrorPgm(const std::string& path, uint32_t width, uint32_t height, const std::vector<float>& values)
+{
+	FILE* file = std::fopen(path.c_str(), "wb");
+	if (file == nullptr)
+		return;
+	std::fprintf(file, "P5\n%u %u\n255\n", width, height);
+	for (float value : values)
+	{
+		const unsigned char c = (unsigned char)std::lround(std::clamp(double(value), 0.0, 1.0) * 255.0);
+		std::fputc(c, file);
+	}
+	std::fclose(file);
+}
+
 }
 
 FLIP::FLIP()
-	: referenceImageFile("FLIPReference") {
+	: referenceImageFile("FLIPReference"), testImageFile("FLIPTest") {
 }
 
 void FLIP::init(FLIPCreateInfo createInfo) {
@@ -146,10 +181,30 @@ void FLIP::init(FLIPCreateInfo createInfo) {
 	// 由宿主 Renderer 的 init() 统一提交（和 TAA/SVGF 的纹理一致）。
 	if (!setting.referenceImagePath.empty() && setting.referenceImage.image == VK_NULL_HANDLE) {
 		std::filesystem::path path = setting.referenceImagePath;
-		if (referenceImageFile.init(path) == VK_SUCCESS)
+		// UNORM upload: flipPreprocess.slang applies sRGB->linear when referenceIsSRGB is set, so a
+		// *_SRGB texture here would decode twice (see the note on FLIPCreateInfo::referenceIsSRGB).
+		if (referenceImageFile.init(path, nullptr, false) == VK_SUCCESS)
 			setting.referenceImage = referenceImageFile.image;
 		else
 			LOGW("FLIP: failed to load reference image: %s\n", path.string().c_str());
+	}
+
+	// Validation override: use a fixed PNG as the test image every frame (same treatment as the
+	// reference: UNORM upload, shader does the sRGB->linear conversion).
+	testImageOverride = false;
+	if (!setting.testImagePath.empty()) {
+		std::filesystem::path path = setting.testImagePath;
+		if (testImageFile.init(path, nullptr, false) == VK_SUCCESS) {
+			setting.testImage = testImageFile.image;
+			testImageOverride = true;
+			std::fprintf(stderr,
+				"FLIP: WARNING test-image override active - NOT for measurements (FZB_FLIP_TEST_IMAGE=%s)\n",
+				path.string().c_str());
+			std::fflush(stderr);
+		}
+		else {
+			LOGW("FLIP: failed to load test image override: %s\n", path.string().c_str());
+		}
 	}
 
 	resolution = { 1, 1 };
@@ -168,6 +223,8 @@ void FLIP::init(FLIPCreateInfo createInfo) {
 	inputsValid = setting.referenceImage.image != VK_NULL_HANDLE && setting.testImage.image != VK_NULL_HANDLE;
 	if (!inputsValid)
 		LOGW("FLIP: reference/test image is not set, call setInputImages() before render().\n");
+	else
+		warnIfSRGBFormatIsDoubleDecoded(setting.referenceImage, setting.testImage, setting.referenceIsSRGB, setting.testIsSRGB);
 
 	Feature::createGBuffer(false, false, (uint32_t)GBuffers_FLIP::bufferCount, resolution);
 
@@ -202,6 +259,14 @@ void FLIP::clean() {
 
 	if (referenceImageFile.image.image != VK_NULL_HANDLE)
 		referenceImageFile.clean();
+	if (testImageFile.image.image != VK_NULL_HANDLE)
+		testImageFile.clean();
+
+	if (statsReadbackBuffer.buffer != VK_NULL_HANDLE) {
+		Application::allocator.destroyBuffer(statsReadbackBuffer);
+		statsReadbackBuffer = {};
+		statsReadbackSize = 0;
+	}
 
 	Feature::clean();
 }
@@ -260,6 +325,8 @@ void FLIP::setInputImages(nvvk::Image referenceImage, nvvk::Image testImage) {
 		warnedNoInputs = false;
 		return;
 	}
+
+	warnIfSRGBFormatIsDoubleDecoded(setting.referenceImage, setting.testImage, setting.referenceIsSRGB, setting.testIsSRGB);
 
 	if (setting.referenceImage.extent.width != setting.testImage.extent.width ||
 		setting.referenceImage.extent.height != setting.testImage.extent.height) {
@@ -593,4 +660,77 @@ void FLIP::updatePushConstant() {
 	pushConstant.qF = Q_F;
 	pushConstant.referenceIsSRGB = setting.referenceIsSRGB ? 1 : 0;
 	pushConstant.testIsSRGB = setting.testIsSRGB ? 1 : 0;
+}
+
+void FLIP::evaluateFrame(VkCommandBuffer cmd, nvvk::Image currentTonemapped) {
+	if (!testImageOverride) {
+		if (currentTonemapped.image == VK_NULL_HANDLE)
+			return;
+		// Bind the *current* frame's tonemapped image (the host must call this after the tonemapper).
+		setInputImages(setting.referenceImage, currentTonemapped);
+	}
+	evaluate(cmd);
+	statsPending = true;
+	statsPendingFrame = Application::frameIndex;
+}
+
+void FLIP::pollStats() {
+	if (!statsPending)
+		return;
+	statsPending = false;
+
+	VkDevice device = Application::app->getDevice();
+	vkDeviceWaitIdle(device);
+
+	const uint32_t width = resolution.width;
+	const uint32_t height = resolution.height;
+	if (width == 0 || height == 0)
+		return;
+	const VkDeviceSize byteSize = VkDeviceSize(width) * VkDeviceSize(height) * 16ull;
+	if (statsReadbackBuffer.buffer == VK_NULL_HANDLE || statsReadbackSize != byteSize) {
+		if (statsReadbackBuffer.buffer != VK_NULL_HANDLE)
+			Application::allocator.destroyBuffer(statsReadbackBuffer);
+		VkBufferCreateInfo bufferInfo{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+			.size = byteSize, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+		VmaAllocationCreateInfo allocInfo{ .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+			.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST };
+		if (Application::allocator.createBuffer(statsReadbackBuffer, bufferInfo, allocInfo) != VK_SUCCESS)
+			return;
+		statsReadbackSize = byteSize;
+	}
+
+	const VkImage image = getResultImage().image;
+	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
+	{
+		VkImageMemoryBarrier2 barrier = nvvk::makeImageMemoryBarrier(
+			{ .image = image, .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			  .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } });
+		const VkDependencyInfo dep{ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier };
+		vkCmdPipelineBarrier2(cmd, &dep);
+	}
+	VkBufferImageCopy region{ .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0,
+		.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageOffset = { 0, 0, 0 },
+		.imageExtent = { width, height, 1 } };
+	vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, statsReadbackBuffer.buffer, 1, &region);
+	{
+		VkImageMemoryBarrier2 barrier = nvvk::makeImageMemoryBarrier(
+			{ .image = image, .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+			  .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } });
+		const VkDependencyInfo dep{ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier };
+		vkCmdPipelineBarrier2(cmd, &dep);
+	}
+	Application::app->submitAndWaitTempCmdBuffer(cmd);
+
+	const float* pixels = reinterpret_cast<const float*>(statsReadbackBuffer.mapping);
+	std::vector<float> values(size_t(width) * size_t(height));
+	for (size_t i = 0; i < values.size(); ++i)
+		values[i] = pixels[i * 4 + 0];
+
+	const FLIPStats stats = flipComputePooling(values, 100);
+	std::fprintf(stderr, "FLIP: frame=%d wmedian=%.9f mean=%.9f q25=%.9f q75=%.9f min=%.9f max=%.9f\n",
+		statsPendingFrame, stats.wmedian, stats.mean, stats.q25, stats.q75, stats.minValue, stats.maxValue);
+	std::fflush(stderr);
+
+	if (const char* mapPath = std::getenv("FZB_FLIP_ERROR_MAP"); mapPath != nullptr && mapPath[0] != '\0')
+		writeErrorPgm(mapPath, width, height, values);
 }

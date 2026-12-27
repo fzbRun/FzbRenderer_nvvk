@@ -68,8 +68,8 @@ float3 getDirectionLight2(VRPGGuideHit hit, float3 outgoing, bool isExt, SceneIn
             const uint rayFlags = 0;
             RayDesc tempRay;
             tempRay.Direction = normalize(sampleDir);
-            tempRay.Origin = hit.hitPos + 0.00001f * tempRay.Direction;
-            tempRay.TMin = 0.001f;
+            tempRay.Origin = hit.hitPos + hit.hitNormal * 0.0001f;
+            tempRay.TMin = 0.0001f;
             tempRay.TMax = INFINITE;
             HitTestPayload tempPayload;
             tempPayload.distance = MISS_DISTANCE;
@@ -204,7 +204,7 @@ bool traceRay(RayDesc ray, inout HitPayload_VRPG payload)
         const float3 geoNormal = normalize(cross(edge1, edge2));
         payload.hitNormal = normalize(mul(geoNormal, transpose(worldToObject)).xyz);
         float cosineON = dot(payload.hitNormal, -ray.Direction);
-        payload.isExt = cosineON > 0.0f;
+        // payload.isExt = cosineON > 0.0f; // medium state: preserved across hits (do not use front-facing as isExt)
         if (cosineON <= 0.0f) payload.hitNormal = -payload.hitNormal;
         if (payload.material.type != MaterialType::Dielectric && payload.material.type != MaterialType::RoughDielectric)
             payload.material.emissive *= cosineON > 0.0f ? 1.0f : 0.0f;

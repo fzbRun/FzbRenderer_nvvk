@@ -2,6 +2,7 @@
 #include "renderer/VRPG/VRPGShaderio.h"
 #include "renderer/VRPG/RIS/RISShaderio.h"
 #include "feature/PathTracing/shaders/pathTracingCommon.slang"
+#include "renderer/VRPG/shaders/VRPGCommon.slang"
 
 [[vk::push_constant]] ConstantBuffer<RISPushConstant_VRPG> pushConst;
 [[vk::binding(RISBindingPoints_VRPG::eClusterData_Octree)]] RWStructuredBuffer<ClusterData_Octree_VRPG, ScalarDataLayout> ClusterData_Octree[];
@@ -146,7 +147,7 @@ bool traceRay(RayDesc ray, float3 nodeNormal, AABB nodeAabb)
         // shading orientation, not a post-hit rejection flip.
         if (dot(hitNormal, ray.Direction) > 0.0f) hitNormal = -hitNormal;
 
-        if (dot(nodeNormal, GetPrincipalAxis(hitNormal)) != 1.0f || !checkPointInAABB2(hitPos, nodeAabb) || dot(hitNormal, -ray.Direction) <= 0.0f) return false;
+        if (dot(nodeNormal, GetPrincipalAxis(hitNormal)) != 1.0f || !checkPointInAABBVrpg(hitPos, nodeAabb) || dot(hitNormal, -ray.Direction) <= 0.0f) return false;
     }
     else return false;
 
@@ -206,7 +207,7 @@ bool traceRay2(RayDesc ray, float3 nodeNormal, AABB nodeAabb, inout HitInfo hitI
 
         hitInfo.hitNormal = hitNormal;
         hitInfo.hitPos = hitPos;
-        if (dot(nodeNormal, GetPrincipalAxis(hitNormal)) != 1.0f || !checkPointInAABB2(hitPos, nodeAabb) || dot(hitNormal, -ray.Direction) <= 0.0f) return false;
+        if (dot(nodeNormal, GetPrincipalAxis(hitNormal)) != 1.0f || !checkPointInAABBVrpg(hitPos, nodeAabb) || dot(hitNormal, -ray.Direction) <= 0.0f) return false;
     }
     else return false;
 
@@ -941,7 +942,7 @@ void computeMain_getCandidateNodes_4(uint threadIndex: SV_DispatchThreadID, uint
     //if (clusterPairInfo.clusterIndex == 149 && pushConst.frameIndex == 0) {
     //    float hitType = hitTestAble ? (hit ? 1.0f : 0.0f) : -1.0f;
     //    //if (hitType == 0.0f) {
-    //    //    // dot(nodeNormal, GetPrincipalAxis(hitNormal)) != 1.0f || !checkPointInAABB2(hitPos, nodeAabb) || dot(hitNormal, -ray.Direction) <= 0.0f
+    //    //    // dot(nodeNormal, GetPrincipalAxis(hitNormal)) != 1.0f || !checkPointInAABBVrpg(hitPos, nodeAabb) || dot(hitNormal, -ray.Direction) <= 0.0f
     //    //    hitType = dot(nodeNormal, GetPrincipalAxis(hitNormal)) != 1.0f ? -2.0f : 0.0f;
     //    //}
     //

@@ -7,13 +7,24 @@
 #include <nvgui/property_editor.hpp>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <algorithm>
 
 using namespace FzbRenderer;
 
 PathGuiding_VRPG::PathGuiding_VRPG(pugi::xml_node& featureNode) {
 	if (pugi::xml_node jitterNode = featureNode.child("jitterRadiusScale"))
-		VRPGRenderer::setting.jitterRadiusScale = std::stoi(jitterNode.attribute("value").value());
+		VRPGRenderer::setting.jitterRadiusScale = std::stof(jitterNode.attribute("value").value());
+	if (pugi::xml_node temporalNode = featureNode.child("temporalBinRotation"))
+		VRPGRenderer::setting.temporalBinRotation = temporalNode.attribute("value").as_bool();
+	// E9 six-scene diagnostics: allow the two PathGuiding settings to be overridden explicitly.
+	if (const char* envJitter = std::getenv("VRPG_JITTER_RADIUS_SCALE"); envJitter != nullptr && envJitter[0] != '\0')
+		VRPGRenderer::setting.jitterRadiusScale = std::stof(envJitter);
+	if (const char* envTemporal = std::getenv("VRPG_TEMPORAL_BIN_ROTATION"); envTemporal != nullptr && envTemporal[0] != '\0')
+		VRPGRenderer::setting.temporalBinRotation = (envTemporal[0] == '1' || envTemporal[0] == 't' || envTemporal[0] == 'T' || std::atoi(envTemporal) != 0);
+	std::fprintf(stderr, "VRPG PathGuiding settings: jitterRadiusScale=%.6f temporalBinRotation=%d rotateOutgoing=%d\n",
+		VRPGRenderer::setting.jitterRadiusScale, VRPGRenderer::setting.temporalBinRotation ? 1 : 0,
+		VRPGRenderer::setting.rotateOutgoing ? 1 : 0);
 }
 
 void PathGuiding_VRPG::init(PathGuidingCreateInfo_VRPG createInfo) {

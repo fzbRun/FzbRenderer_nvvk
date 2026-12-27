@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "feature/PathTracing/shaders/pathTracingCommon.slang"
 #include "renderer/VRPG/PathGuiding/PathGuidingShaderio.h"
 #include "renderer/VRPG/RIS/RISShaderio.h"
@@ -252,7 +252,7 @@ bool getNodeAABB_E_VRPG(inout VRSampleData sampleData, inout HitPayload_VRPG pay
                 nodeIndex_G = gridNode;
                 hitIndivisible = true;
             } else {
-                return false; // no cluster data at this voxel, same as the traversal result
+                return false; // no cluster data at this voxel
             }
         }
     }
@@ -377,7 +377,7 @@ bool getNodeAABB_E_VRPG(inout VRSampleData sampleData, inout HitPayload_VRPG pay
 }
 
 float getPgPdf_SPReuse(float wSum, float3 bsdfSamplePos, float3 bsdfSampleNormal, float3 hitPos, float3 sampleDir, float3 bsdf_cosine, uint2 threadIndex) {
-    uint nodeIndex_E = getNodeIndex_E(hitPos, bsdfSampleNormal);
+    uint nodeIndex_E = getNodeIndex_E(bsdfSamplePos, bsdfSampleNormal);
     LightNodeData_Octree_VRPG nodeData_E = LightNodeData_Octree[pushConst.lightMaxOctreeLayer][nodeIndex_E];
     float cosine_Light = max(dot(bsdfSampleNormal, -sampleDir), 0.0f);
     float d = distance(bsdfSamplePos, hitPos);
@@ -426,9 +426,11 @@ float getPgPdf(float wSum, int label_G, int outgoingIndex, float3 bsdfSamplePos,
     int gCount = int(GlobalInfoBuffer[0].ClusterCount);
     if (label_G < 0 || label_G >= gCount || outgoingIndex < 0 || outgoingIndex >= OUTGOING_COUNT_VRPG) return 0.0f;
 
-    const uint nodeIndex_E = uint(getNodeIndex_E(hitPos, bsdfSampleNormal));
+    const uint nodeIndex_E = uint(getNodeIndex_E(bsdfSamplePos, bsdfSampleNormal));
 
-    float ESum = 0.0f; float wi_ori = 0.0f;
+    float ESum = 0.0f; int oriNodeIndex_E = -1;
+    //float wi_ori = 0.0f;
+    float p_hat = 0.0f;
     // The RIS sort pass keeps the candidate ranges sorted by leafStart, so the candidate that
     // contains nodeIndex_E is found in log2(Candidate_Samples_Count) steps.
 #if VRPG_Candidate_Samples_SampleMode == 1
@@ -445,9 +447,11 @@ float getPgPdf(float wSum, int label_G, int outgoingIndex, float3 bsdfSamplePos,
         if (found >= 0) {
             SortedCandidateRange_VRPG rangeEntry = SortedCandidateRangeBuffer[label_G * Candidate_Samples_Count + found];
             if (rangeEntry.originalCandidateIndex >= 0 && int(nodeIndex_E) < rangeEntry.leafEnd) {
+                oriNodeIndex_E = rangeEntry.originalCandidateIndex;
                 ESum = rangeEntry.ESum;
                 int candidateIndex = outgoingIndex * gCount * Candidate_Samples_Count + label_G * Candidate_Samples_Count + rangeEntry.originalCandidateIndex;
-                wi_ori = candidateSampleDataBuffer[candidateIndex].w;
+                // wi_ori = candidateSampleDataBuffer[candidateIndex].w;
+                p_hat = candidateSampleDataBuffer[candidateIndex].p_hat;
             }
         }
     }
@@ -457,15 +461,25 @@ float getPgPdf(float wSum, int label_G, int outgoingIndex, float3 bsdfSamplePos,
         CandidateSubTreeInfo_VRPG subTreeInfo = candidateSubTreeDataBuffer[subTreeIndex];
         if (subTreeInfo.subTreeNodeIndex_layer == -1) break;
         if (nodeIndex_E >= subTreeInfo.leafStart && nodeIndex_E < subTreeInfo.leafEnd) {
+            oriNodeIndex_E = i;
             ESum = subTreeInfo.ESum;
             int candidateIndex = outgoingIndex * gCount * Candidate_Samples_Count + label_G * Candidate_Samples_Count + i;
-            wi_ori = candidateSampleDataBuffer[candidateIndex].w;
+            //wi_ori = candidateSampleDataBuffer[candidateIndex].w;
+            p_hat = candidateSampleDataBuffer[candidateIndex].p_hat;
             break;
         }
     }
 #endif
     if (ESum == 0.0f) return 0.0f;
+    if (oriNodeIndex_E < 0) return 0.0f;
+    if (!checkPointInAABBVrpg(bsdfSamplePos,
+                          candidateLeafNodeDataBuffer[label_G * Candidate_Samples_Count + oriNodeIndex_E].aabb))
+        return 0.0f;
+    // float pdf = wi_ori / max(wSum, 1e-3f);
+    float pdf = p_hat / wSum;
+    LightNodeData_Octree_VRPG nodeData_E = LightNodeData_Octree[pushConst.lightMaxOctreeLayer][nodeIndex_E];
 
+    /*
     LightNodeData_Octree_VRPG nodeData_E = LightNodeData_Octree[pushConst.lightMaxOctreeLayer][nodeIndex_E];
     float p = dot(nodeData_E.radiance, 1.0f) / ESum;
     if (p == 0.0f) return 0.0f;
@@ -479,6 +493,7 @@ float getPgPdf(float wSum, int label_G, int outgoingIndex, float3 bsdfSamplePos,
     wSum = wSum + wi - wi_ori;
     float pdf = p_hat / max(wSum, 1e-3f);
     if (pdf == 0.0f) return 0.0f;
+    */
 
     // getPdf from Sphere sample
     {

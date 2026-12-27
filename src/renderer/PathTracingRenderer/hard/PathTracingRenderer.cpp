@@ -1,4 +1,4 @@
-ï»¿#include "PathTracingRenderer.h"
+#include "PathTracingRenderer.h"
 #include <common/Application/Application.h>
 #include <nvvk/formats.hpp>
 #include "common/Shader/nvvk/shaderio.h"
@@ -6,9 +6,13 @@
 #include <nvvk/default_structs.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <common/Shader/Shader.h>
+#include <common/utils.hpp>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
+#include <memory>
 #include <fstream>
 #include <nvutils/file_operations.hpp>
 #include <nvvk/helpers.hpp>
@@ -25,48 +29,49 @@ FzbRenderer::PathTracingRenderer::PathTracingRenderer(pugi::xml_node& rendererNo
 	if (pugi::xml_node useRCVNode = rendererNode.child("useRCV"))
 		useRCV = std::string(useRCVNode.attribute("value").value()) == "true";
 
+	// E1: accumulation count. maxFrames = 1 -> per-frame independent output (no accumulation).
+	// rendererInfo.xml <maxFrames value="N"/> or FZB_MAX_FRAMES overrides the default.
+	if (pugi::xml_node maxFramesNode = rendererNode.child("maxFrames"))
+		maxFrames = std::clamp(maxFramesNode.attribute("value").as_int(maxFrames), 1, MAX_FRAME);
+	if (const char* maxFramesEnv = std::getenv("FZB_MAX_FRAMES"); maxFramesEnv != nullptr && maxFramesEnv[0] != 0)
+		maxFrames = std::clamp(std::atoi(maxFramesEnv), 1, MAX_FRAME);
+
 	// Debug / automation hook: <saveFrame> plus the PT_SAVE_FRAME override.  Inactive as long as
 	// saveFrame stays -1, so every renderer sharing this class pays nothing for it.
 	// as_int(-1) keeps a missing / non numeric value from throwing out of the constructor (a
 	// std::stoi here would terminate the process on <saveFrame/> without a value).
 	if (pugi::xml_node saveFrameNode = rendererNode.child("saveFrame"))
 		saveFrame = std::clamp(saveFrameNode.attribute("value").as_int(-1), -1, MAX_FRAME);
-	// Empty values are ignored so that exporting a variable as "" cannot change a setting.
-	auto readEnvInt = [](const char* name, int& value, int minimum, int maximum) {
-		const char* text = std::getenv(name);
-		if (text == nullptr || text[0] == '\0')
-			return;
-		value = std::clamp(std::atoi(text), minimum, maximum);
-	};
-	readEnvInt("PT_SAVE_FRAME", saveFrame, -1, MAX_FRAME);
+	// Unified save-frame resolution (E0): env (PT_SAVE_FRAME / FZB_SAVE_FRAME) > xml <saveFrame> > off.
+	saveFrame = FzbRenderer::resolveSaveFrame(saveFrame, "PT_SAVE_FRAME");
 	// PT_SAVE_LINEAR (dump only): any non empty value other than "0" switches the linear HDR text
 	// dump on.  Same "empty is ignored" rule so exporting the variable as "" cannot change a run.
 	if (const char* text = std::getenv("PT_SAVE_LINEAR"))
 		saveLinear = (text[0] != '\0') && (std::strcmp(text, "0") != 0);
 }
-//-----------------------------------------åˆ›é€ å…‰è¿½ç®¡çº¿----------------------------------------------------------
+//-----------------------------------------´´Ôì¹â×·¹ÜÏß----------------------------------------------------------
 /*
 void FzbRenderer::PathTracingRenderer::createShaderBindingTable(const VkRayTracingPipelineCreateInfoKHR& rtPipelineInfo) {
-	//STBï¼Œé¡¾åæ€ä¹‰ï¼Œå°±æ˜¯shaderå¤§çš„ç»‘å®šè¡¨ï¼›
-	//å…¶å°†pipelineå„ä¸ªé˜¶æ®µçš„shaderç»„è¿›è¡Œç»‘å®š
-	//æ¯ä¸ªå®ä¾‹åªèƒ½ç”¨æ¯ä¸ªé˜¶æ®µçš„shaderç»„ä¸­çš„ä¸€ä¸ªæ¡ç›®
-	//æ¯ä¸ªç»„å’Œæ¡ç›®éƒ½éœ€è¦å¯¹é½
+	//STB£¬¹ËÃûË¼Òå£¬¾ÍÊÇshader´óµÄ°ó¶¨±í£»
+	//Æä½«pipeline¸÷¸ö½×¶ÎµÄshader×é½øĞĞ°ó¶¨
+	//Ã¿¸öÊµÀıÖ»ÄÜÓÃÃ¿¸ö½×¶ÎµÄshader×éÖĞµÄÒ»¸öÌõÄ¿
+	//Ã¿¸ö×éºÍÌõÄ¿¶¼ĞèÒª¶ÔÆë
 SCOPED_TIMER(__FUNCTION__);
 Application::allocator.destroyBuffer(sbtBuffer);
 
-//STBä¸­shaderå¿…é¡»å¯¹é½
+//STBÖĞshader±ØĞë¶ÔÆë
 VkDevice device = Application::app->getDevice();
-uint32_t handleSize = rtProperties.shaderGroupHandleSize;		//shaderå¥æŸ„çš„å¤§å°
-uint32_t handleAlignment = rtProperties.shaderGroupHandleAlignment;		//æ¯ä¸ªshaderçš„å¯¹é½
-uint32_t baseAlignment = rtProperties.shaderGroupBaseAlignment;		//æ¯ä¸ªshaderç»„çš„å¯¹é½
+uint32_t handleSize = rtProperties.shaderGroupHandleSize;		//shader¾ä±úµÄ´óĞ¡
+uint32_t handleAlignment = rtProperties.shaderGroupHandleAlignment;		//Ã¿¸öshaderµÄ¶ÔÆë
+uint32_t baseAlignment = rtProperties.shaderGroupBaseAlignment;		//Ã¿¸öshader×éµÄ¶ÔÆë
 uint32_t groupCount = rtPipelineInfo.groupCount;
 
-size_t dataSize = handleSize * groupCount;	//ç›®å‰æ¯ç»„åªæœ‰ä¸€ä¸ªshaderï¼ˆæ¡ç›®ï¼‰ï¼Œæ‰€ä»¥ä¹˜ä»¥ç»„æ•°
+size_t dataSize = handleSize * groupCount;	//Ä¿Ç°Ã¿×éÖ»ÓĞÒ»¸öshader£¨ÌõÄ¿£©£¬ËùÒÔ³ËÒÔ×éÊı
 shaderHandles.resize(dataSize);
 NVVK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(device, rtPipeline, 0, groupCount, dataSize, shaderHandles.data()));
 
 auto alignUp = [](uint32_t size, uint32_t alignment) {return (size + alignment - 1) & ~(alignment - 1); };
-uint32_t raygenSize = alignUp(handleSize, handleAlignment);		//ç›®å‰æ²¡æœ‰é™„åŠ æ•°æ®ï¼Œæ‰€ä»¥éƒ½ä¸€æ ·
+uint32_t raygenSize = alignUp(handleSize, handleAlignment);		//Ä¿Ç°Ã»ÓĞ¸½¼ÓÊı¾İ£¬ËùÒÔ¶¼Ò»Ñù
 uint32_t missSize = alignUp(handleSize, handleAlignment);
 uint32_t hitSize = alignUp(handleSize, handleAlignment);
 uint32_t callableSize = 0;
@@ -87,10 +92,10 @@ uint8_t* pData = static_cast<uint8_t*>(sbtBuffer.mapping);
 
 memcpy(pData + raygenOffset, shaderHandles.data() + 0 * handleSize, handleSize);
 raygenRegion.deviceAddress = sbtBuffer.address + raygenOffset;
-raygenRegion.stride = raygenSize;	//raygenä¸­æ¯ä¸ªshaderçš„æ¡ç›®
-raygenRegion.size = raygenSize;		//raygenç»„æ€»å¤§å°
+raygenRegion.stride = raygenSize;	//raygenÖĞÃ¿¸öshaderµÄÌõÄ¿
+raygenRegion.size = raygenSize;		//raygen×é×Ü´óĞ¡
 
-memcpy(pData + missOffset, shaderHandles.data() + 1 * handleSize, handleSize);	//shaderHandlesæ˜¯ç´§å¯†çš„
+memcpy(pData + missOffset, shaderHandles.data() + 1 * handleSize, handleSize);	//shaderHandlesÊÇ½ôÃÜµÄ
 missRegion.deviceAddress = sbtBuffer.address + missOffset;
 missRegion.stride = missSize;
 missRegion.size = missSize;
@@ -107,13 +112,13 @@ callableRegion.size = 0;
 LOGI(" Shader binding table created and populated\n");
 }
 */
-//-----------------------------------------åˆ›é€ å…‰è¿½ç®¡çº¿----------------------------------------------------------
+//-----------------------------------------´´Ôì¹â×·¹ÜÏß----------------------------------------------------------
 /*
-æ•´ä¸ªrtPipelineçš„é€»è¾‘åº”è¯¥æ˜¯ï¼š
-1. ç¡®å®šrtPipelienæœ‰å“ªäº›é˜¶æ®µstagesï¼šraygen->miss/(anyhit->hit)
-2. ä¸ºæ¯ä¸ªé˜¶æ®µåˆ›å»ºgroupï¼Œè¡¨ç¤ºè¿™ä¸ªé˜¶æ®µå¯èƒ½æœ‰å¤šä¸ªä¸åŒçš„shaderï¼Œå¦‚hitæœ‰ä¸¤ä¸ªï¼Œä¸€ä¸ªå¤„ç†å¯¼ä½“ï¼Œä¸€ä¸ªå¤„ç†ç”µä»‹è´¨
-3. åˆ›å»ºSBTï¼Œå°†æ¯ä¸ªé˜¶æ®µçš„shaderï¼ˆæ¡ç›®ï¼‰ç»‘å®šåˆ°SBTä¸­ï¼ˆæœ‰ä¸¥æ ¼çš„å¯¹é½è¦æ±‚ï¼‰
-4. å†åˆ›å»ºtlasæ—¶å¯ä»¥æŒ‡å®šinstanceShaderBindingTableRecordOffsetï¼Œè¡¨é¢å…¶ä½¿ç”¨æ¯ä¸ªç»„ä¸­çš„é‚£ä¸ªshaderï¼ˆæ¡ç›®ï¼‰ï¼Œå¦‚ç”µä»‹è´¨å¯ä»¥ä½¿ç”¨ä¸“é—¨å¤„ç†ç”µä»‹è´¨çš„hit
+Õû¸örtPipelineµÄÂß¼­Ó¦¸ÃÊÇ£º
+1. È·¶¨rtPipelienÓĞÄÄĞ©½×¶Îstages£ºraygen->miss/(anyhit->hit)
+2. ÎªÃ¿¸ö½×¶Î´´½¨group£¬±íÊ¾Õâ¸ö½×¶Î¿ÉÄÜÓĞ¶à¸ö²»Í¬µÄshader£¬ÈçhitÓĞÁ½¸ö£¬Ò»¸ö´¦Àíµ¼Ìå£¬Ò»¸ö´¦Àíµç½éÖÊ
+3. ´´½¨SBT£¬½«Ã¿¸ö½×¶ÎµÄshader£¨ÌõÄ¿£©°ó¶¨µ½SBTÖĞ£¨ÓĞÑÏ¸ñµÄ¶ÔÆëÒªÇó£©
+4. ÔÙ´´½¨tlasÊ±¿ÉÒÔÖ¸¶¨instanceShaderBindingTableRecordOffset£¬±íÃæÆäÊ¹ÓÃÃ¿¸ö×éÖĞµÄÄÇ¸öshader£¨ÌõÄ¿£©£¬Èçµç½éÖÊ¿ÉÒÔÊ¹ÓÃ×¨ÃÅ´¦Àíµç½éÖÊµÄhit
 */
 void FzbRenderer::PathTracingRenderer::createRayTracingDescriptorLayout() {
 	SCOPED_TIMER(__FUNCTION__);
@@ -123,7 +128,7 @@ void FzbRenderer::PathTracingRenderer::createRayTracingDescriptorLayout() {
 			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			.descriptorCount = std::max(uint32_t(Application::sceneResource.textures.size()), 1u),
 			.stageFlags = VK_SHADER_STAGE_ALL });
-	bindings.addBinding({	//åˆ†è¾¨ç‡å˜åŒ–çš„è¯å°±éœ€è¦é‡æ–°èµ‹å€¼
+	bindings.addBinding({	//·Ö±æÂÊ±ä»¯µÄ»°¾ÍĞèÒªÖØĞÂ¸³Öµ
 			.binding = shaderio::StaticSetBindingPoints_PT::eOutImage_PT,
 			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 			.descriptorCount = 1,
@@ -165,11 +170,12 @@ void FzbRenderer::PathTracingRenderer::createRayTracingPipeline() {
 	LOGI(" Creating ray tracing pipeline Structure\n");
 
 	Application::allocator.destroyBuffer(sbtBuffer);
+	if (ptComputePipeline != VK_NULL_HANDLE) { vkDestroyPipeline(Application::app->getDevice(), ptComputePipeline, nullptr); ptComputePipeline = VK_NULL_HANDLE; }
 	vkDestroyPipeline(Application::app->getDevice(), rtPipeline, nullptr);
 	vkDestroyPipelineLayout(Application::app->getDevice(), pipelineLayout, nullptr);
 
-	//è¿™é‡Œçš„æšä¸¾æ˜¯æŒ‡ä¸ºäº†è‡ªå·±è¯†åˆ«ï¼ŒçœŸæ­£æœ‰ç”¨çš„æ˜¯stageï¼Œå¦‚VK_SHADER_STAGE_RAYGEN_BIT_KHRè¿™äº›
-	//nvvkçš„addIndiceså‡½æ•°ä¼šå°†æ‰€æœ‰ç›¸åŒstageçš„shaderä½œä¸ºä¸€ä¸ªgroupçš„æ¡ç›®
+	//ÕâÀïµÄÃ¶¾ÙÊÇÖ¸ÎªÁË×Ô¼ºÊ¶±ğ£¬ÕæÕıÓĞÓÃµÄÊÇstage£¬ÈçVK_SHADER_STAGE_RAYGEN_BIT_KHRÕâĞ©
+	//nvvkµÄaddIndicesº¯Êı»á½«ËùÓĞÏàÍ¬stageµÄshader×÷ÎªÒ»¸ögroupµÄÌõÄ¿
 	enum StageIndices {
 		eRaygen,
 		eMiss,
@@ -245,24 +251,24 @@ void FzbRenderer::PathTracingRenderer::createRayTracingPipeline() {
 	stages[eCallable_RoughPlasticMaterial].pName = "roughPlasticMaterialMain";
 	stages[eCallable_RoughPlasticMaterial].stage = VK_SHADER_STAGE_CALLABLE_BIT_KHR;
 
-	std::vector<VkRayTracingShaderGroupCreateInfoKHR> shader_groups;	//è¡¨ç¤ºå…‰çº¿è¿½è¸ªpipelineæœ‰å‡ ä¸ªé˜¶æ®µï¼Œå…‰çº¤ç”Ÿæˆ->æ‰“ä¸­/æ²¡æ‰“ä¸­
+	std::vector<VkRayTracingShaderGroupCreateInfoKHR> shader_groups;	//±íÊ¾¹âÏß×·×ÙpipelineÓĞ¼¸¸ö½×¶Î£¬¹âÏËÉú³É->´òÖĞ/Ã»´òÖĞ
 	VkRayTracingShaderGroupCreateInfoKHR group{ VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR };
 	group.anyHitShader = VK_SHADER_UNUSED_KHR;
 	group.closestHitShader = VK_SHADER_UNUSED_KHR;
 	group.generalShader = VK_SHADER_UNUSED_KHR;
 	group.intersectionShader = VK_SHADER_UNUSED_KHR;
 
-	//å…‰çº¿ç”Ÿæˆshaderç»„ï¼Œæ­¤æ—¶åªæœ‰ä¸€ä¸ªæ¡ç›®ï¼ˆshaderï¼‰
+	//¹âÏßÉú³Éshader×é£¬´ËÊ±Ö»ÓĞÒ»¸öÌõÄ¿£¨shader£©
 	group.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
 	group.generalShader = eRaygen;
 	shader_groups.push_back(group);
 
-	//å…‰çº¿æ²¡æ‰“ä¸­shaderç»„ï¼Œæ­¤æ—¶åªæœ‰ä¸€ä¸ªæ¡ç›®ï¼ˆshaderï¼‰
+	//¹âÏßÃ»´òÖĞshader×é£¬´ËÊ±Ö»ÓĞÒ»¸öÌõÄ¿£¨shader£©
 	group.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
 	group.generalShader = eMiss;
 	shader_groups.push_back(group);
 
-	//å…‰çº¿æ‰“ä¸­shaderç»„ï¼Œæ­¤æ—¶åªæœ‰ä¸€ä¸ªæ¡ç›®ï¼ˆshaderï¼‰
+	//¹âÏß´òÖĞshader×é£¬´ËÊ±Ö»ÓĞÒ»¸öÌõÄ¿£¨shader£©
 	group.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 	group.generalShader = VK_SHADER_UNUSED_KHR;
 	group.closestHitShader = eClosestHit;
@@ -299,18 +305,27 @@ void FzbRenderer::PathTracingRenderer::createRayTracingPipeline() {
 	pipeline_layout_create_info.pushConstantRangeCount = 1;
 	pipeline_layout_create_info.pPushConstantRanges = &push_constant;
 
-	std::vector<VkDescriptorSetLayout> layouts = { { staticDescPack.getLayout(), dynamicDescPack.getLayout()} };	//äºŒåˆä¸€
+	std::vector<VkDescriptorSetLayout> layouts = { { staticDescPack.getLayout(), dynamicDescPack.getLayout()} };	//¶şºÏÒ»
 	pipeline_layout_create_info.setLayoutCount = uint32_t(layouts.size());
 	pipeline_layout_create_info.pSetLayouts = layouts.data();
 	vkCreatePipelineLayout(Application::app->getDevice(), &pipeline_layout_create_info, nullptr, &pipelineLayout);
 	NVVK_DBG_NAME(pipelineLayout);
+
+	// Optional PT NEE-off compute/RayQuery execution model; default off (old RT pipeline unchanged).
+	useCsRayQuery = false;
+	if (const char* cs = std::getenv("PT_CS_RAYQUERY"); cs != nullptr && cs[0] != '\0' && std::atoi(cs) != 0) {
+		if (useNEE || useRCV) {
+			std::fprintf(stderr, "PT CS: PT_CS_RAYQUERY only supported for PT NEE-off; keeping RT pipeline\n");
+			std::fflush(stderr);
+		} else { useCsRayQuery = true; }
+	}
 
 	VkRayTracingPipelineCreateInfoKHR rtPipelineInfo{ VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR };
 	rtPipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
 	rtPipelineInfo.pStages = stages.data();
 	rtPipelineInfo.groupCount = static_cast<uint32_t>(shader_groups.size());
 	rtPipelineInfo.pGroups = shader_groups.data();
-	rtPipelineInfo.maxPipelineRayRecursionDepth = std::min(MAX_DEPTH, ptContext.rtProperties.maxRayRecursionDepth);		//æœ€å¤§bounceæ•°
+	rtPipelineInfo.maxPipelineRayRecursionDepth = std::min(MAX_DEPTH, ptContext.rtProperties.maxRayRecursionDepth);		//×î´óbounceÊı
 	rtPipelineInfo.layout = pipelineLayout;
 #ifdef PathTracingMotionBlur
 	rtPipelineInfo.flags = VK_PIPELINE_CREATE_RAY_TRACING_ALLOW_MOTION_BIT_NV;
@@ -320,16 +335,31 @@ void FzbRenderer::PathTracingRenderer::createRayTracingPipeline() {
 
 	LOGI("Ray tracing pipeline layout created successfully\n");
 
-	//hitShaderæ¡ç›®åœ¨groupä¸­ä¼šåŒæ—¶å­˜å‚¨shaderhandleå’Œdataï¼Œè¿™ä¸ªdataåŒ…å«ä¸‰è§’å½¢ç´¢å¼•èŒƒå›´ã€AABBå’Œè‡ªå®šä¹‰æ•°æ®
-	//å¦‚å¯ä»¥é€šè¿‡PrimitiveIndexå‡½æ•°è·å¾—ä¸‰è§’å½¢ç´¢å¼•
-	//sbtGenerator.addData(nvvk::SBTGenerator::eHit, 1, hitShaderRecord[0]);		//dataä¼šä¸groupä¸­çš„æ¡ç›®ï¼ˆshaderæè¿°ç¬¦ï¼‰æ”¾åœ¨ä¸€èµ·ï¼Œéœ€è¦ä¸€èµ·å¯¹é½
+	//hitShaderÌõÄ¿ÔÚgroupÖĞ»áÍ¬Ê±´æ´¢shaderhandleºÍdata£¬Õâ¸ödata°üº¬Èı½ÇĞÎË÷Òı·¶Î§¡¢AABBºÍ×Ô¶¨ÒåÊı¾İ
+	//Èç¿ÉÒÔÍ¨¹ıPrimitiveIndexº¯Êı»ñµÃÈı½ÇĞÎË÷Òı
+	//sbtGenerator.addData(nvvk::SBTGenerator::eHit, 1, hitShaderRecord[0]);		//data»áÓëgroupÖĞµÄÌõÄ¿£¨shaderÃèÊö·û£©·ÅÔÚÒ»Æğ£¬ĞèÒªÒ»Æğ¶ÔÆë
 	//sbtGenerator.addData(nvvk::SBTGenerator::eHit, 2, hitShaderRecord[1]);
 	//createShaderBindingTable(rtPipelineInfo);
 	FzbRenderer::createShaderBindingTable(rtPipelineInfo, rtPipeline, sbtGenerator, sbtBuffer);
+	if (useCsRayQuery) createPTComputePipeline();
 }
-//-----------------------------------------å…‰è¿½å‡½æ•°----------------------------------------------------------
+//-----------------------------------------¹â×·º¯Êı----------------------------------------------------------
 void FzbRenderer::PathTracingRenderer::rayTraceScene(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd);
+
+	if (useCsRayQuery) {
+		const VkExtent2D& size = Application::renderResolution;
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ptComputePipeline);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, staticDescPack.getSetPtr(), 0, nullptr);
+		nvvk::WriteSetContainer write{};
+		write.append(dynamicDescPack.makeWrite(shaderio::DynamicSetBindingPoints_PT::eTlas_PT), asManager.asBuilder.tlas);
+		vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 1, write.size(), write.data());
+		const VkPushConstantsInfo pushInfo{ .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO, .layout = pipelineLayout,
+			.stageFlags = VK_SHADER_STAGE_ALL, .size = sizeof(shaderio::PathTracingPushConstant), .pValues = &pushValues };
+		vkCmdPushConstants2(cmd, &pushInfo);
+		vkCmdDispatch(cmd, (size.width + 7u) / 8u, (size.height + 7u) / 8u, 1u);
+		return;
+	}
 
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipeline);
 
@@ -364,11 +394,11 @@ void FzbRenderer::PathTracingRenderer::rayTraceScene(VkCommandBuffer cmd) {
 }
 
 void FzbRenderer::PathTracingRenderer::updateDataPerFrame(VkCommandBuffer cmd) {}
-//-----------------------------------------æ¸²æŸ“å™¨è¡Œä¸º----------------------------------------------------------
+//-----------------------------------------äÖÈ¾Æ÷ĞĞÎª----------------------------------------------------------
 void FzbRenderer::PathTracingRenderer::init() {
 	ptContext.getRayTracingPropertiesAndFeature();
 
-	asManager.init();	//å»ºç«‹AS
+	asManager.init();	//½¨Á¢AS
 	sbtGenerator.init(Application::app->getDevice(), ptContext.rtProperties);
 
 	Renderer::createGBuffer(false, true, 1, {1, 1});
@@ -378,9 +408,15 @@ void FzbRenderer::PathTracingRenderer::init() {
 	createRayTracingDescriptor();
 	createRayTracingPipeline();
 
+	initFlipEval("PT_FLIP_EVAL");
+	initMseEval("PT_MSE_EVAL");
+
 	Renderer::init();
 }
 void FzbRenderer::PathTracingRenderer::clean() {
+	cleanFlipEval();
+	cleanMseEval();
+
 	Renderer::clean();
 	VkDevice device = Application::app->getDevice();
 
@@ -388,6 +424,7 @@ void FzbRenderer::PathTracingRenderer::clean() {
 	sbtGenerator.deinit();
 
 	vkDestroyPipeline(device, rtPipeline, nullptr);
+	if (ptComputePipeline != VK_NULL_HANDLE) { vkDestroyPipeline(device, ptComputePipeline, nullptr); ptComputePipeline = VK_NULL_HANDLE; }
 	Application::allocator.destroyBuffer(sbtBuffer);
 };
 void FzbRenderer::PathTracingRenderer::uiRender() {
@@ -461,11 +498,22 @@ void FzbRenderer::PathTracingRenderer::resize(VkCommandBuffer cmd, const VkExten
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
 };
 void FzbRenderer::PathTracingRenderer::preRender() {
+	pollFlipStats();
+	pollMseStats();
+
 	Scene& scene = Application::sceneResource;
 
-	if (scene.cameraChange) resetFrame();	//å¦‚æœç›¸æœºå‚æ•°å˜åŒ–ï¼Œåˆ™ä»æ–°ç´¯è®¡å¸§
+	if (scene.cameraChange) resetFrame();	//Èç¹ûÏà»ú²ÎÊı±ä»¯£¬Ôò´ÓĞÂÀÛ¼ÆÖ¡
 
 	if (scene.periodInstanceCount + scene.randomInstanceCount > 0 || scene.hasDynamicLight) maxFrames = 1;
+	if (Application::frameIndex == 0)
+	{
+		const bool staticScene = scene.periodInstanceCount == 0 && scene.randomInstanceCount == 0 && !scene.hasDynamicLight;
+		std::fprintf(stderr, "SCENE STATIC: scene=%s isStaticScene=%d period=%u random=%u dynamicLight=%d maxFrames=%d\n",
+			scene.name.c_str(), staticScene ? 1 : 0, scene.periodInstanceCount, scene.randomInstanceCount,
+			scene.hasDynamicLight ? 1 : 0, maxFrames);
+		std::fflush(stderr);
+	}
 	pushValues.frameIndex = Application::frameIndex;
 	pushValues.maxFrameCount = maxFrames;
 	pushValues.time = Application::sceneResource.time;
@@ -478,12 +526,14 @@ void FzbRenderer::PathTracingRenderer::preRender() {
 	// Done here rather than in render() because render() returns early once
 	// frameIndex >= maxFrames, while preRender() still runs, so the last accumulated frame can
 	// still be saved.  Inactive when saveFrame < 0.
-	if (saveFrame >= 0 && Application::frameIndex == saveFrame + 1)
+	if (FzbRenderer::shouldSaveFrame(Application::frameIndex, saveFrame + 1))
 	{
 		vkDeviceWaitIdle(Application::app->getDevice());
-		std::filesystem::path path = std::filesystem::path(nvutils::getExecutablePath()).replace_filename("pt_reference.png");
-		Application::app->saveImageToFile(gBuffers.getColorImage(eImgTonemapped), gBuffers.getSize(), path.string());
-		LOGI("PathTracing: wrote %s\n", path.string().c_str());
+		const std::string path = FzbRenderer::snapshotPath("pt_snapshot.png");
+		FzbRenderer::saveToneMappedToFile(path, gBuffers.getColorImage(eImgTonemapped), gBuffers.getSize());
+		LOGI("PathTracing: wrote %s\n", path.c_str());
+		std::fprintf(stderr, "PathTracing DIAG: snapshot frame=%d saved=%s maxFrames=%d\n", Application::frameIndex, path.c_str(), maxFrames);
+		std::fflush(stderr);
 
 		// PT_SAVE_LINEAR (dump only): eImgRendered is the ray shader's RGBA32F untonemapped running
 		// average, and the energy comparison has to happen in linear HDR.  A .hdr goes through stbi's
@@ -557,6 +607,7 @@ void FzbRenderer::PathTracingRenderer::preRender() {
 			if (dstImage != VK_NULL_HANDLE)
 				vkDestroyImage(device, dstImage, nullptr);
 		}
+		FzbRenderer::requestExitAfterSnapshot();
 		saveFrame = -1;
 	}
 }
@@ -564,15 +615,143 @@ void FzbRenderer::PathTracingRenderer::render(VkCommandBuffer* cmdPtr) {
 	VkCommandBuffer cmd = cmdPtr[0];
 	NVVK_DBG_SCOPE(cmd);
 
-	//maxFramesç­‰äº1è¡¨ç¤ºåªè¦ä¸€å¸§ï¼Œæˆ‘ä»¬å°±æ¯å¸§éƒ½æ›¿æ¢
+	//maxFramesµÈÓÚ1±íÊ¾Ö»ÒªÒ»Ö¡£¬ÎÒÃÇ¾ÍÃ¿Ö¡¶¼Ìæ»»
 	if (pushValues.frameIndex >= maxFrames && maxFrames > 1) return;
 
 	updateDataPerFrame(cmd);
 	rayTraceScene(cmd);
-	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	if (useCsRayQuery) nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	else nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	Renderer::postProcess(cmd);
+	evaluateFlipCurrentFrame(cmd, gBuffers.getColorImage(eImgTonemapped), gBuffers.getDescriptorImageInfo(eImgTonemapped));
+	evaluateMseCurrentFrame(cmd, gBuffers.getColorImage(eImgTonemapped));
 };
 
 void FzbRenderer::PathTracingRenderer::compileAndCreateShaders() {
 	createRayTracingPipeline();
 };
+
+void FzbRenderer::PathTracingRenderer::initFlipEval(const char* perRendererEnv) {
+	const char* specific = std::getenv(perRendererEnv);
+	const char* generic = std::getenv("FZB_FLIP_EVAL");
+	bool enabled = false;
+	if (specific != nullptr && specific[0] != 0) enabled = std::atoi(specific) != 0;
+	else if (generic != nullptr && generic[0] != 0) enabled = std::atoi(generic) != 0;
+	if (!enabled) return;
+
+	const char* referencePath = std::getenv("FZB_FLIP_REFERENCE");
+	if (referencePath == nullptr || referencePath[0] == 0) {
+		std::fprintf(stderr, "FLIP: eval requested but FZB_FLIP_REFERENCE is not set; disabled.\n");
+		return;
+	}
+
+	FLIPCreateInfo info{};
+	info.referenceImagePath = std::filesystem::path(referencePath);
+	info.pixelsPerDegree = 67.0206f;
+	info.referenceIsSRGB = true;
+	info.testIsSRGB = true;
+	if (const char* testPath = std::getenv("FZB_FLIP_TEST_IMAGE"); testPath != nullptr && testPath[0] != 0)
+		info.testImagePath = std::filesystem::path(testPath);
+
+	flipEval = std::make_unique<FLIP>();
+	flipEval->init(info);
+	flipEvalRequestedFlag = true;
+	std::fprintf(stderr, "FLIP: eval enabled (%s) reference=%s ppd=67.0206 test=%s\n", perRendererEnv, referencePath,
+		info.testImagePath.empty() ? "<current frame>" : info.testImagePath.string().c_str());
+	std::fflush(stderr);
+}
+
+void FzbRenderer::PathTracingRenderer::cleanFlipEval() {
+	if (flipEval) {
+		flipEval->clean();
+		flipEval.reset();
+	}
+	flipEvalRequestedFlag = false;
+}
+
+void FzbRenderer::PathTracingRenderer::evaluateFlipCurrentFrame(VkCommandBuffer cmd, VkImage tonemapped, const VkDescriptorImageInfo& descriptor) {
+	if (!flipEval) return;
+	// E7: sample FLIP every N frames (FZB_FLIP_EVERY), default 1 (every frame). Non-sampled frames skip
+	// the FLIP dispatch and therefore also the per-frame readback/pooling in pollStats().
+	static const int flipEvery = [] {
+		const char* e = std::getenv("FZB_FLIP_EVERY");
+		return (e != nullptr && e[0] != 0) ? std::max(1, std::atoi(e)) : 1;
+	}();
+	if (flipEvery > 1 && (Application::frameIndex % uint32_t(flipEvery)) != 0) return;
+	nvvk::Image testImage{};
+	testImage.image = tonemapped;
+	testImage.descriptor = descriptor;
+	flipEval->evaluateFrame(cmd, testImage);
+}
+
+void FzbRenderer::PathTracingRenderer::pollFlipStats() {
+	if (flipEval) flipEval->pollStats();
+}
+
+void FzbRenderer::PathTracingRenderer::initMseEval(const char* perRendererEnv) {
+	const char* specific = std::getenv(perRendererEnv);
+	const char* generic = std::getenv("FZB_MSE_EVAL");
+	bool enabled = false;
+	if (specific != nullptr && specific[0] != 0) enabled = std::atoi(specific) != 0;
+	else if (generic != nullptr && generic[0] != 0) enabled = std::atoi(generic) != 0;
+	if (!enabled) return;
+	auto mse = std::make_unique<FzbRenderer::MSE>();
+	if (!mse->initFromEnvironment()) return;
+	mseEval = std::move(mse);
+	mseEvalRequestedFlag = true;
+	std::fprintf(stderr, "MSE: eval enabled (%s) reference=%s every=%d\n", perRendererEnv, mseEval->referencePath().c_str(), mseEval->everyFrames());
+	std::fflush(stderr);
+}
+
+void FzbRenderer::PathTracingRenderer::cleanMseEval() {
+	if (mseEval) {
+		mseEval->clean();
+		mseEval.reset();
+	}
+	mseEvalRequestedFlag = false;
+}
+
+void FzbRenderer::PathTracingRenderer::evaluateMseCurrentFrame(VkCommandBuffer cmd, VkImage tonemapped) {
+	if (!mseEval) return;
+	nvvk::Image testImage{};
+	testImage.image = tonemapped;
+	testImage.format = VK_FORMAT_R8G8B8A8_UNORM;
+	testImage.extent = { gBuffers.getSize().width, gBuffers.getSize().height, 1 };
+	mseEval->evaluateFrame(cmd, testImage);
+}
+
+void FzbRenderer::PathTracingRenderer::pollMseStats() {
+	if (mseEval) mseEval->pollStats();
+}
+
+void FzbRenderer::PathTracingRenderer::createPTComputePipeline() {
+	VkDevice device = Application::app->getDevice();
+	if (ptComputePipeline != VK_NULL_HANDLE) { vkDestroyPipeline(device, ptComputePipeline, nullptr); ptComputePipeline = VK_NULL_HANDLE; }
+	std::filesystem::path shaderPath = std::filesystem::path(__FILE__).parent_path() / "shaders" / "pathTracingCS.slang";
+	VkShaderModuleCreateInfo code = FzbRenderer::compileSlangShader(shaderPath, {});
+	if (code.pCode == nullptr || code.codeSize == 0) {
+		std::fprintf(stderr, "PT CS: pathTracingCS.slang failed to compile; falling back to RT pipeline\n");
+		std::fflush(stderr); useCsRayQuery = false; return;
+	}
+	VkShaderModule module = VK_NULL_HANDLE;
+	VkResult result = vkCreateShaderModule(device, &code, nullptr, &module);
+	if (result != VK_SUCCESS) {
+		std::fprintf(stderr, "PT CS: vkCreateShaderModule failed (%d); falling back to RT pipeline\n", int(result));
+		std::fflush(stderr); useCsRayQuery = false; return;
+	}
+	VkComputePipelineCreateInfo info{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	info.stage.module = module;
+	info.stage.pName = "raygenCSMain";
+	info.layout = pipelineLayout;
+	result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &ptComputePipeline);
+	vkDestroyShaderModule(device, module, nullptr);
+	if (result != VK_SUCCESS) {
+		ptComputePipeline = VK_NULL_HANDLE;
+		std::fprintf(stderr, "PT CS: vkCreateComputePipelines failed (%d); falling back to RT pipeline\n", int(result));
+		std::fflush(stderr); useCsRayQuery = false; return;
+	}
+	std::fprintf(stderr, "PT CS: enabled (PT_CS_RAYQUERY=1), compute pipeline pathTracingCS.slang::raygenCSMain, 8x8 groups; directional light uses inline RayQuery\n");
+	std::fflush(stderr);
+}

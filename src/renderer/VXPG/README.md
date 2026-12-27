@@ -1,245 +1,187 @@
 # VXPG renderer
 
-Voxel path guiding, ported from `SIByLEngine2023`'s `Addon::VXGuiding` (the graph
-`VXGuidingGraph` in `Sandbox/src/CustomPipeline.hpp`). Only the **basic VXPG** pipeline is
-ported and only **sample mode 4 ("Guide + BSDF")** is implemented; the ReSTIR-GI, ASVGF,
-Semi-NEE, SLC, accumulator and visualisation passes of the reference are intentionally left
-out.
+Voxel path guiding, ported from `SIByLEngine2023`'s `Addon::VXGuiding` and revised on
+2026-12-26 against `VRPG/相关资料/VXPG/VXPG-faithful-implementation.md`. The renderer code is
+the source of truth. The concrete fixes, tests and remaining gaps are recorded in
+[`VXPG-faithful-implementation-log.md`](VXPG-faithful-implementation-log.md).
 
-Like `src/renderer/VRPG`, this directory is self contained: it does not modify or include the
-`FzbPathGuidingRenderer` / `VRPG` translation units, and it can live in the same binary.
+> **Result-version notice.** Every VXPG result produced before this revision is **superseded**
+> for correctness, unbiasedness, quality or timing claims. Do not mix the old hash's numbers
+> with this source. The old files remain on disk as history; the authoritative notice is
+> `论文/VRPG/实验结果/SUPERSEDED_VXPG_FAITHFUL.md`.
+>
+> **Gate 2b extension notice (2026-12-26).** The earlier Gate 2 quick test covered guided
+> second bounce only. This revision extends the same global-root power one-sample MIS to every
+> deeper bounce. Gate 2 "second-bounce-only" evidence is historical; use
+> `_protocol_assets/vxpg_faithful_20261226/gate2b_all_deeper_bounces/` for the deeper extension.
+> This is a beyond-paper experiment, not the paper's original third/fourth-bounce method.
 
-## What is implemented
+## Implemented pipeline
 
-| Reference stage | Implementation here |
+| Stage | Current behaviour |
 | --- | --- |
-| `VBuffer` ray traced G-buffer | `VXPGPasses.slang` -> `vxpgVBufferMain` (position, normal, material, voxel id) |
-| `VXGuider1stBounceInjection` (VPL injection of the 1st indirect vertex) | `vxpgLightInjectMain`: BSDF sample at the primary vertex, NEE + emissive at the 1st indirect vertex, `InterlockedAdd` of `maxComponent(radiance)` into the voxel |
-| `VXInfoClearPass` / `VXPremulIrradiance` | per voxel importance = average injected irradiance (`VXPG_VoxelImportance`), consumed by the tree leaves |
-| `VXGuiderGeometryBake/DynamicPass` (compact per-voxel surface AABB) | `vxpgGeometryInjectMain`: conservative compute triangle voxelization writing the quantised sub-voxel surface AABB (`uint[4]` min/max per voxel, unorm32, same packing as the reference) |
-| `VXTreeEncodePass` + `BitonicSort` + `VXTreeIIntializePass` + `VXTreeInternalPass` + `VXTreeMergePass` | `vxpgTreeInitMain` / `vxpgTreeInternalMain` / `vxpgTreeMergeMain`: the same Karras LBVH and the same per-cluster root nodes, but the leaves are the **Morton ordered voxel slots** instead of the sorted compact voxel list, so no bitonic sort and no compaction pass are needed |
-| `RowColumnPresample` + `RowVisibility` + `RowKmppCenter` + `RowFindCenter` (MRCS = 32 clusters) | `VXPG_ClusterOfSlot`: 32 contiguous Morton ranges, i.e. spatially coherent clusters (see "Differences") |
-| `gSLICr::InitClusterCenterPass` / `FindCenterAssociationPass` | `vxpgSpixelCentersMain` / `vxpgSpixelAssignMain` (same SLIC distance, same 3x3 neighbourhood, same normal gate and weights; only the unused SLIC iterations are dropped) |
-| `SPixelClear/Gather/VisibilityEX` + `VXTreeTopLevelPass` | `vxpgSpixelAccumMain` (per superpixel cluster importance from the VPLs the region actually found) + `vxpgTopLevelMain` (the reference's 64-float per-superpixel heap with 32 cluster leaves) |
-| `VXGuiderGIPass`, `sample_stragegy == 4` | `VXPG.slang` -> `computeMain_VXPG`: one BSDF sample and one guided sample per pixel, both traced from the primary vertex, combined with the balance (or power) MIS heuristic, guided hits accepted only inside the sampled voxel ("semi NEE"), plus `bounceCount` plain BSDF + NEE bounces |
-| `SampleVoxelGuiding` / `PdfVoxelGuiding` / `SampleSphericalVoxel` / `PdfSampleSphericalVoxel` | `VXPGCommon.slang`: superpixel -> top level tree -> cluster root -> light tree traversal -> spherical-quad direction sampling, with the exact reference spherical quad math |
+| VBuffer | primary position/normal/material/voxel; `pixelData` is explicitly zero-filled at resource creation, so frame-0 light injection sees `info.w == 0` and safely injects no VPL |
+| Light injection | first-indirect-vertex VPLs from the previous-frame BSDF record with an independent stream; directional NEE + emissive; per-voxel radiance/count |
+| Geometry injection | conservative triangle voxelization; does **not** depend on `voxelVplCount`; writes per-voxel surface sub-AABB |
+| Compaction | all `voxelCount` entries are considered; `litVoxelList` is allocated `voxelCount`; no 8192 semantic cap |
+| Light tree | perfect balanced binary tree over `N=voxelResolution^3` leaf slots (heap indices); root 0 covers every positive leaf |
+| KMPP clustering | all lit voxels; deterministic farthest-first seeding + 2 assign/update rounds; 32 clusters packed into aligned `N/32` blocks |
+| Cluster roots | every block is an exact subtree of the perfect tree; `clusterRange` fits inside its root; the root can contain only same-cluster positive leaves (remaining leaves in the block are zero-weight padding) |
+| Fallback | KMPP degenerate/overflow or `VXPG_KMPP=0` uses Morton order; the clustered fallback rewrites `voxelCluster` to the same Morton labels, so sampler/PDF/top-level agree |
+| Per-SP importance | `Tbar * cluster total power` from actual VPL/SP pairs; 32-leaf top-level heap; sampler and PDF use the same mixture/labels |
+| First bounce | guide + BSDF; one-sample, balance or power MIS; exact guide density `p(cluster|pixel) * p(leaf|clusterRoot) * p(direction|voxel)`; BSDF-direction guide query gated by the same surface sub-box support |
+| Second bounce (`x2 -> x3`) | **global-root power-based VXPG guide** mixed with BSDF by one-sample 50/50 MIS; no per-SP Tbar/visibility in this selection |
+| Deeper vertices (`x3->x4...`) | **Gate 2b beyond-paper extension:** every deeper step repeats the same global-root power-guide / BSDF one-sample 50/50 MIS. Still reuses the single first-bounce power tree; no per-bounce injection. |
 
-The guiding pdf is
+### Second-bounce definition
 
-```
-p(direction) = p(cluster | superpixel) * p(leaf | cluster root) * p(direction | voxel)
-```
+For a shading point `x2` inside the voxel domain with a continuous BSDF, choose exactly one
+technique with probability 1/2:
 
-with
+- **BSDF arm**: sample `x2 -> x3`; if it hits, evaluate
+  `p_g = VXPG_PdfVoxelGuidingPower(...)` only when `x3` is inside the domain, its voxel owns a
+  positive leaf and the positive BSDF ray passes through that leaf's surface sub-box. The
+  one-sample weight is `2 * p_b / (p_b + p_g)`, so the throughput is
+  `2 * f * cos / (p_b + p_g)`. A miss has `p_g = 0` and weight 2.
+- **Guide arm**: draw a leaf from `treeNodes[0]` with probability `I_leaf / I_root` (Eq. 7 power),
+  sample the spherical sub-box, and accept only if the traced hit lies in the sampled voxel and
+  `f * cos > 0`. The proposal density is `p_g = (I_leaf / I_root) * p_sph`; the weight is
+  `2 * p_g / (p_b + p_g)`. Invalid sample/hit/BSDF gives zero contribution, never a BSDF retry.
+- **Ideal delta** (`Conductor`, `Dielectric`, including TIR): only the BSDF discrete direction
+  exists. The guide branch probability is zero and the BSDF weight is 1; no continuous guide
+  PDF is put in a delta denominator. The same rule is applied to first-bounce A/B and all
+  deeper calls.
+- The second-bounce one-sample scheme is **this implementation's choice** to obtain a guided
+  unbiased estimator; the paper describes power-based voxel selection but not this exact MIS
+  formula. It is independent of the first-bounce `misMode` selector.
+- Every vertex advances its payload RNG state; deeper vertices use independent draws rather
+  than reusing the primary sample direction.
 
-* `p(cluster | superpixel)` = `topLevelTree[sp*64 + 32 + c] / topLevelTree[sp*64 + 1]`
-  (a single importance ratio, because the sampler descends the same 5-level heap),
-* `p(leaf | cluster root)` = `intensity(leaf) / intensity(clusterRoot)`, which is exactly the
-  product of the per-level `I_child / (I_left + I_right)` probabilities because every
-  internal node stores the sum of its children (the reference's
-  `PdfTraverseLightTree_Intensity`),
-* `p(direction | voxel)` = `1 / sum(solid angles of the three spherical rectangles)`, which is
-  exactly what `SampleSphericalVoxel` samples from.
+### Gate 2b: all deeper bounces (beyond-paper extension)
 
-## Differences to the reference
+Gate 2b applies the **same** global-root power guide and the **same** one-sample 50/50 MIS to
+each later vertex `x_k` (`k >= 2`) that has another vertex to sample:
 
-These are deliberate; each one is either a bug fix, or a replacement of machinery that would
-have been a much larger port without changing the sampled *formula*.
+- `extraBounces = maxDepth - 2`. Depth index `d = k - 2` means transition `x_k -> x_{k+1}`:
+  `d=0` is `x2->x3`, `d=1` is `x3->x4`, `d=2` is `x4->x5`, ...
+- `maxDepth=2`: no extra bounce; `3`: one guided step `x2->x3`; `4`: two steps; `5`: three steps
+  (`x2->x3`, `x3->x4`, `x4->x5`).
+- At every deeper vertex the active mixture chooses BSDF or power guide with independent
+  probability 1/2 and traces only the chosen arm. BSDF arm uses `2*f*cos/(p_b+p_g)`; guide arm
+  uses freshly sampled `p_g`, `2*f*cos/(p_b+p_g)`, and accepted-hit rules identical to second
+  bounce. Delta, outside-domain or guide-off vertices use BSDF only with weight 1.
+- The power distribution is **always the shared first-bounce injection tree** at root 0. This
+  simplified beyond-paper extension does **not** inject `x3`, `x4`, ... radiance or build a
+  per-bounce power distribution as a full paper-style generalization would. It uses no
+  per-superpixel Tbar/visibility at any deeper step.
+- The shared `VXPG_DirectionalLightPT` helper evaluates NEE+emissive at a hit vertex and also
+  pre-samples its BSDF continuation. A deeper BSDF arm uses that current-vertex pre-sample. A
+  guide arm discards it and freshly calls `VXPG_SamplePowerVoxelGuiding`; only the chosen arm
+  is traced, so the path budget stays one sample, not doubled. The `isExt` state is saved
+  before the helper's BSDF draw so side effects from a discarded BSDF direction cannot leak
+  into the guide arm.
 
-1. **No bitonic sort / no compaction.** The reference compacts the lit voxels into a list,
-   Morton-sorts them with a 22 pass bitonic sort and builds the LBVH over the compacted
-   leaves. Here the tree is built directly over the `N^3` Morton ordered voxel slots, i.e. the
-   leaf order is already a spatially coherent permutation of the grid. Consequences: the tree
-   contains the empty voxels too (they carry intensity 0 and are skipped by the traversal with
-   probability 0), no `compactIndices` / `inverseIndex` / `compact2leaf` buffers are needed,
-   and the tree has `2*N^3 - 1` nodes (12.6 MB at `N = 64`).
-2. **Clusters = contiguous Morton ranges** (32 per scene) instead of the reference's MRCS
-   KMPP clustering of 128-bit visibility signatures. This changes *which* voxels are grouped
-   together (and therefore the numeric pdf), but not the sampling formula.
-3. **Per-superpixel cluster importance** is accumulated from the VPLs that the pixels of the
-   region actually found (`vxpgSpixelAccumMain`), instead of the reference's stochastic
-   32-sample visibility rays plus `SPixelAvgVisibility`. The reference multiplies the cluster
-   intensity by `avg_visibility / 32`; the port instead measures a region-specific importance
-   directly, which is the same quantity the top-level tree needs. Regions that found no VPL at
-   all fall back to the global cluster importance, so a region can never end up with an empty
-   distribution.
-4. **Guiding pdf symmetry fixed.** In the reference, `PdfVoxelGuiding` returns `0` for the
-   "visibility irradiance" traversal mode (its body is commented out) and does not include the
-   top-level `top_pdf` factor, so its mode-4 MIS is not consistent. The port computes the full
-   product above for the BSDF branch as well, hence the MIS weights are consistent and the
-   BSDF branch no longer silently gets weight 1.
-5. **Emissive meshes are injected.** The reference's injection only evaluates analytic direct
-   lighting, which is 0 for scenes lit by emissive geometry (`staircase`, `bearBox`, ...). The
-   port injects `NEE + material.emissive` at the 1st indirect vertex, so emissive-light scenes
-   produce a useful guiding distribution too. Sky lighting is still not injected (like the
-   reference).
-6. **No fuzzy superpixel mode.** The reference's "Fuzzy Spixel" roulette draw is not accounted
-   for in any pdf, so it would break the MIS. Only the exact `Spixel` mode is kept.
-7. **Sky hits of the BSDF branch are gathered** (`RayMiss * throughput`); the reference's
-   `EvaluateIndirectLight` drops them.
-8. **Voxel importance = average irradiance** (no `* area`). With a uniform grid the area term
-   is a constant factor that cancels in every probability, and the reference's "product of the
-   two smallest compact-AABB extents" degenerates to ~0 for planar surfaces.
-9. `TreeNode` keeps only `intensity / flag / parent / left / right / voxelSlot` (no fp16 AABB),
-   because the intensity-only traversal never reads the AABB. `flag` is still the cluster id
-   and still doubles as the bottom-up merge lock, exactly like the reference.
-10. Geometry injection is a compute pass with a conservative per-triangle voxelization (lattice
-    sampled to at most 16 voxels per axis) instead of the reference's geometry-shader
-    rasterization. Same quantised result for triangles smaller than 16 voxels.
+This is **not** the paper's original deeper-bounce algorithm and must not be described as
+third/fourth-bounce paper reproduction. The only paper scope is up to second-bounce indirect
+illumination (`x2->x3`); everything beyond is this implementation's experiment.
 
-## Registration (outside this directory)
+The guided steps are enabled only when `maxDepth >= 3` and guiding is enabled. `maxDepth` is the
+number of path vertices: `1` direct only, `2` primary + first indirect vertex, `3` adds guided
+`x2->x3`, `4` adds guided `x3->x4`, `5` adds guided `x4->x5`, etc. `<bounce>` in XML is a
+**legacy ignored alias**; only `maxDepth` is effective.
 
-To stay inside the constraint "only add or modify files in `src/renderer/VXPG`", the two
-registration edits were **not** made. To activate the renderer, add:
+## Correctness fixes in this revision
 
-* `src/renderer/Renderer.cpp`
+- **Initialization:** `pixelData` (and diagnostics) are zero-filled on allocation/rebuild. Frame 0
+  cannot read allocator garbage, and no VPL is injected until the next frame carries real BSDF
+  samples.
+- **Dirty lifecycle:** `guidingDirty` is cleared after the warm-up full rebuild. `rebuildPerFrame`
+  is no longer an always-true condition. With `rebuildPerFrame=false`, frame 0 and frame 1 rebuild
+  (frame 1 is the first frame with previous-frame VPLs), then light/VBuffer/tree/spixel stay
+  frozen. Geometry keeps its own epoch and static cache.
+- **Delta MIS:** `CallablePayload.isDelta` is set by the shared `BSDF_SAMPLE` for ideal
+  `Conductor`/`Dielectric`; VXPG weights those BSDF samples by 1 and skips the continuous guide.
+  Rough materials and `RoughPlastic` remain continuous and keep balance/power MIS.
+- **KMPP coverage:** the 8192 semantic cap is gone. The compact list, signatures, seeds,
+  assignment/update/sort and debug passes all use `litVoxelCount` / `voxelCount`; each test
+  dump prints `processedLit`, uniqueness, inverse-map and cluster invariant counters.
+- **Fallback labels:** the clustered fallback writes both the Morton leaf order and
+  `voxelCluster`; sampler, PDF, top-level weights and debugging see one consistent cluster.
+- **Root alignment:** topology is now a perfect balanced heap (not the global radix/LCA), and
+  each cluster occupies an aligned power-of-two block. Overflow triggers the labelled Morton
+  fallback, never a silent drop.
+- **Static geometry cache:** geometry injection has its own dirty/cache state; it runs once in
+  the static epoch (frame 0) and every frame for period/random dynamic geometry. It no longer
+  requires a lit VPL voxel. Light/VBuffer/tree/spixel remain per-frame by default.
+- **Timing:** GPU timestamps bracket the geometry dispatch range and print separately as
+  `VXPG TIMING: geometry_injection=startup|per_frame frame=... gpu_ms=...`. `FZB_FRAME_LOG=1`
+  prints `FZB FRAME: frame=... dt_ms=...`; with a cached static domain the steady-state frame
+  excludes geometry injection. Startup and per-frame geometry are never added into one number.
 
-  ```cpp
-  #include "VXPG/VXPG.h"
-  // enum FzbRendererType: add FZB_RENDERER_VXPG
-  // RendererTypeMap:      add { "VXPG", FZB_RENDERER_VXPG },
-  // createRenderer():     case FZB_RENDERER_VXPG: return std::make_shared<VXPGRenderer>(createInfo.rendererNode);
-  ```
+## Runtime controls and diagnostics
 
-* `rendererInfo/rendererInfo.xml`
+- XML: `<maxDepth>`, `<spp>`, `<maxFrames>`, `<saveFrame>`, and `<VXPG>` children
+  `voxelResolution`, `spixelSize`, `misMode` (0 one-sample, 1 balance, 2 power),
+  `rebuildPerFrame`.
+- Defaults: Release `64^3`, Debug `32^3`; `spixelSize=32`; `misMode=1`; `rebuildPerFrame=true`;
+  KMPP and fuzzy superpixel enabled.
+- `VXPG_GUIDE=0` disables guiding at both bounces for guide-off energy tests.
+- `VXPG_KMPP=0` selects Morton clustering; `VXPG_KMPP_FORCE_FALLBACK=1` forces the clustered
+  fallback branch for testing.
+- `VXPG_SECOND_DIAG=1` enables per-frame **per-depth** one-sample/PDF counters:
+  8 bounce depths × 21 uint fields (`VXPGShaderio.h`), reset every frame. The dump prints
+  `DIAG_DEPTH index=d transition=xk->x(k+1) reached=... total=... bsdf_chosen=... guide_chosen=...`
+  with guide invalid/same/other, miss/outside/BSDF-zero, BSDF hit/miss/invalid, delta/plain,
+  PDF checked/mismatch/max-error/zero-denominator. `total` counts active mixtures only:
+  `total = bsdf_chosen + guide_chosen`, `reached = total + delta_only + plain_fallback`.
+- `VXPG_LIFECYCLE_LOG=1` prints frame/pass/geometry epochs and dispatch counts.
+- `VXPG_DUMP_FRAME=<f>`, `VXPG_DUMP_FILE=<path>` dump tree/KMPP invariants and the last frame's
+  stage counters at `preRender`.
+- `VXPG_DEBUG=4096` enables first-bounce MIS/PDF diagnostics; `VXPG_DEBUG=65536` outputs the
+  ideal material mask (red Conductor, green Dielectric, blue `primaryDelta`).
+- The unused clamped `VXPG_PdfVoxelGuidingSmooth` MIS proxy was removed. Only the exact
+  sampler density is used for guide MIS.
 
-  ```xml
-  <renderer type = "VXPG">
-      <maxDepth value = "4" />
-      <spp value = "1" />
-      <VXPG>                                <!-- the whole block is optional -->
-          <voxelResolution value = "64" />   <!-- power of two, 8 ... 128, default 64 -->
-          <spixelSize value = "32" />        <!-- superpixel edge in pixels, default 32 -->
-          <!-- path length comes from <maxDepth> at the renderer level, see below -->
-          <misMode value = "0" />            <!-- 0 = balance, 1 = power, default 0 -->
-          <maxFrames value = "1024" />
-          <rebuildPerFrame value = "true" />
-      </VXPG>
-  </renderer>
-  ```
+## Remaining paper-fidelity differences (P1, intentionally not hidden)
 
-  Every value of the `<VXPG>` block is optional and clamped; a missing block uses the
-  defaults above (64^3 voxels, 32 pixel superpixels, balance heuristic).
-  The superpixel size is raised automatically if the render resolution would produce more than
-  8192 superpixels, because the per superpixel top level tree (64 floats) and the per superpixel
-  cluster weights would otherwise allocate hundreds of megabytes. Malformed values are reported
-  with a warning and replaced by the default (the constructor never throws).
+1. **Eq. 5 injection amount:** `VXPG_DirectionalLightPT` contributes a BSDF-weighted directional
+   radiance + emissive maximum RGB, not literal irradiance `E(x2)`. It is a heuristic
+   importance proxy: it changes proposal quality, not sampler/PDF unbiasedness.
+2. **SLIC:** 3x3 lowest-gradient initialization + three assign/update rounds (tuned variant),
+   not the supplemental 32x32 tile-centre initialization + single assignment.
+3. **KMPP seeding/iterations:** deterministic farthest-first + two assign/update rounds, not
+   probabilistic K-means++ + one assignment.
+4. **Fuzzy 4 nearest:** four candidates come from the local 3x3 superpixel-cell neighbourhood
+   with deterministic pixel/position jitter, not the global four nearest by the paper's full
+   specified distance.
+5. **NEE/light types:** only directional lights are handled analytically by VXPG's NEE;
+   `<useNEE>` is not consumed by VXPG. Point/area light generalization is not implemented.
+6. **Evaluation protocol:** `spp` is an independent-sample count; `maxFrames` is progressive
+   averaging (`alpha=1/(frameIndex+1)` for `>2`, rolling 0.5 for `2`, independent for `1`).
+   No current config should be described as the paper's original constant-budget capture without
+   restating `maxDepth`, `spp`, `maxFrames`, resolution and voxel size.
+7. **Depth extension (Gate 2b, beyond paper):** all deeper vertices through `maxDepth` use the
+   same one-sample 50/50 BSDF/global-power-guide MIS, but always with the shared first-bounce
+   power distribution and no per-bounce injection. Only `x2 -> x3` is claimed as the paper's
+   second-bounce power-guided step; do not claim the paper's third/fourth-bounce method.
+8. **Tree shapes / SLIC / KMPP tuned variants** are proposal-quality differences; the automatic
+   tests check the correctness invariants and quick energy/MSE behavior, not full convergence of
+   every scene or same-cost parity with the paper tables.
 
-  **Path length** is controlled by `<maxDepth>` (the renderer level node, shared with the other
-  renderers) or by the "Bounces (path length)" slider, and is the number of path *vertices*:
-  `1` = direct lighting only, `2` = camera vertex + the first indirect vertex (the pair that both
-  mode 4 techniques trace), `n > 2` = additionally `n - 2` BSDF + NEE bounces after the first
-  indirect vertex. Those deeper vertices are only generated by the BSDF technique, which is why
-  their contribution is added without an MIS weight (the guided technique never goes deeper, so
-  its pdf is zero for them - this matches the reference). The `<bounce>` node of older versions
-  is ignored; the value is derived from `<maxDepth>`.
-CMake already picks the directory up through its `file(GLOB_RECURSE ... src/*.*)`.
+## Verification entry points
 
-## Runtime controls (`VXPGSettings`)
-
-* **Max Frames**, **Frame**
-* **Rebuild Guiding** / **Enable Guiding**
-* **Bounces** (path length), **SPP**, **Extra Bounces** (bounces after the 1st indirect
-  vertex), **MIS Mode**
-* **Voxel Resolution** / **Superpixel Size** + **Rebuild Voxel Grid** (reallocates the grid,
-  the pixel records and the top-level tree)
-
-## Memory
-
-At 1280x720 with `N = 64`: voxel importance/count 2 MB, surface bounds 8 MB, pixel records
-59 MB, tree nodes 12.6 MB, top level tree 235 KB. Memory scales with `N^3` (tree + voxels) and
-with the render resolution (pixel records).
-
-## Files
-
-```
-VXPG/
-  VXPG.h / VXPG.cpp          renderer, descriptors, pass scheduling, UI
-  VXPGShaderio.h             push constant, binding enums, GPU structs
-  shaders/VXPGCommon.slang   voxel/Morton helpers, LBVH traversal, spherical quad sampling,
-                             guide sampling + guide pdf
-  shaders/VXPGPasses.slang   all compute passes except the integrator
-  shaders/VXPG.slang         the mode-4 integrator
-  README.md                  this file
-```
-
-## Validation status
-
-Verified on this machine (Release build, `staircase` and `veach-ajar-2`, 1280x720, voxel grid 64^3,
-superpixel size 32): the module builds and links, all 11 Slang entry points compile (both with
-`slangc` and with the runtime compiler), all passes execute without Vulkan errors or
-`VK_ERROR_DEVICE_LOST`, and both techniques of mode 4 produce the expected images.
-
-Measurements taken from a readback of the guiding buffers after a frame (`VXPG_DUMP_FRAME`):
-
-```
-litVoxels=195 totalVpls=4818 maxVpl=66 spixelsWithTotal=557/920
-rootIntensity=390   (light tree root, i.e. total injected power)
-topLevel[1]=0.357   (per superpixel top level tree root)
-```
-
-Rendered frames at 45 accumulated frames, `staircase`, 1 spp:
-
-| configuration | mean | std |
-| --- | --- | --- |
-| mode 4 (guide + BSDF, the deliverable) | 34.8 | 60.0 |
-| BSDF technique only | 25.3 | 59.3 |
-| guided technique only | 13.2 | 22.5 |
-
-The guided only image is visibly much smoother than the BSDF only image, which is the expected
-benefit of the guiding distribution (the BSDF technique is the high variance one, and the mode 4
-combination is the biased-free mix used by the reference).
-
-Two bugs were found and fixed during this validation, they are worth remembering because both
-silently disable the guiding:
-
-1. **Pass order matters for the injection.** The injection pass must build its payload from a real
-   intersection (it now traces its own primary ray, like the integrator). Deriving the payload from
-   the cached pixel record alone produced a wrong `outgoing`/normal pair (`dot(outgoing, normal) < 0`),
-   so `BSDF_SAMPLE` returned a zero BSDF and no VPL was ever injected.
-2. **The per superpixel heap reduction started one level too low.** The 32 cluster leaves live at
-   `offset + 32 .. offset + 63`, so the bottom up sum has to start at node 31 (not 15); otherwise
-   `topLevelTree[offset + 1]` stays 0 and `VXPG_SampleTopLevelTree` always fails.
-
-## Debug helpers (only active when the environment variables are set)
-
-| variable | meaning |
-| --- | --- |
-| `VXPG_STAGE_MASK` | bit mask of the pass groups to run: 1 vbuffer, 2 light injection, 4 geometry injection, 8 light tree, 16 superpixel, 32 integrator. Missing = all |
-| `VXPG_DEBUG` | debug output mode of the integrator: 1 = constant grey (checks the tonemap plumbing), 2 = Reinhard of the radiance without accumulation, 4 = disable the BSDF technique, 8 = disable the guided technique, 16 = guiding structure view (R: VPL count of the hit voxel, G: top level total, B: root intensity + cluster root availability), 32 = guide sampler view (R: valid sample, G: cluster selected, B: leaf reached) |
-| `VXPG_SAVE_FRAME` / `VXPG_SAVE_NAME` | save the tonemapped image of that frame index into the working directory |
-| `VXPG_DUMP_FRAME` / `VXPG_DUMP_FILE` | write a summary of the guiding buffers (injected VPL count, tree root intensity, per cluster roots, top level tree of superpixel 0, per superpixel totals, a few pixel records) to a text file |
-## Fixes applied while matching the reference behaviour
-
-1. **Tree intensities** are summed from the leaves to all ancestors with float atomics
-   (`vxpgTreeAccumulateMain`), because the reference's lock step child/parent handshake does not
-   guarantee that a child intensity is visible when the parent reads it; internal nodes stayed at
-   zero and most descents aborted.
-2. **Cluster roots** are computed deterministically, one thread per cluster, by descending from the
-   root to the lowest common ancestor of the cluster's contiguous leaf range
-   (`vxpgClusterRootsMain`). The reference's merge pass (retired here) left most clusters without a
-   root, so the top level tree referenced clusters that could not be sampled.
-3. **Path length** (`<maxDepth>`) is wired into the integrator: 1 = direct only, 2 = plus the first
-   indirect vertex (the pair both mode 4 techniques trace), n = plus n-2 BSDF + NEE bounces.
-4. **NEE on back facing vertices** is skipped: `VXPG_DirectLight` returns only the (already zeroed)
-   emissive term when `!payload.isExt`, so a back face can no longer receive light on the side the
-   path sees it from.
-5. **Light injection** rejects back facing second vertices and VPLs further away than
-   `2 * scene half extent` from the camera (`pushConstant.jitterRadius`), which keeps the injected
-   set reachable and close to the reference's camera centred clipmap.
-6. **Sane defaults / defensive parsing** for the `<VXPG>` block (64^3 voxels, 32 pixel superpixels,
-   clamped values, never throws) and an automatic superpixel size increase when the superpixel grid
-   would exceed 8192 entries.
-
-### Measured result (`veach-ajar-2`, 1280x720, 64^3, 45 accumulated frames, 1 spp)
-
-| configuration | image mean | table region mean |
-| --- | --- | --- |
-| mode 4 (guide + BSDF, the deliverable) | 64.3 | 51.1 |
-| guided technique only | 53.0 | 44.0 |
-| BSDF technique only | 15.6 | 7.5 |
-
-The two techniques add up to the combined image (15.6 + 53.0 ~ 64.3), i.e. the MIS weights form a
-consistent pair; before the two fixes above the guided technique contributed exactly zero and the
-image was simply the BSDF technique plus the wasted guided rays (which is why it looked dark and
-noisier than plain path tracing).
+- Debug + Release source/build hashes, backup manifest and commands live in
+  `论文/VRPG/实验结果/_protocol_assets/vxpg_faithful_20261226/`.
+- Gate 1 dumps (`gate1/`): pixelData/zero-frame safety, geometry-cache lifecycle, KMPP normal,
+  KMPP=0, forced fallback, PDF equality and delta-material energy.
+- Gate 2 dumps (`gate2/`): historical second-bounce-only counters/PDF/delta/depth-3 energy and
+  quality checks (superseded as "current deeper-guide" evidence by Gate 2b).
+- Gate 2b (`gate2b_all_deeper_bounces/`): per-depth counters/partitions/PDF/delta tests at
+  maxDepth=2/3/4/5, Release+Debug builds, and veach-ajar-2 depth3/4/5 guide-on/off energy,
+  same-depth local PT references, FLIP and MSE.
+- Gate 4-limited convergence (all-deeper-guided, six canonical static scenes, 1280×720,
+  maxDepth5, 2000-frame target/snapshot2001, VXPG only): see
+  `论文/VRPG/实验结果/E2_unbiased/vxpg_faithful_2000/`. This is a single-seed closeness check,
+  not a formal multi-seed unbiasedness or timing experiment.
+- No formal E3/E4/E5/E7/E8/E9/E10 rerun was started; that is Gate 4 and needs explicit user
+  confirmation.

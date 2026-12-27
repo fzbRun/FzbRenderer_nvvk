@@ -61,8 +61,6 @@ void LightInjection_VRPG::init() {
 
 }
 void LightInjection_VRPG::clean() {
-	// Debug builds create a GBuffer here; Feature::clean also destroys the descriptor packs and
-	// the pipeline layout created in init().
 	Feature::clean();
 
 	Application::allocator.destroyBuffer(hasGeometryNodeInfoBuffer);
@@ -165,8 +163,15 @@ void LightInjection_VRPG::updateDataPerFrame(VkCommandBuffer cmd) {
 
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)Application::sceneResource.bSceneInfo.address;
 
-	float angle = FzbRenderer::rand(pushConstant.randomFrameIndex) * glm::two_pi<float>();
-	pushConstant.randomRotateMatrix = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::vec3(0, 0, 1)));
+	if (VRPGRenderer::setting.rotateOutgoing)
+	{
+		float angle = FzbRenderer::rand(pushConstant.randomFrameIndex) * glm::two_pi<float>();
+		pushConstant.randomRotateMatrix = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::vec3(0, 0, 1)));
+	}
+	else
+	{
+		pushConstant.randomRotateMatrix = glm::mat3(1.0f);
+	}
 }
 void LightInjection_VRPG::render(VkCommandBuffer cmd) {
 	NVVK_DBG_SCOPE(cmd);

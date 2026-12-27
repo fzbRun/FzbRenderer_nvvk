@@ -6,6 +6,7 @@
 #include "feature/Feature.h"
 #include "common/Image/Image.h"
 #include "./FLIPShaderio.h"
+#include "./FLIPPooling.h"
 
 #include <filesystem>
 
@@ -29,8 +30,15 @@ struct FLIPCreateInfo {
 	nvvk::Image testImage{};				// 被测图
 	std::filesystem::path referenceImagePath{};	// 可选：从文件加载参考图（会被 Image 类上传）
 	float pixelsPerDegree = 67.0f;			// 观察条件，默认 4K / 0.69m / 0.70m
-	bool referenceIsSRGB = true;			// 输入是否为 sRGB 编码（LDR）
+	// 输入是否为 sRGB 编码（LDR）。为 true 时由 flipPreprocess.slang 做 sRGB->linear 转换，
+	// 因此输入 nvvk::Image 必须以 UNORM 上传，**不能**用 *_SRGB 格式：sRGB 格式的纹理在采样时
+	// 会被硬件再解码一次，导致双重 sRGB 解码（E0 校准实测 mean FLIP 0.1287 vs 官方 0.1597）。
+	bool referenceIsSRGB = true;
 	bool testIsSRGB = true;
+	// Debug/validation override: when set, this PNG is used as the test image every frame instead of
+	// the renderer's current tonemapped output. Used to cross-check the in-engine wiring against
+	// flip_offline.exe on the official reference.png/test.png pair.
+	std::filesystem::path testImagePath{};
 };
 
 /*
@@ -60,6 +68,16 @@ public:
 	void render(VkCommandBuffer cmd);
 	void evaluate(VkCommandBuffer cmd);
 	void evaluate(VkCommandBuffer cmd, nvvk::Image referenceImage, nvvk::Image testImage);
+
+	// --- In-engine per-frame evaluation (E1) -----------------------------------------------------
+	// evaluateFrame(): uses the *current* frame's tonemapped image as the test image (unless a
+	// testImagePath override is set), records the FLIP pass and remembers the frame index.
+	// pollStats(): must be called one frame later (after the GPU finished the frame). It reads the
+	// result image back, pools it and prints
+	//   FLIP: frame=<i> wmedian=.. mean=.. q25=.. q75=.. min=.. max=..
+	void evaluateFrame(VkCommandBuffer cmd, nvvk::Image currentTonemapped);
+	void pollStats();
+	bool hasPendingStats() const { return statsPending; }
 
 	// 输入图改变时调用（例如每帧双缓冲切换），只更新描述符，不重建纹理
 	void resize(VkCommandBuffer cmd, const VkExtent2D& size, nvvk::Image referenceImage, nvvk::Image testImage);
@@ -104,6 +122,14 @@ private:
 
 	// 通过 referenceImagePath 加载参考图时，用它持有纹理生命周期
 	FzbRenderer::Image referenceImageFile;
+	// testImagePath 覆盖时用它持有 test 纹理
+	FzbRenderer::Image testImageFile;
+
+	bool     testImageOverride = false;
+	bool     statsPending = false;
+	int      statsPendingFrame = -1;
+	nvvk::Buffer statsReadbackBuffer{};
+	VkDeviceSize statsReadbackSize = 0;
 
 	VkShaderEXT computeShader_preprocess{};
 	VkShaderEXT computeShader_horizontal{};

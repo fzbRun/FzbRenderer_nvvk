@@ -61,6 +61,19 @@ namespace FzbRenderer {
 
     void printfMat4(glm::mat4* matrix);
     float rand(uint32_t seed);
+
+    // ---- Screenshot / save-frame unification (E0, experiments-spec 2.2) ----
+    // Priority: FZB_SAVE_FRAME (generic) > rendererEnvVar (e.g. "VRPG_SAVE_FRAME") > xmlSaveFrame.
+    // Returns -1 when no snapshot is requested. Values are clamped to [-1, MAX_FRAME].
+    int  resolveSaveFrame(int xmlSaveFrame, const char* rendererEnvVar);
+    bool shouldSaveFrame(int frameIndex, int resolvedFrame);
+    // Absolute path next to the executable, so every renderer writes into the same directory.
+    std::string snapshotPath(const char* fileName);
+    // One PNG writer shared by the renderers (the image is already tonemapped).
+    void saveToneMappedToFile(const std::string& path, VkImage image, VkExtent2D size);
+    // FZB_EXIT_AFTER_SAVE=1: close the application right after a snapshot was written (graceful
+    // shutdown for the experiment runs instead of terminating the process from outside).
+    void requestExitAfterSnapshot();
     
     nvvk::Buffer createStagingBuffer(size_t bufferSize, size_t dataSize, const void* data);
     void GetMemoryWin32HandleKHR(VkMemoryGetWin32HandleInfoKHR* handleInfo, HANDLE* handle);

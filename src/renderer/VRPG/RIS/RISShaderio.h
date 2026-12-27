@@ -9,7 +9,7 @@
 #define FZBRENDERER_VRPG_RIS_SHADER_IO_H
 NAMESPACE_SHADERIO_BEGIN()
 
-#define OUTGOING_COUNT_VRPG 64		// number of outgoing direction bins per cluster
+#define OUTGOING_COUNT_VRPG 32		// number of outgoing direction bins per cluster
 #define HITTEST_COUNT_VRPG 8		// visibility samples per candidate
 #define LIGHTCUT_RELATIVE_ERROR_VRPG 0.01f
 #define LIGHTCUT_MAX_ITERATION_VRPG 20

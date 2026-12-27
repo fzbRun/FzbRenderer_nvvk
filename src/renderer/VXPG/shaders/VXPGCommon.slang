@@ -1,14 +1,22 @@
 // VXPG - shared Slang helpers of the voxel path guiding port.
 //
 // Layout of the guiding data (see README.md for the mapping to the reference):
-//   * cubic voxel grid of voxelResolution^3 cells over the scene AABB cube
+//   * cubic voxel grid of voxelResolution^3 cells over the scene domain cube
 //   * per voxel: packed irradiance sum + VPL count + sub-voxel surface AABB
-//   * light tree: LBVH over the Morton ordered voxel slots (leaf == voxel slot)
-//   * 32 clusters = contiguous Morton ranges, used by the per superpixel top level tree
+//   * light tree: perfect balanced binary tree over leaf slots 0..N-1; each KMPP/Morton
+//     cluster owns an aligned block of N/32 slots, hence an exact subtree
+//   * first bounce: per-superpixel top-level + cluster root + spherical sub-box sampling;
+//     second bounce: global root power distribution (no visibility/Tbar)
 #pragma once
 
 #include "feature/PathTracing/shaders/pathTracingCommon.slang"
 #include "renderer/VXPG/VXPGShaderio.h"
+
+// VXPG-I1: the integrator compilation overrides this with its compile-time flags
+// (2561 for the hot entry); every other shader sees the runtime push constant.
+#ifndef VXPG_INTEGRATOR_FLAGS
+#define VXPG_INTEGRATOR_FLAGS (pushConst.flags)
+#endif
 
 [[vk::push_constant]] ConstantBuffer<VXPGPushConstant, ScalarDataLayout> pushConst;
 
@@ -38,7 +46,21 @@ RWStructuredBuffer<uint> pixelSpixelId;
 [[vk::binding(VXPGStaticBindingPoints::ePixelCompact)]]
 RWStructuredBuffer<VXPGPixelCompact> pixelCompact; // spixelCount entries
 [[vk::binding(VXPGStaticBindingPoints::eSpixelClusterWeight)]]
-RWStructuredBuffer<int> spixelClusterWeight;   // spixelCount * VXPG_CLUSTER_COUNT, fixed point 1/1000
+RWStructuredBuffer<float> spixelClusterWeight;   // spixelCount*32, strict Tbar * SV total power
+[[vk::binding(VXPGStaticBindingPoints::eSpixelSvThroughput)]]
+RWStructuredBuffer<float> spixelSvThroughput;    // spixelCount*32, Eq.(8) 32-pair Tbar
+[[vk::binding(VXPGStaticBindingPoints::eSpixelMemberList)]]
+RWStructuredBuffer<uint> spixelMemberList;       // valid shading pixels grouped by SP
+[[vk::binding(VXPGStaticBindingPoints::eSpixelMemberCursor)]]
+RWStructuredBuffer<uint> spixelMemberCursor;     // count, then fill cursor
+[[vk::binding(VXPGStaticBindingPoints::eSpixelMemberOffset)]]
+RWStructuredBuffer<uint> spixelMemberOffset;     // prefix offsets, spixelCount+1
+[[vk::binding(VXPGStaticBindingPoints::eSvVplList)]]
+RWStructuredBuffer<uint> svVplList;              // injected VPL pixel ids grouped by SV
+[[vk::binding(VXPGStaticBindingPoints::eSvVplCursor)]]
+RWStructuredBuffer<uint> svVplCursor;            // count, then fill cursor, 32
+[[vk::binding(VXPGStaticBindingPoints::eSvVplOffset)]]
+RWStructuredBuffer<uint> svVplOffset;            // prefix offsets, 33
 // Leaf order indirection. The light tree leaves are indexed by "slot"; a slot maps to a voxel
 // through these two buffers instead of the Morton order directly, so the leaf order can later be
 // reordered by the visibility clustering (KMPP) while every sampler keeps working unchanged.
@@ -53,7 +75,7 @@ RWStructuredBuffer<float4> repSP;              // VXPG_REP_SP_COUNT: xyz positio
 [[vk::binding(VXPGStaticBindingPoints::eVoxelSignature)]]
 RWStructuredBuffer<uint4> voxelSignature;      // N^3: 128 bit visibility signature
 [[vk::binding(VXPGStaticBindingPoints::eLitVoxelList)]]
-RWStructuredBuffer<uint> litVoxelList;         // VXPG_KMPP_MAX_VOXELS: compact lit voxel list
+RWStructuredBuffer<uint> litVoxelList;         // voxelCount: compact list covering every lit voxel
 [[vk::binding(VXPGStaticBindingPoints::eLitVoxelCount)]]
 RWStructuredBuffer<uint> litVoxelCount;        // 1 entry
 [[vk::binding(VXPGStaticBindingPoints::eClusterCentroid)]]
@@ -68,9 +90,12 @@ RWStructuredBuffer<VXPGSpixelAccum> spixelAccum;  // spixelCount: SLIC cluster s
 RWStructuredBuffer<int> spixelClusterTotal; // spixelCount entries, fixed point 1/1000
 [[vk::binding(VXPGStaticBindingPoints::eGlobalInfo)]]
 RWStructuredBuffer<VXPGGlobalInfo> globalInfo;
+[[vk::binding(VXPGStaticBindingPoints::eVXPGDiagnostics)]]
+RWStructuredBuffer<uint> diagnostics;          // per-frame debug counters (reset before the integrator)
 
 #define VXPG_INVALID_INDEX 0xffffffffu
 #define VXPG_PI 3.14159265358979323846
+// Diagnostics layout (per bounce depth) is shared with C++ in VXPGShaderio.h.
 
 //------------------------------------------------------------------------------------------
 // Voxel grid mapping (identical to the reference VoxelTexInfo)
@@ -476,37 +501,26 @@ float VXPG_PdfSampleSphericalVoxel(float3 center, float3 extend, float3 refPoint
 //------------------------------------------------------------------------------------------
 // Voxel query helpers
 //------------------------------------------------------------------------------------------
-// Unpack the sub-voxel surface AABB of a voxel (world space). Falls back to the full voxel
-// when the geometry injection did not write anything (packed min = 0, max = 0xffffffff).
-void VXPG_VoxelSurfaceBounds(int3 v, out float3 bmin, out float3 bmax)
+// Unpack the clipped-surface AABB of a voxel (world space). The geometry pass writes the
+// fourth packed max component as the number of non-empty clipped polygons merged into the
+// voxel. A missing bound is an explicit invalid state (false), never a whole-voxel fallback.
+bool VXPG_VoxelSurfaceBounds(int3 v, out float3 bmin, out float3 bmax)
 {
     uint flat = VXPG_FlatIndex(v);
+    bmin = float3(0.0);
+    bmax = float3(0.0);
+    if (voxelBoundMax[flat * 4 + 3] == 0u) return false;
     float3 vmin = VXPG_VoxelMin(v);
     float3 vmax = VXPG_VoxelMax(v);
     float3 ext = vmax - vmin;
-    float3 pmin = float3(voxelBoundMin[flat * 4 + 0], voxelBoundMin[flat * 4 + 1], voxelBoundMin[flat * 4 + 2]) / float(0xffffffffu);
-    float3 pmax = float3(voxelBoundMax[flat * 4 + 0], voxelBoundMax[flat * 4 + 1], voxelBoundMax[flat * 4 + 2]) / float(0xffffffffu);
+    // Geometry injection packs floor(min * kMaxQuant) / ceil(max * kMaxQuant); using the
+    // same exact float scale here keeps the decoded bounds outward-conservative.
+    const float kMaxQuant = 4294967040.0f;
+    float3 pmin = float3(voxelBoundMin[flat * 4 + 0], voxelBoundMin[flat * 4 + 1], voxelBoundMin[flat * 4 + 2]) / kMaxQuant;
+    float3 pmax = float3(voxelBoundMax[flat * 4 + 0], voxelBoundMax[flat * 4 + 1], voxelBoundMax[flat * 4 + 2]) / kMaxQuant;
     bmin = vmin + saturate(pmin) * ext;
     bmax = vmin + saturate(pmax) * ext;
-
-    // Only truly unwritten bounds (the geometry pass never merged anything here) fall back to the
-    // full voxel. A wall / floor patch is legitimately a *thin slab*: falling back to the whole
-    // voxel in that case made the guide aim into the empty volume of the cube (most samples were
-    // then rejected by the semi-NEE test) and inflated the solid angle used by the pdf, which
-    // over-estimated the guided contribution by several times.
-    const uint written = voxelBoundMax[flat * 4 + 0] | voxelBoundMax[flat * 4 + 1] | voxelBoundMax[flat * 4 + 2];
-    if (written == 0u && all(pmin >= 1.0))
-    {
-        bmin = vmin;
-        bmax = vmax;
-    }
-    else
-    {
-        // Never let an axis collapse completely, the spherical quad needs a positive extent.
-        const float3 minThickness = float3(1e-4) * ext;
-        bmax = max(bmax, bmin + minThickness);
-        bmin = min(bmin, bmax - minThickness);
-    }
+    return true;
 }
 
 // Face area of a full voxel. Only used to keep the fixed point accumulation in a stable numeric
@@ -523,7 +537,7 @@ float VXPG_VoxelReferenceArea()
 float VXPG_VoxelSurfaceArea(int3 voxel)
 {
     float3 bmin, bmax;
-    VXPG_VoxelSurfaceBounds(voxel, bmin, bmax);
+    if (!VXPG_VoxelSurfaceBounds(voxel, bmin, bmax)) return 0.0f;
     const float3 e = max(bmax - bmin, float3(0.0));
     return max(e.x * e.y, max(e.y * e.z, e.z * e.x));
 }
@@ -622,13 +636,19 @@ float3 VXPG_RayMiss(float3 rayDirection)
     return sceneInfo.backgroundColor;
 }
 
+bool VXPG_IsDeltaMaterial(BSDFMaterial material)
+{
+    return (material.type == MaterialType::Conductor) || (material.type == MaterialType::Dielectric);
+}
+
 void VXPG_MakePayload(inout CallablePayload payload, const in VXPGPixelData hit, float3 outgoing, uint seed, SceneInfo sceneInfo)
 {
     payload.material = sceneInfo.materials[asuint(hit.normalMaterial.w)];
     payload.hitPos = hit.position.xyz;
     payload.hitNormal = hit.normalMaterial.xyz;
     payload.outgoing = outgoing;
-    payload.isExt = hit.texCoordsIsExt.w == 1.0f;
+      payload.isExt = true;   // primary payload: PT path state starts outside
+    payload.isDelta = false;
     payload.randomSeed = seed;
     payload.bsdf = float3(0.0, 0.0, 0.0);
     payload.pdf = 1.0;
@@ -649,7 +669,8 @@ void VXPG_MakePayload(inout CallablePayload payload, VXPGHit hit, float3 outgoin
     payload.hitPos = hit.position;
     payload.hitNormal = hit.normal;
     payload.outgoing = outgoing;
-    payload.isExt = hit.frontFacing;
+      payload.isExt = true;   // default; secondary call sites propagate the previous segment
+    payload.isDelta = false;
     payload.randomSeed = seed;
     payload.bsdf = float3(0.0, 0.0, 0.0);
     payload.pdf = 1.0;
@@ -670,6 +691,7 @@ void VXPG_MakePayload(inout CallablePayload payload, VXPGHit hit, float3 outgoin
 struct VXPGGuideSample
 {
     bool   valid;
+    uint   rejectReason;   // 0 = accepted; see VXPG_DIAG_GUIDE_* counters for the first-bounce reject reasons
     float3 direction;
     float3 aabbMin;
     float3 aabbMax;
@@ -695,7 +717,7 @@ int VXPG_ClusterOfLeafSlot(uint slot)
     uint flat = leafVoxel[slot];
     if (flat == VXPG_INVALID_INDEX)
         return -1;
-    uint cluster = ((pushConst.flags & 512) != 0) ? voxelCluster[flat] : VXPG_ClusterOfSlot(slot);
+    uint cluster = ((VXPG_INTEGRATOR_FLAGS & 512) != 0) ? voxelCluster[flat] : VXPG_ClusterOfSlot(slot);
     return int(min(cluster, uint(VXPG_CLUSTER_COUNT) - 1u));
 }
 
@@ -835,6 +857,28 @@ int VXPG_SampleSpixelFuzzy(int2 pixel, float3 shadingPos, float3 shadingNormal, 
     return ids[0];
 }
 
+// Superpixel mixture used by both guide pdf functions. It has to mirror the sampler:
+// fuzzy mode samples one of the 4 nearest superpixels (Eq. 5), otherwise the single id
+// assigned to the pixel. Using the 4-entry mixture unconditionally made the pdf disagree
+// with the sampler when VXPG_FUZZY=0.
+int VXPG_GuideMixture(int2 pixel, float3 shadingPos, float3 shadingNormal, out int ids[4], out float weights[4])
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        ids[i] = -1;
+        weights[i] = 0.0;
+    }
+    if ((VXPG_INTEGRATOR_FLAGS & 2048) != 0)
+        return VXPG_SpixelMixture(pixel, shadingPos, shadingNormal, ids, weights);
+
+    const int sp = VXPG_SelectSpixel(pixel);
+    if (sp < 0 || sp >= pushConst.spixelCount)
+        return 0;
+    ids[0] = sp;
+    weights[0] = 1.0;
+    return 1;
+}
+
 // Marginal superpixel -> cluster probability of the fuzzy mixture.
 float VXPG_TopLevelProbabilityMixture(int ids[4], float weights[4], int cluster)
 {
@@ -850,6 +894,7 @@ VXPGGuideSample VXPG_SampleVoxelGuiding(int2 pixel, float3 shadingPos, float3 sh
 {
     VXPGGuideSample result;
     result.valid = false;
+    result.rejectReason = VXPG_DIAG_GUIDE_OTHER_INVALID;
     result.direction = float3(0.0, 0.0, 1.0);
     result.aabbMin = float3(1e30);
     result.aabbMax = float3(-1e30);
@@ -864,7 +909,7 @@ VXPGGuideSample VXPG_SampleVoxelGuiding(int2 pixel, float3 shadingPos, float3 sh
     int ids[4];
     float weights[4];
     int spixel;
-    if ((pushConst.flags & 2048) != 0)
+    if ((VXPG_INTEGRATOR_FLAGS & 2048) != 0)
     {
         spixel = VXPG_SampleSpixelFuzzy(pixelJittered, shadingPosJittered, shadingNormal, seed, ids, weights);
     }
@@ -912,34 +957,37 @@ VXPGGuideSample VXPG_SampleVoxelGuiding(int2 pixel, float3 shadingPos, float3 sh
         return result;
     int3 voxel = VXPG_SlotVoxel(slot);
     if (all(voxel == currentVoxel))
+    {
+        result.rejectReason = VXPG_DIAG_GUIDE_SAME_VOXEL;
         return result;
+    }
 
-    // 3) sample a direction within the surface sub-voxel.
-    // The target box is jittered inside the voxel: the aimed surface patch then moves from sample
-    // to sample (and therefore from frame to frame), so a systematically occluded patch can no
-    // longer imprint a fixed voxel sized patch on the shaded surfaces. Sampling and pdf use the
-    // same jittered box, so the density stays exact.
+    // 3) sample a direction within the conservative unshifted surface sub-box.
+    // Sampling and both pdf functions use exactly the same unshifted box, so the density is
+    // the density the sampler actually used and the support is not lost to a box shift.
     float3 bmin, bmax;
-    VXPG_VoxelSurfaceBounds(voxel, bmin, bmax);
+    if (!VXPG_VoxelSurfaceBounds(voxel, bmin, bmax))
+    {
+        result.rejectReason = VXPG_DIAG_GUIDE_OTHER_INVALID;
+        return result;
+    }
     float3 center = 0.5 * (bmin + bmax);
     float3 extend = max(0.5 * (bmax - bmin), float3(1e-6));
-    // Jitter the target box inside the voxel only as far as it still fits, so the aimed point
-    // moves between samples (dithering the voxel grid) while the direction stays inside the voxel
-    // that the semi-NEE acceptance test uses. This keeps the brightness unchanged.
-    const float3 boxExtent = 2.0 * extend;
-    const float3 boxShift = VXPG_VoxelBoxShift(pixel, boxExtent);
     float sphPdf = 0.0f;
     float rnd0 = rand(seed);
     float rnd1 = rand(seed);
     float rnd2 = rand(seed);
-    // Sampled from the *real* shading point: the jitter only moved the lookup position, so the
-    // aimed solid angle and the returned density stay consistent with the acceptance test.
-    center += boxShift;
+    // Sampled from the *real* shading point; the aimed solid angle and returned density use the
+    // same unshifted box as the acceptance test.
     float3 dir = VXPG_SampleSphericalVoxel(center, extend, shadingPos, float3(rnd0, rnd1, rnd2), sphPdf);
     if (sphPdf <= 0.0f)
+    {
+        result.rejectReason = VXPG_DIAG_GUIDE_OTHER_INVALID;
         return result;
+    }
 
     result.valid = true;
+    result.rejectReason = 0u;
     result.direction = dir;
     result.aabbMin = VXPG_VoxelMin(voxel);
     result.aabbMax = VXPG_VoxelMax(voxel);
@@ -965,7 +1013,7 @@ float VXPG_PdfVoxelGuiding(int2 pixel, int3 voxel, int3 currentVoxel, float3 sha
 
     int ids[4];
     float weights[4];
-    if (VXPG_SpixelMixture(pixel, shadingPos, shadingNormal, ids, weights) == 0) return 0.0f;
+    if (VXPG_GuideMixture(pixel, shadingPos, shadingNormal, ids, weights) == 0) return 0.0f;
     int cluster = VXPG_ClusterOfLeafSlot(slot);
     if (cluster < 0) return 0.0f;
     int clusterRoot = clusterRoots[cluster];
@@ -978,11 +1026,10 @@ float VXPG_PdfVoxelGuiding(int2 pixel, int3 voxel, int3 currentVoxel, float3 sha
     if (voxelProb <= 0.0f) return 0.0f;
 
     float3 bmin, bmax;
-    VXPG_VoxelSurfaceBounds(voxel, bmin, bmax);
+    if (!VXPG_VoxelSurfaceBounds(voxel, bmin, bmax)) return 0.0f;
     float3 center = 0.5 * (bmin + bmax);
     float3 extend = max(0.5 * (bmax - bmin), float3(1e-6));
-    // The sampler aims at the same deterministic shifted box, so the density is evaluated there.
-    center += VXPG_VoxelBoxShift(pixel, 2.0 * extend);
+    // The sampler and pdf both use the same unshifted conservative surface sub-box.
     float sphPdf = VXPG_PdfSampleSphericalVoxel(center, extend, shadingPos);
 
     return clusterProb * voxelProb * sphPdf;
@@ -994,7 +1041,8 @@ float VXPG_PdfVoxelGuiding(int2 pixel, int3 voxel, int3 currentVoxel, float3 sha
 RayDesc VXPG_SpawnRay(float3 origin, float3 normal, float3 direction)
 {
     RayDesc ray;
-    ray.Origin = offsetRay(origin, normal);
+    // PT path-ray convention (VXPG-local only): step 1 mm along the ray direction.
+    ray.Origin = origin + 0.001f * normalize(direction);
     ray.Direction = normalize(direction);
     ray.TMin = 0.001;
     ray.TMax = INFINITE;
@@ -1037,15 +1085,12 @@ float3 VXPG_DirectLight(inout CallablePayload payload, SceneInfo sceneInfo)
                 continue;
 
             RayDesc shadowRay;
-            shadowRay.Origin = payload.hitPos + 1e-5f * sampleDir;
+            shadowRay.Origin = payload.hitPos + payload.hitNormal * 0.0001f;
             shadowRay.Direction = sampleDir;
             shadowRay.TMin = max(pushConst.neeTMin, 1e-6);
             shadowRay.TMax = INFINITE;
 
-            HitTestPayload shadowPayload;
-            shadowPayload.distance = MISS_DISTANCE;
-            hitTestTraceRay(shadowRay, shadowPayload);
-            if (shadowPayload.distance != MISS_DISTANCE)
+            if (hitTestTraceRayOccluded(shadowRay))
                 continue;
 
             payload.directionLightDir = light.direction;
@@ -1058,45 +1103,158 @@ float3 VXPG_DirectLight(inout CallablePayload payload, SceneInfo sceneInfo)
     return emissive + payload.directionLightRadiance;
 }
 
+// VXPG-local PT-style directional NEE (no shared PT/VRPG changes).
+// Matches the PT NEE-off convention used by the reference: origin offset 0.001 along the
+// light direction, TMin 0.001, and no isExt/backface early-out. Non-dielectrics only skip
+// grazing light (cosine <= 0.001). BSDF_SAMPLE also advances the payload's random stream and
+// multiplies directionLightRadiance for the next continuation vertex.
+float3 VXPG_DirectionalLightPT(inout CallablePayload payload, SceneInfo sceneInfo)
+{
+    payload.directionLightRadiance = float3(0.0, 0.0, 0.0);
+    const bool isDielectric = payload.material.type == uint(MaterialType::Dielectric)
+                           || payload.material.type == uint(MaterialType::RoughDielectric);
+    const uint lightNum = min(sceneInfo.numLights, NEE_MAX_SAMPLE_NUM);
+    for (int lightIndex = 0; lightIndex < lightNum; ++lightIndex)
+    {
+        Light light = sceneInfo.lights[lightIndex];
+        if (light.type != uint(LightType::Direction))
+            continue;
+
+        const float3 sampleDir = normalize(-light.direction);
+        const float cosine = dot(sampleDir, payload.hitNormal);
+        if (!isDielectric && cosine <= 0.001f)
+            continue;
+
+        RayDesc shadowRay;
+        shadowRay.Origin = payload.hitPos + payload.hitNormal * 0.0001f;
+        shadowRay.Direction = sampleDir;
+        shadowRay.TMin = max(pushConst.neeTMin, 1e-6);
+        shadowRay.TMax = INFINITE;
+
+        if (hitTestTraceRayOccluded(shadowRay))
+            continue;
+
+        payload.directionLightDir = light.direction;
+        payload.directionLightRadiance = light.color * light.intensity * cosine;
+        break;
+    }
+    const float3 emissive = payload.material.emissive;
+    BSDF_SAMPLE(payload);
+    return emissive + payload.directionLightRadiance;
+}
+
 //------------------------------------------------------------------------------------------
-// Smooth guide density used for the MIS weights. The exact density (VXPG_PdfVoxelGuiding)
-// contains the per voxel intensity ratio I_leaf / I_clusterRoot, which jumps between 0 and a
-// large value for neighbouring voxels; using it directly as a MIS weight paints the BSDF
-// contribution with the voxel grid (the visible squares). The ratio is therefore clamped to a
-// narrow range here. Both techniques use this same weight function while their contributions are
-// still divided by the exact densities, so the weights sum to one per direction and the combined
-// estimator stays consistent; only the split between the two techniques changes.
-float VXPG_PdfVoxelGuidingSmooth(int2 pixel, int3 voxel, int3 currentVoxel, float3 shadingPos, float3 shadingNormal)
+// Second-bounce VXPG power guide (paper Section 5.5). The second bounce reuses the
+// first-bounce bounding voxel structure, but selects a voxel from the GLOBAL power tree
+// (Eq. 7) instead of the per-superpixel visibility-aware Tbar * power tree. The traversal
+// starts at the actual global root 0, which covers every positive leaf.
+//------------------------------------------------------------------------------------------
+bool VXPG_RayIntersectsAABB(float3 origin, float3 direction, float3 bmin, float3 bmax)
+{
+    if (any(isnan(direction)) || any(isinf(direction))) return false;
+    const float e = 1e-6;
+    float tEnter = 0.0;
+    float tExit = 1e30;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const float o = origin[axis];
+        const float d = direction[axis];
+        const float mn = bmin[axis] - e;
+        const float mx = bmax[axis] + e;
+        if (abs(d) < 1e-8)
+        {
+            if (o < mn || o > mx) return false;
+            continue;
+        }
+        const float inv = 1.0 / d;
+        float a = (mn - o) * inv;
+        float b = (mx - o) * inv;
+        if (a > b) { const float tmp = a; a = b; b = tmp; }
+        tEnter = max(tEnter, a);
+        tExit = min(tExit, b);
+        if (tEnter > tExit) return false;
+    }
+    return tExit >= tEnter;
+}
+
+VXPGGuideSample VXPG_SamplePowerVoxelGuiding(float3 shadingPos, int3 currentVoxel, inout uint seed)
+{
+    VXPGGuideSample result;
+    result.valid = false;
+    result.rejectReason = VXPG_DIAG_GUIDE_OTHER_INVALID;
+    result.direction = float3(0.0, 0.0, 1.0);
+    result.aabbMin = float3(1e30);
+    result.aabbMax = float3(-1e30);
+    result.voxel = int3(0, 0, 0);
+    result.pdf = 0.0;
+
+    if (!(treeNodes[0].intensity > 0.0f)) return result;
+    float voxelProb = 0.0f;
+    const uint leaf = VXPG_TraverseTree(0u, rand(seed), voxelProb);
+    if (leaf == VXPG_INVALID_INDEX || leaf >= VXPG_NodeCount() || !(voxelProb > 0.0f))
+        return result;
+    const uint slot = treeNodes[leaf].voxelSlot;
+    if (slot == VXPG_INVALID_INDEX || slot >= VXPG_LeafCount()) return result;
+    if (leafVoxel[slot] == VXPG_INVALID_INDEX) return result;
+    if (leaf != VXPG_LeafNodeIndex(slot)) return result;
+    const int3 voxel = VXPG_SlotVoxel(slot);
+    if (all(voxel == currentVoxel))
+    {
+        result.rejectReason = VXPG_DIAG_GUIDE_SAME_VOXEL;
+        return result;
+    }
+
+    float3 bmin, bmax;
+    if (!VXPG_VoxelSurfaceBounds(voxel, bmin, bmax))
+    {
+        result.rejectReason = VXPG_DIAG_GUIDE_OTHER_INVALID;
+        return result;
+    }
+    const float3 center = 0.5 * (bmin + bmax);
+    const float3 extend = max(0.5 * (bmax - bmin), float3(1e-6));
+    float sphPdf = 0.0f;
+    const float3 dir = VXPG_SampleSphericalVoxel(center, extend, shadingPos,
+                                                 float3(rand(seed), rand(seed), rand(seed)), sphPdf);
+    if (!(sphPdf > 0.0f) || any(isnan(dir)))
+    {
+        result.rejectReason = VXPG_DIAG_GUIDE_OTHER_INVALID;
+        return result;
+    }
+
+    result.valid = true;
+    result.rejectReason = 0u;
+    result.direction = dir;
+    result.aabbMin = VXPG_VoxelMin(voxel);
+    result.aabbMax = VXPG_VoxelMax(voxel);
+    result.voxel = voxel;
+    result.pdf = voxelProb * sphPdf;
+    return result;
+}
+
+// Exact solid-angle density of the global power guide at direction (from shadingPos). The
+// density is nonzero only when the ray passes through the same conservative surface sub-box
+// used by VXPG_SamplePowerVoxelGuiding and the hit voxel owns a positive leaf.
+float VXPG_PdfVoxelGuidingPower(float3 shadingPos, int3 currentVoxel, int3 voxel, float3 direction)
 {
     if (all(voxel == currentVoxel)) return 0.0f;
     const int res = VXPG_VoxelResolution();
     if (any(voxel < int3(0, 0, 0)) || any(voxel >= int3(res, res, res))) return 0.0f;
+    if (any(isnan(direction)) || any(isinf(direction))) return 0.0f;
 
     const uint slot = VXPG_VoxelLeafSlot(voxel);
-    if (slot == VXPG_INVALID_INDEX) return 0.0f;
+    if (slot == VXPG_INVALID_INDEX || slot >= VXPG_LeafCount()) return 0.0f;
+    if (leafVoxel[slot] != VXPG_FlatIndex(voxel)) return 0.0f;
     const uint leaf = VXPG_LeafNodeIndex(slot);
-    if (leaf >= VXPG_NodeCount()) return 0.0f;
-
-    int ids[4];
-    float weights[4];
-    if (VXPG_SpixelMixture(pixel, shadingPos, shadingNormal, ids, weights) == 0) return 0.0f;
-    const int cluster = VXPG_ClusterOfLeafSlot(slot);
-    if (cluster < 0) return 0.0f;
-    const int clusterRoot = clusterRoots[cluster];
-    if (clusterRoot < 0) return 0.0f;
-
-    const float clusterProb = VXPG_TopLevelProbabilityMixture(ids, weights, cluster);
-    if (clusterProb <= 0.0f) return 0.0f;
-
-    float ratio = 0.0f;
-    const float rootIntensity = treeNodes[uint(clusterRoot)].intensity;
-    if (rootIntensity > 0.0f) ratio = clamp(treeNodes[leaf].intensity / rootIntensity, 0.05, 1.0);
+    if (leaf >= VXPG_NodeCount() || !(treeNodes[leaf].intensity > 0.0f)) return 0.0f;
+    if (!(treeNodes[0].intensity > 0.0f)) return 0.0f;
+    const float voxelProb = VXPG_TreePathProbability(0u, leaf);
+    if (!(voxelProb > 0.0f)) return 0.0f;
 
     float3 bmin, bmax;
-    VXPG_VoxelSurfaceBounds(voxel, bmin, bmax);
+    if (!VXPG_VoxelSurfaceBounds(voxel, bmin, bmax)) return 0.0f;
+    if (!VXPG_RayIntersectsAABB(shadingPos, direction, bmin, bmax)) return 0.0f;
+    const float3 center = 0.5 * (bmin + bmax);
     const float3 extend = max(0.5 * (bmax - bmin), float3(1e-6));
-    // Same deterministic box shift as the sampler: the MIS weight then sees the density of the box
-    // that was actually aimed at (this only improves the balance between the two techniques).
-    const float3 center = 0.5 * (bmin + bmax) + VXPG_VoxelBoxShift(pixel, 2.0 * extend);
-    return clusterProb * ratio * VXPG_PdfSampleSphericalVoxel(center, extend, shadingPos);
+    const float sphPdf = VXPG_PdfSampleSphericalVoxel(center, extend, shadingPos);
+    return voxelProb * sphPdf;
 }

@@ -36,14 +36,16 @@ void vxpgVBufferMain(uint2 threadIndex : SV_DispatchThreadID){
     // The VPL voxel and the throughput were produced by the injection pass that ran just before
     // this pass (from the previous frame's samples), so they have to survive this overwrite.
     const uint previousVplVoxel = previous.info.z;
-    const float previousVplThroughput = previous.vplPos.w;
+    const float4 previousVplPosition = previous.vplPos;
+    const float4 previousVplNormal = previous.vplNormal;
 
     VXPGPixelData pd;
     pd.position = float4(0.0);
     pd.normalMaterial = float4(0.0);
-    pd.vplPos = float4(0.0, 0.0, 0.0, previousVplThroughput);
+    pd.vplPos = previousVplPosition;
     pd.info = uint4(VXPG_INVALID_INDEX, VXPG_INVALID_INDEX, previousVplVoxel, 0u);
     pd.texCoordsIsExt = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    pd.vplNormal = previousVplNormal;
 
     if (hit.hit){
         pd.position = float4(hit.position, 1.0);
@@ -112,16 +114,11 @@ void vxpgLightInjectMain(uint2 threadIndex : SV_DispatchThreadID){
 
     CallablePayload payload;
     VXPG_MakePayload(payload, pd, -cameraRay.Direction, seed, sceneInfo);
+    payload.isExt = true;
 
     BSDF_SAMPLE(payload);
     float3 bsdfCosine = payload.bsdf * abs(dot(payload.incidence, payload.hitNormal));
     if (!(payload.pdf > 0.0) || all(bsdfCosine <= 0.0)) return;
-
-    // Camera path throughput up to the virtual light: bsdf * cos / pdf. The paper's supervoxel
-    // weight is T_j * sum(Phi), where T_j is the average throughput of the cluster for a shading
-    // point; each camera path sample is such a (shading point, voxel) pair, so the throughput is
-    // measured here and combined with the voxel power in vxpgSpixelAccumMain.
-    const float3 pathThroughput = bsdfCosine / payload.pdf;
 
     RayDesc ray = VXPG_SpawnRay(payload.hitPos, payload.hitNormal, payload.incidence);
     VXPGHit hit = VXPG_TraceRay(ray);
@@ -132,8 +129,10 @@ void vxpgLightInjectMain(uint2 threadIndex : SV_DispatchThreadID){
     if (!hit.frontFacing) return;
     if (!VXPG_PositionInDomain(hit.position)) return;
 
+    const bool injectionPrevIsExt = payload.isExt;
     VXPG_MakePayload(payload, hit, -payload.incidence, seed, sceneInfo);
-    float3 radiance = VXPG_DirectLight(payload, sceneInfo);
+    payload.isExt = injectionPrevIsExt;
+    float3 radiance = VXPG_DirectionalLightPT(payload, sceneInfo);
 
     float irradiance = max(max(radiance.x, radiance.y), radiance.z);
     if (!(irradiance > 0.0)) return;
@@ -150,18 +149,20 @@ void vxpgLightInjectMain(uint2 threadIndex : SV_DispatchThreadID){
     InterlockedAdd(voxelIrradiance[flat], packedIrradiance);
     InterlockedAdd(voxelVplCount[flat], 1u);
 
-    // w stores the luminance of the contribution this VPL makes to this pixel (throughput *
-    // radiance); it is the per sample throughput estimate used by the supervoxel weights.
-    const float3 vplContribution = pathThroughput * radiance;
-    pd.vplPos = float4(hit.position, dot(vplContribution, float3(0.2126, 0.7152, 0.0722)));
+    // w stores the luminance of paper Eq.(8) average throughput f_r*G*V. It no longer
+    // contains radiance or the BSDF sampling pdf; radiance still drives voxel power above.
+    pd.vplPos = float4(hit.position, 0.0f);
+    pd.vplNormal = float4(hit.normal, 0.0f);
     pd.info.z = flat;
     pixelData[index] = pd;
 }
 
 //------------------------------------------------------------------------------------------
-// 3) Geometry injection: conservative per triangle voxelization. For every voxel touched by
-//    a triangle the AABB of the (triangle AABB clipped to the voxel) is merged into the
-//    per voxel surface bounds, which the guide sampler uses as the spherical voxel shape.
+// 3) Geometry injection: conservative per triangle voxelization. The triangle is clipped
+//    against all six voxel planes with Sutherland-Hodgman; the AABB of the clipped polygon
+//    (NOT the triangle AABB clamped to the voxel) is merged into the per-voxel surface
+//    bounds, which the guide sampler uses as the spherical voxel shape (paper Sec. 5.1,
+//    Fig. 4(c)).
 //------------------------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 [shader("compute")]
@@ -193,43 +194,87 @@ void vxpgGeometryInjectMain(uint threadIndex : SV_DispatchThreadID)
 
     // Reject triangles that do not overlap the (camera centred) voxel domain: clamping them
     // into the border voxels would write bogus surface bounds there.
-    {
-        const float3 domainMin = pushConst.VGBStartPos;
-        const float3 domainMax = domainMin + float3(2.0 * pushConst.VGBExtent, 2.0 * pushConst.VGBExtent, 2.0 * pushConst.VGBExtent);
-        if (any(hi < domainMin) || any(lo > domainMax)) return;
-    }
-    int3 vlo = VXPG_WorldToVoxelID(lo);
-    int3 vhi = VXPG_WorldToVoxelID(hi);
+    const float3 domainMin = pushConst.VGBStartPos;
+    const float3 domainMax = domainMin + float3(2.0 * pushConst.VGBExtent, 2.0 * pushConst.VGBExtent, 2.0 * pushConst.VGBExtent);
+    if (any(hi < domainMin) || any(lo > domainMax)) return;
 
-    // Conservative lattice sampling: large triangles (relative to a voxel) are subsampled to
-    // at most 4 voxels per axis, which bounds the work per triangle (a huge floor/wall
-    // triangle must not turn into a multi second dispatch). Only voxels that received a VPL
-    // are touched, exactly like the reference dynamic geometry injection, so the cost scales
-    // with the number of lit voxels and not with the scene resolution.
-    int3 span = vhi - vlo + int3(1, 1, 1);
-    int3 stepSize = max(int3(1, 1, 1), (span + int3(3, 3, 3)) / 4);
-    int3 gridCount = int3((vhi - vlo) / stepSize) + int3(1, 1, 1);
-    int cellCount = min(gridCount.x * gridCount.y * gridCount.z, 64);
+    // Conservative voxel range: the +/- guard in voxel units includes both voxels when a
+    // vertex/edge lies exactly on a voxel boundary. Extra empty candidates are discarded by
+    // the clipping test below; no triangle intersecting a voxel may be skipped.
+    const float voxelSize = pushConst.VGBVoxelSize.x;
+    const float rangeGuard = 1e-5f;
+    int3 vlo = int3(floor((lo - domainMin) / voxelSize - float3(rangeGuard)));
+    int3 vhi = int3(floor((hi - domainMin) / voxelSize + float3(rangeGuard)));
+    const int maxVoxel = VXPG_VoxelResolution() - 1;
+    vlo = max(vlo, int3(0, 0, 0));
+    vhi = min(vhi, int3(maxVoxel, maxVoxel, maxVoxel));
+    if (any(vlo > vhi)) return;
 
-    for (int cell = 0; cell < cellCount; ++cell)
+    // Every overlapping voxel is visited (the old at-most-4-per-axis / 64-cell lattice
+    // subsampling is intentionally removed). Geometry bounds are independent of the light
+    // injection epoch, so static geometry can be precomputed before/without fresh VPLs.
+    for (int z = vlo.z; z <= vhi.z; ++z)
+    for (int y = vlo.y; y <= vhi.y; ++y)
+    for (int x = vlo.x; x <= vhi.x; ++x)
     {
-        int3 offset = int3(cell % gridCount.x, (cell / gridCount.x) % gridCount.y,
-                           cell / (gridCount.x * gridCount.y));
-        int3 voxel = vlo + offset * stepSize;
+        int3 voxel = int3(x, y, z);
         uint flat = VXPG_FlatIndex(voxel);
-        if (voxelVplCount[flat] == 0u) continue;
 
         float3 vmin = VXPG_VoxelMin(voxel);
         float3 vmax = VXPG_VoxelMax(voxel);
-        float3 ext = max(vmax - vmin, float3(1e-9));
 
-        float3 bmin = clamp(lo, vmin, vmax);
-        float3 bmax = clamp(hi, vmin, vmax);
-        float3 qmin = saturate((bmin - vmin) / ext);
-        float3 qmax = saturate((bmax - vmin) / ext);
+        // Sutherland-Hodgman clip of the triangle against the six voxel planes. A triangle
+        // clipped by a convex box has at most 7 vertices; 32 covers boundary duplicates and
+        // leaves headroom for the sequential six-plane clip.
+        float3 poly[32];
+        float3 nextPoly[32];
+        poly[0] = p0;
+        poly[1] = p1;
+        poly[2] = p2;
+        int polyCount = 3;
+        // ULP-scale conservative guard against float plane vs double-typed scene vertex mismatch on exact voxel boundaries; the final AABB is clamped back to the voxel.
+        const float clipGuard = 1e-5f * voxelSize;
+        for (int axis = 0; axis < 3 && polyCount > 0; ++axis)
+        {
+            for (int side = 0; side < 2 && polyCount > 0; ++side)
+            {
+                const float plane = side == 0 ? (vmin[axis] - clipGuard) : (vmax[axis] + clipGuard);
+                int nextCount = 0;
+                for (int i = 0; i < polyCount; ++i)
+                {
+                    float3 a = poly[i];
+                    float3 b = poly[(i + 1) % polyCount];
+                    float da = (side == 0) ? (a[axis] - plane) : (plane - a[axis]);
+                    float db = (side == 0) ? (b[axis] - plane) : (plane - b[axis]);
+                    const bool ia = da >= 0.0f;
+                    const bool ib = db >= 0.0f;
+                    if (ia) nextPoly[nextCount++] = a;
+                    if (ia != ib)
+                    {
+                        const float denom = da - db;
+                        const float t = (abs(denom) > 1e-20f) ? (da / denom) : 0.0f;
+                        nextPoly[nextCount++] = a + (b - a) * t;
+                    }
+                }
+                polyCount = nextCount;
+                for (int i = 0; i < polyCount; ++i) poly[i] = nextPoly[i];
+            }
+        }
+        if (polyCount == 0) continue;
+
+        // AABB of the clipped polygon, after clipping (paper Fig. 4(c)).
+        float3 bmin = poly[0];
+        float3 bmax = poly[0];
+        for (int i = 1; i < polyCount; ++i) { bmin = min(bmin, poly[i]); bmax = max(bmax, poly[i]); }
+        bmin = clamp(bmin, vmin, vmax); bmax = clamp(bmax, vmin, vmax);
+        float3 qmin = saturate((bmin - vmin) / voxelSize);
+        float3 qmax = saturate((bmax - vmin) / voxelSize);
+        // Outward quantization: min is rounded down, max rounded up. The packed range uses
+        // 0xffffff00 as its scale (exactly representable in float), both here and when
+        // decoding in VXPG_VoxelSurfaceBounds.
         const float kMaxQuant = 4294967040.0f;
-        uint3 qmn = uint3(saturate(qmin) * kMaxQuant);
-        uint3 qmx = uint3(saturate(qmax) * kMaxQuant);
+        uint3 qmn = uint3(min(floor(qmin * kMaxQuant), kMaxQuant));
+        uint3 qmx = uint3(min(ceil(qmax * kMaxQuant), kMaxQuant));
 
         InterlockedMin(voxelBoundMin[flat * 4 + 0], qmn.x);
         InterlockedMin(voxelBoundMin[flat * 4 + 1], qmn.y);
@@ -237,6 +282,9 @@ void vxpgGeometryInjectMain(uint threadIndex : SV_DispatchThreadID)
         InterlockedMax(voxelBoundMax[flat * 4 + 0], qmx.x);
         InterlockedMax(voxelBoundMax[flat * 4 + 1], qmx.y);
         InterlockedMax(voxelBoundMax[flat * 4 + 2], qmx.z);
+        // Fourth component: number of non-empty clipped polygons merged into this voxel.
+        // We use it as the explicit "bounds written" flag in the guiding shaders.
+        InterlockedAdd(voxelBoundMax[flat * 4 + 3], 1u);
     }
 }
 
@@ -288,107 +336,21 @@ void vxpgTreeInitMain(uint threadIndex : SV_DispatchThreadID)
 }
 
 //------------------------------------------------------------------------------------------
-// 5) Light tree topology (Karras style binary radix tree over the Morton ordered slots, i.e.
-//    exactly the reference "TreeInternal" pass, but the codes are the slot order itself so
-//    no bitonic sort is needed).
+// 5) Light tree topology: perfect balanced binary tree over all N leaf slots.
+//    Node indices are standard heap indices; no radix/LCA topology remains.
 //------------------------------------------------------------------------------------------
-int VXPG_Clz(uint x)
-{
-    return (x == 0u) ? 32 : (31 - firstbithigh(x));
-}
-
-int VXPG_CodeCommonBits(uint a, uint b)
-{
-    // code(i) = i + 1
-    return VXPG_Clz((a + 1u) ^ (b + 1u));
-}
-
-uint2 VXPG_DetermineRange(uint numLeaves, uint idx)
-{
-    if (idx == 0u)
-        return uint2(0u, numLeaves - 1u);
-
-    uint self = idx + 1u;
-    int leftDelta = VXPG_Clz(self ^ idx);           // code(idx-1) == idx
-    int rightDelta = VXPG_Clz(self ^ (idx + 2u));   // code(idx+1) == idx+2
-    int direction = (rightDelta > leftDelta) ? 1 : -1;
-    int deltaMin = min(leftDelta, rightDelta);
-
-    int lMax = 2;
-    int delta = -1;
-    int probe = int(idx) + direction * lMax;
-    if (probe >= 0 && probe < int(numLeaves))
-        delta = VXPG_CodeCommonBits(idx, uint(probe));
-
-    while (delta > deltaMin)
-    {
-        lMax <<= 1;
-        probe = int(idx) + direction * lMax;
-        delta = -1;
-        if (probe >= 0 && probe < int(numLeaves))
-            delta = VXPG_CodeCommonBits(idx, uint(probe));
-    }
-
-    int l = 0;
-    int t = lMax >> 1;
-    while (t > 0)
-    {
-        probe = int(idx) + (l + t) * direction;
-        delta = -1;
-        if (probe >= 0 && probe < int(numLeaves))
-            delta = VXPG_CodeCommonBits(idx, uint(probe));
-        if (delta > deltaMin)
-            l += t;
-        t >>= 1;
-    }
-
-    uint other = idx + uint(l * direction);
-    uint first = min(idx, other);
-    uint last = max(idx, other);
-    return uint2(first, last);
-}
-
-uint VXPG_FindSplit(uint first, uint last)
-{
-    if (first == last)
-        return (first + last) >> 1;
-
-    int split = int(first);
-    int stride = int(last - first);
-    int deltaNode = VXPG_CodeCommonBits(first, last);
-    do
-    {
-        stride = (stride + 1) >> 1;
-        int middle = split + stride;
-        if (middle < int(last))
-        {
-            int delta = VXPG_CodeCommonBits(first, uint(middle));
-            if (delta > deltaNode)
-                split = middle;
-        }
-    } while (stride > 1);
-
-    return uint(split);
-}
-
 [numthreads(VXPG_TREE_THREADGROUP_SIZE, 1, 1)]
 [shader("compute")]
 void vxpgTreeInternalMain(uint threadIndex : SV_DispatchThreadID)
 {
-    uint numLeaves = VXPG_LeafCount();
-    uint leafStart = VXPG_LeafStartIndex();
+    // Perfect balanced binary tree over leaf slots 0..N-1. Node indices are standard heap
+    // indices: internal nodes 0..N-2, leaves N-1..2N-2. Because N is a power of two and every
+    // cluster owns an aligned block of N/32 slots, each cluster block is an exact subtree.
+    const uint leafStart = VXPG_LeafStartIndex();
     if (threadIndex >= leafStart) return;
 
-    uint2 range = VXPG_DetermineRange(numLeaves, threadIndex);
-    uint split = VXPG_FindSplit(range.x, range.y);
-
-    uint left = split;
-    uint right = split + 1u;
-    if (min(range.x, range.y) == split)
-        left += leafStart;
-    if (max(range.x, range.y) == split + 1u)
-        right += leafStart;
-
+    const uint left = 2u * threadIndex + 1u;
+    const uint right = left + 1u;
     const uint nodeCap = VXPG_NodeCount();
     if (left >= nodeCap || right >= nodeCap)
         return;
@@ -431,21 +393,28 @@ void vxpgTreeAccumulateMain(uint threadIndex : SV_DispatchThreadID)
     }
 }
 //------------------------------------------------------------------------------------------
-// 7) Cluster roots: for every cluster (a contiguous range of Morton ordered leaves) find the
-//    lowest common ancestor of its leaves, i.e. the highest tree node that is entirely inside
-//    the cluster. This is done by a single thread per cluster, so it is fully deterministic:
+// 7) Cluster roots: every cluster owns an aligned N/32 block, an exact subtree of the perfect
+//    tree. The root is the smallest node whose leaf range covers clusterRange and can only
+//    contain that cluster's leaves (plus zero-weight padding within the same block). One
+//    thread per cluster keeps the choice deterministic:
 //    the reference's "two children handshake" merge is not, because it relies on cross thread
 //    memory ordering and on the two siblings arriving in a specific order.
 //------------------------------------------------------------------------------------------
 uint2 VXPG_NodeRange(uint node)
 {
-    uint leafStart = VXPG_LeafStartIndex();
+    const uint leafStart = VXPG_LeafStartIndex();
     if (node >= leafStart)
     {
-        uint slot = node - leafStart;
+        const uint slot = node - leafStart;
         return uint2(slot, slot);
     }
-    return VXPG_DetermineRange(VXPG_LeafCount(), node);
+    // Heap index i has depth floor(log2(i+1)) and covers an equal contiguous leaf block.
+    const uint level = node + 1u;
+    const uint depth = uint(firstbithigh(level));
+    const uint firstAtDepth = (1u << depth) - 1u;
+    const uint block = VXPG_LeafCount() >> depth;
+    const uint lo = (node - firstAtDepth) * block;
+    return uint2(lo, lo + block - 1u);
 }
 
 [numthreads(VXPG_CLUSTER_COUNT, 1, 1)]
@@ -513,8 +482,9 @@ int2 VXPG_SpixelGridSize()
 //      init     : grid centres, moved to the lowest gradient position in a 3x3 neighbourhood
 //      assign   : 2S x 2S search (3x3 cells), SLIC distance, accumulate cluster sums
 //      update   : centre = mean of the assigned pixels
-//    assign/update are iterated a few times (the paper iterates to convergence; two iterations
-//    already capture most of the boundary adherence at a fraction of the cost).
+//    This port is a tuned variant: three assign/update rounds (the supplemental specifies
+//    one assignment from 32x32 tile centres). This remaining fidelity difference is documented
+//    in README.md; it changes proposal quality, not the sampler/PDF identity.
 //------------------------------------------------------------------------------------------
 float VXPG_SpixelGradient(int2 p, int2 res)
 {
@@ -793,67 +763,188 @@ void vxpgSpixelUpdateMain(uint2 threadIndex : SV_DispatchThreadID)
 
 
 //------------------------------------------------------------------------------------------
-// 9) Per superpixel cluster importance: every pixel adds the power of the VPL it found to the
-//    cluster of that VPL. This is the visibility aware replacement of the reference's
-//    stochastic "SPixelAvgVisibility" pass (see README.md).
+// 9) Paper Section 5.2 preparation: group shading points by SP and injected VPLs by SV.
+//    The counts are turned into prefix offsets, then the same buffers become fill cursors.
 //------------------------------------------------------------------------------------------
 [numthreads(VXPG_THREADGROUP_SIZE_X, VXPG_THREADGROUP_SIZE_Y, 1)]
 [shader("compute")]
-void vxpgSpixelAccumMain(uint2 threadIndex : SV_DispatchThreadID)
+void vxpgSpixelMemberCountMain(uint2 threadIndex : SV_DispatchThreadID)
 {
     if (any(threadIndex >= pushConst.screenSize))
         return;
-
-    uint index = threadIndex.y * pushConst.screenSize.x + threadIndex.x;
-    VXPGPixelData pd = pixelData[index];
-    const uint spixelId = pixelSpixelId[index];
-    if (pd.info.w == 0u || spixelId == VXPG_INVALID_INDEX || pd.info.z == VXPG_INVALID_INDEX)
-        return;
-
-    int spixel = int(spixelId);
-    if (spixel < 0 || spixel >= pushConst.spixelCount)
-        return;
-
-    uint flat = pd.info.z;
-    float importance = VXPG_VoxelImportance(flat);
-    if (!(importance > 0.0))
-        return;
-
-    // Supervoxel weight of the paper: average throughput times the total power of the cluster.
-    // Here the throughput is the luminance of this pixel's VPL contribution, so the accumulated
-    // cluster weight is sum(throughput * Phi) over the samples of this superpixel, i.e. the
-    // contribution aware term (visibility included, because the VPL came from this very path).
-    const float throughput = max(pd.vplPos.w, 0.0);
-
-    // The cluster id must match the one the light tree uses: the visibility clustering (KMPP)
-    // when it is enabled, the Morton chunk otherwise. Mixing the two made the top level
-    // distribution point at clusters whose roots belong to a different voxel group.
-    uint cluster;
-    if ((pushConst.flags & 512) != 0)
+    const uint pixel = threadIndex.y * pushConst.screenSize.x + threadIndex.x;
+    const VXPGPixelData pd = pixelData[pixel];
+    const uint sp = pixelSpixelId[pixel];
+    if (sp < uint(pushConst.spixelCount))
     {
-        cluster = voxelCluster[flat];
-        if (cluster == VXPG_INVALID_INDEX)
-            cluster = VXPG_ClusterOfVoxel(VXPG_ReconstructIndex(flat));
+        if (pd.info.w != 0u)
+            InterlockedAdd(spixelMemberCursor[sp], 1u);
+        if (pd.info.z != VXPG_INVALID_INDEX)
+        {
+            const uint slot = VXPG_VoxelLeafSlot(VXPG_ReconstructIndex(pd.info.z));
+            const int cluster = VXPG_ClusterOfLeafSlot(slot);
+            if (cluster >= 0 && cluster < VXPG_CLUSTER_COUNT)
+                InterlockedAdd(svVplCursor[uint(cluster)], 1u);
+        }
     }
-    else
-    {
-        cluster = VXPG_ClusterOfVoxel(VXPG_ReconstructIndex(flat));
-    }
-    cluster = min(cluster, uint(VXPG_CLUSTER_COUNT) - 1u);
-    // Eq. (7) made the weight area dependent; dividing by the reference (full voxel) face area
-    // keeps the fixed point accumulation in the same numeric range as before. The ratio is a
-    // constant of the frame, so the relative cluster weights are unchanged by it. The clamped
-    // value keeps a single firefly sample from saturating the int32 accumulator.
-    float weight = importance / VXPG_VoxelReferenceArea() * throughput;
-    int fixed = int(clamp(weight * 100.0, 1.0, 1.0e6));
+}
 
-    InterlockedAdd(spixelClusterWeight[spixel * VXPG_CLUSTER_COUNT + int(cluster)], fixed);
-    InterlockedAdd(spixelClusterTotal[spixel], fixed);
+[numthreads(1, 1, 1)]
+[shader("compute")]
+void vxpgMemberOffsetsMain(uint threadIndex : SV_DispatchThreadID)
+{
+    if (threadIndex != 0u)
+        return;
+    uint offset = 0u;
+    for (uint sp = 0u; sp < uint(pushConst.spixelCount); ++sp)
+    {
+        spixelMemberOffset[sp] = offset;
+        offset += spixelMemberCursor[sp];
+        spixelMemberCursor[sp] = spixelMemberOffset[sp];
+    }
+    spixelMemberOffset[uint(pushConst.spixelCount)] = offset;
+
+    uint vplOffset = 0u;
+    for (uint sv = 0u; sv < uint(VXPG_CLUSTER_COUNT); ++sv)
+    {
+        svVplOffset[sv] = vplOffset;
+        vplOffset += svVplCursor[sv];
+        svVplCursor[sv] = svVplOffset[sv];
+    }
+    svVplOffset[uint(VXPG_CLUSTER_COUNT)] = vplOffset;
+}
+
+[numthreads(VXPG_THREADGROUP_SIZE_X, VXPG_THREADGROUP_SIZE_Y, 1)]
+[shader("compute")]
+void vxpgMemberFillMain(uint2 threadIndex : SV_DispatchThreadID)
+{
+    if (any(threadIndex >= pushConst.screenSize))
+        return;
+    const uint pixel = threadIndex.y * pushConst.screenSize.x + threadIndex.x;
+    const VXPGPixelData pd = pixelData[pixel];
+    const uint sp = pixelSpixelId[pixel];
+    if (sp < uint(pushConst.spixelCount))
+    {
+        if (pd.info.w != 0u)
+        {
+            uint slot = 0u;
+            InterlockedAdd(spixelMemberCursor[sp], 1u, slot);
+            spixelMemberList[slot] = pixel;
+        }
+        if (pd.info.z != VXPG_INVALID_INDEX)
+        {
+            const uint leafSlot = VXPG_VoxelLeafSlot(VXPG_ReconstructIndex(pd.info.z));
+            const int cluster = VXPG_ClusterOfLeafSlot(leafSlot);
+            if (cluster >= 0 && cluster < VXPG_CLUSTER_COUNT)
+            {
+                uint slot = 0u;
+                InterlockedAdd(svVplCursor[uint(cluster)], 1u, slot);
+                svVplList[slot] = pixel;
+            }
+        }
+    }
 }
 
 //------------------------------------------------------------------------------------------
-// 10) Per superpixel top level tree (32 leaves, same 64 float heap layout as the reference).
-//     Regions without any VPL fall back to the global cluster importance.
+// 10) Paper Eq.(8): 32 deterministic pairs per SP-SV.  Each pair uses x1=(position, normal,
+//     BSDF material, camera outgoing) and x2=(injected position, preserved normal), strictly
+//     rejects either back-facing side, traces binary visibility, and averages luminance(fr*G*V).
+//     The treeNode intensity is the Eq.(7) sum of Phi; leafWeight = Tbar * totalPower(SV).
+//------------------------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+[shader("compute")]
+void vxpgTopThroughputMain(uint threadIndex : SV_DispatchThreadID)
+{
+    const uint pairCount = uint(pushConst.spixelCount) * uint(VXPG_CLUSTER_COUNT);
+    if (threadIndex >= pairCount)
+        return;
+    const uint sp = threadIndex / uint(VXPG_CLUSTER_COUNT);
+    const uint sv = threadIndex % uint(VXPG_CLUSTER_COUNT);
+    const uint spBegin = spixelMemberOffset[sp];
+    const uint spEnd = spixelMemberOffset[sp + 1u];
+    const uint svBegin = svVplOffset[sv];
+    const uint svEnd = svVplOffset[sv + 1u];
+    const uint nsp = spEnd - spBegin;
+    const uint nsv = svEnd - svBegin;
+
+    float tbar = 0.0;
+    if (nsp > 0u && nsv > 0u)
+    {
+        SceneInfo sceneInfo = pushConst.sceneInfoAddress[0];
+        const float2 launchSize = float2(pushConst.screenSize);
+        for (uint k = 0u; k < 32u; ++k)
+        {
+            const uint h1 = xxhash32(uint3(sp, sv ^ 0x85ebca6bu,
+                k * 2u + uint(pushConst.frameIndex) * 0x9e3779b9u));
+            const uint h2 = xxhash32(uint3(sp ^ 0xc2b2ae35u, sv,
+                k * 2u + 1u + uint(pushConst.frameIndex) * 0x27d4eb2fu));
+            const uint bin1 = (k * nsp) / 32u;
+            const uint bin1n = max(((k + 1u) * nsp) / 32u - bin1, 1u);
+            const uint bin2 = (k * nsv) / 32u;
+            const uint bin2n = max(((k + 1u) * nsv) / 32u - bin2, 1u);
+            const uint i1 = min(bin1 + (h1 % bin1n), nsp - 1u);
+            const uint i2 = min(bin2 + (h2 % bin2n), nsv - 1u);
+
+            const uint pixel1 = spixelMemberList[spBegin + i1];
+            const uint pixel2 = svVplList[svBegin + i2];
+            const VXPGPixelData pd1 = pixelData[pixel1];
+            const VXPGPixelData pd2 = pixelData[pixel2];
+            const float3 n1 = pd1.normalMaterial.xyz;
+            const float3 n2 = pd2.vplNormal.xyz;
+            if (length(n1) < 0.5 || length(n2) < 0.5)
+                continue;
+            const float3 delta = pd2.vplPos.xyz - pd1.position.xyz;
+            const float dist2 = dot(delta, delta);
+            if (!(dist2 > 1e-8f))
+                continue;
+            const float dist = sqrt(dist2);
+            const float3 wi = delta / dist;
+            const float cos1 = dot(n1, wi);
+            const float cos2 = dot(n2, -wi);
+            if (!(cos1 > 0.0 && cos2 > 0.0))
+                continue;
+
+            const uint2 pixCoord = uint2(pixel1 % pushConst.screenSize.x,
+                                         pixel1 / pushConst.screenSize.x);
+            const float2 launchID = float2(pixCoord) + 0.5;
+            const float2 clipCoords = launchID / launchSize * 2.0 - 1.0;
+            float4 viewCoords = mul(float4(clipCoords, 1.0, 1.0), sceneInfo.projInvMatrix);
+            viewCoords /= viewCoords.w;
+            const float3 outgoing = -normalize(mul(float4(normalize(viewCoords.xyz), 0.0),
+                                                    sceneInfo.viewInvMatrix).xyz);
+            CallablePayload p;
+            const uint pseed = xxhash32(uint3(pixel1, pixel2, k ^ uint(pushConst.frameIndex)));
+            VXPG_MakePayload(p, pd1, outgoing, pseed, sceneInfo);
+            p.isExt = true;
+            const float3 fr = getBSDF(p.material, wi, n1, outgoing, p.TBN, p.isExt);
+            const float3 throughputRGB = fr * (cos1 * cos2 / max(dist2, 1e-12f));
+            const float tPair = dot(throughputRGB, float3(0.2126, 0.7152, 0.0722));
+
+            RayDesc visRay = VXPG_SpawnRay(pd1.position.xyz, n1, wi);
+            visRay.TMax = dist - 0.002f;
+            const bool visible = visRay.TMax > visRay.TMin && !VXPG_TraceRay(visRay).hit;
+            if (visible && tPair > 0.0 && !isnan(tPair) && !isinf(tPair))
+                tbar += tPair;
+        }
+        tbar /= 32.0;
+    }
+
+    if (!(tbar >= 0.0) || isnan(tbar) || isinf(tbar))
+        tbar = 0.0;
+    float totalPower = 0.0;
+    const int root = clusterRoots[sv];
+    if (root >= 0)
+        totalPower = max(treeNodes[uint(root)].intensity, 0.0);
+    float weight = tbar * totalPower;
+    if (!(weight >= 0.0) || isnan(weight) || isinf(weight) || !(totalPower > 0.0))
+        weight = 0.0;
+    spixelSvThroughput[threadIndex] = tbar;
+    spixelClusterWeight[threadIndex] = weight;
+}
+
+//------------------------------------------------------------------------------------------
+// 11) Per superpixel top level tree (32 leaves, same 64 float heap layout as the reference).
+//     Leaves are the exact Tbar*power values; no global prior and no minimum floor.
 //------------------------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 [shader("compute")]
@@ -869,20 +960,10 @@ void vxpgTopLevelMain(uint threadIndex : SV_DispatchThreadID)
     for (int i = 0; i < VXPG_TOP_LEVEL_STRIDE; ++i)
         local[i] = 0.0;
 
-    // The leaf weight of a cluster is the power that the pixels of this region actually found
-    // in it (the visibility aware term of the reference), plus a small fraction of the global
-    // cluster importance. The global term guarantees that a region never ends up with an
-    // empty distribution (e.g. a region that only sees emissive panels), while the local term
-    // dominates whenever the region contributed anything.
     for (int c = 0; c < VXPG_CLUSTER_COUNT; ++c)
     {
-        float localValue = max(float(spixelClusterWeight[spixel * VXPG_CLUSTER_COUNT + c]) / 1000.0, 0.0);
-        int root = clusterRoots[c];
-        // The cluster intensity now carries the Eq. (7) area factor; normalise it the same way as
-        // the local term above so the 1e-4 fallback weight keeps its previous meaning.
-        float globalValue = (root >= 0) ? max(treeNodes[uint(root)].intensity, 0.0) : 0.0;
-        globalValue /= VXPG_VoxelReferenceArea();
-        local[VXPG_TOP_LEVEL_LEAF_OFFSET + c] = localValue + globalValue * 1e-4;
+        const float w = spixelClusterWeight[spixel * VXPG_CLUSTER_COUNT + c];
+        local[VXPG_TOP_LEVEL_LEAF_OFFSET + c] = (w >= 0.0) ? w : 0.0;
     }
 
     // Bottom up sums of the complete binary heap: the 32 leaves live at indices
@@ -964,53 +1045,50 @@ void vxpgLitVoxelSortMain(uint threadIndex: SV_DispatchThreadID, uint threadGrou
         listIndex += WaveReadLaneFirst(warpLitVoxelOffset);
         listIndex += groupLitVoxelOffset;
     }
-    if (listIndex < uint(VXPG_KMPP_MAX_VOXELS) && lit) litVoxelList[listIndex] = threadIndex;
+    if (lit) litVoxelList[listIndex] = threadIndex;
 }
 
 groupshared uint groupWords[VXPG_SIGNATURE_WORDS];
+// B2a: persistent grid-stride version of the signature pass. The host now launches at most
+// 1024 groups instead of voxelCount groups; each group handles lit voxel indices
+// groupID, groupID+gridDim.x, ... until litCount. Every lit voxel is still processed and
+// writes the same voxelSignature[flat]; only the launch/empty-group overhead changes.
 [numthreads(128, 1, 1)]
 [shader("compute")]
 void vxpgSignatureMain(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID) {
-    if (groupThreadIndex < 4) groupWords[groupThreadIndex] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    const uint litCount = min(litVoxelCount[0], uint(VXPG_KMPP_MAX_VOXELS));
+    const uint litCount = litVoxelCount[0];
     if (threadIndex == 0) {
         globalInfo[0].cmd.x = 1;   // the mean stage runs as a single 1024 thread group
         globalInfo[0].cmd.y = 1; globalInfo[0].cmd.z = 1;
     }
-    if (threadGroupIndex >= litCount) return;      // whole group leaves together, no barrier after
-
-    // threadGroupIndex is the index of the lit voxel *in the compact list*, not a flat voxel index
-    const uint voxelFlat = litVoxelList[threadGroupIndex];
-    const int3 voxel = VXPG_ReconstructIndex(voxelFlat);
-    const float3 center = 0.5 * (VXPG_VoxelMin(voxel) + VXPG_VoxelMax(voxel));
-
-    // One thread per representative shading point; rays are traced inside the branch so that no
-    // thread returns before the group barrier below (a divergent return would deadlock the group).
-    const int repSpIndex = groupThreadIndex;
-    const float4 sp = repSP[repSpIndex];
-    if (sp.w != 0.0)
-    {
-        const float3 toVoxel = center - sp.xyz;
-        const float dist = length(toVoxel);
-        if (dist > 1e-4)
-        {
-            RayDesc ray;
-            ray.Direction = toVoxel / dist;
-            ray.Origin = sp.xyz + ray.Direction * 1e-3;
-            ray.TMin = 0.0;
-            ray.TMax = dist * 0.999;
-            if (!VXPG_TraceRay(ray).hit)
-                groupWords[repSpIndex >> 5u] |= (1u << (repSpIndex & 31u));
+    // Host launches min(voxelCount, 1024) groups; a constant stride also covers smaller grids.
+    const uint gridGroups = 1024u;
+    for (uint workGroup = threadGroupIndex; workGroup < litCount; workGroup += gridGroups) {
+        if (groupThreadIndex < 4) groupWords[groupThreadIndex] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        const uint voxelFlat = litVoxelList[workGroup];
+        const int3 voxel = VXPG_ReconstructIndex(voxelFlat);
+        const float3 center = 0.5 * (VXPG_VoxelMin(voxel) + VXPG_VoxelMax(voxel));
+        const int repSpIndex = groupThreadIndex;
+        const float4 sp = repSP[repSpIndex];
+        if (sp.w != 0.0) {
+            const float3 toVoxel = center - sp.xyz;
+            const float dist = length(toVoxel);
+            if (dist > 1e-4) {
+                RayDesc ray;
+                ray.Direction = toVoxel / dist;
+                ray.Origin = sp.xyz + ray.Direction * 1e-3;
+                ray.TMin = 0.0;
+                ray.TMax = dist * 0.999;
+                if (!VXPG_TraceRay(ray).hit)
+                    groupWords[repSpIndex >> 5u] |= (1u << (repSpIndex & 31u));
+            }
         }
+        GroupMemoryBarrierWithGroupSync();
+        if (groupThreadIndex == 0)
+            voxelSignature[voxelFlat] = uint4(groupWords[0], groupWords[1], groupWords[2], groupWords[3]);
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (groupThreadIndex == 0)
-        voxelSignature[voxelFlat] = uint4(groupWords[0], groupWords[1], groupWords[2], groupWords[3]);
-
-
 }
 
 groupshared float3 groupMean;
@@ -1018,7 +1096,7 @@ groupshared float3 warpMeans[32];
 [numthreads(1024, 1, 1)]
 [shader("compute")]
 void vxpgClusterSeedMain_1(uint threadIndex: SV_DispatchThreadID, uint threadGroupIndex: SV_GroupID, uint groupThreadIndex: SV_GroupThreadID){
-    const uint litCount = min(litVoxelCount[0], uint(VXPG_KMPP_MAX_VOXELS));
+    const uint litCount = litVoxelCount[0];
     if (litCount == 0u) {
         for (uint c = 0; c < uint(VXPG_CLUSTER_COUNT); ++c) clusterCentroid[c] = uint4(0u, 0u, 0u, 0u);
         return;
@@ -1027,7 +1105,7 @@ void vxpgClusterSeedMain_1(uint threadIndex: SV_DispatchThreadID, uint threadGro
     GroupMemoryBarrierWithGroupSync();
 
     // Sum the lit voxel centres. A single 1024 thread group loops over the list (at most
-    // VXPG_KMPP_MAX_VOXELS / 1024 iterations per thread), so no (unsupported) floating point
+    // voxelCount / 1024 iterations per thread), so no (unsupported) floating point
     // atomics are needed: the reduction is a wave sum plus a groupshared warp table.
     float3 local = float3(0.0);
     for (uint i = threadIndex; i < litCount; i += 1024u) {
@@ -1070,7 +1148,7 @@ groupshared float groupCentroidE[VXPG_CLUSTER_COUNT];
 [shader("compute")]
 void vxpgClusterSeedMain_2(uint threadIndex : SV_DispatchThreadID)
 {
-    const uint litCount = min(litVoxelCount[0], uint(VXPG_KMPP_MAX_VOXELS));
+    const uint litCount = litVoxelCount[0];
     if (litCount == 0u){
         for (uint c = 0; c < uint(VXPG_CLUSTER_COUNT); ++c) clusterCentroid[c] = uint4(0u, 0u, 0u, 0u);
         return;
@@ -1096,7 +1174,7 @@ void vxpgClusterSeedMain_2(uint threadIndex : SV_DispatchThreadID)
     }
     GroupMemoryBarrierWithWaveSync();
 
-    // Remaining seeds: K-means++ style, farthest signature from the chosen centroids.
+    // Remaining seeds: deterministic farthest-first (tuned variant; the supplemental uses probabilistic K-means++).
     for (uint c = 1; c < uint(VXPG_CLUSTER_COUNT); ++c)
     {
         float bestD = -1.0;
@@ -1134,7 +1212,7 @@ void vxpgClusterSeedMain_2(uint threadIndex : SV_DispatchThreadID)
 [shader("compute")]
 void vxpgClusterAssignMain(uint threadIndex: SV_DispatchThreadID, uint groupThreadIndex: SV_GroupThreadID)
 {
-    const uint litCount = min(litVoxelCount[0], uint(VXPG_KMPP_MAX_VOXELS));
+    const uint litCount = litVoxelCount[0];
     int litVoxelIndex = threadIndex / 32;
     if (litVoxelIndex >= litCount) return;
 
@@ -1159,7 +1237,7 @@ void vxpgClusterUpdateMain(uint threadIndex : SV_DispatchThreadID)
 {
     if (threadIndex >= uint(VXPG_CLUSTER_COUNT)) return;
 
-    const uint litCount = min(litVoxelCount[0], uint(VXPG_KMPP_MAX_VOXELS));
+    const uint litCount = litVoxelCount[0];
     uint ones[VXPG_REP_SP_COUNT];
     for (uint k = 0; k < uint(VXPG_REP_SP_COUNT); ++k) ones[k] = 0u;
 
@@ -1187,13 +1265,13 @@ void vxpgClusterUpdateMain(uint threadIndex : SV_DispatchThreadID)
 [shader("compute")]
 void vxpgClusterSortMain(uint threadIndex : SV_DispatchThreadID)
 {
-    const uint litCount = min(litVoxelCount[0], uint(VXPG_KMPP_MAX_VOXELS));
+    const uint litCount = litVoxelCount[0];
     const uint leafCount = VXPG_LeafCount();
-    // Each cluster lives in its own aligned power of two block of leaves, because the light tree is
-    // a radix tree over the leaf index: an aligned block is a subtree, so the lowest common
-    // ancestor of a cluster never covers leaves of another cluster. With arbitrary ranges the
-    // cluster root would include foreign leaves, I_root would not match the cluster and p_leaf
-    // would stop summing to one (that made the guided estimate too dark).
+    // The perfect balanced tree in vxpgTreeInternalMain makes every aligned block of N/32 leaf
+    // slots an exact subtree. Each KMPP cluster is packed into its own such block; a cluster
+    // root can therefore never cover a positive leaf of another cluster.
+    // Overflow is rejected before this point by the largest > perBlock fallback test.
+    // The fallback also rewrites voxelCluster so sampler/PDF/top-level labels stay identical.
     const uint perBlock = max(1u, leafCount / uint(VXPG_CLUSTER_COUNT));
 
     uint counts[VXPG_CLUSTER_COUNT];
@@ -1220,7 +1298,7 @@ void vxpgClusterSortMain(uint threadIndex : SV_DispatchThreadID)
     // skewed partition (e.g. one cluster with 60% of the voxels and 31 small ones) is still useful:
     // every cluster keeps a non zero weight in the top level distribution, and rejecting it would
     // throw the clustering away and pay for the single threaded leafCount iteration Morton rewrite.
-    const bool unbalanced = (nonEmpty <= 1u) || (largest > perBlock);
+    const bool unbalanced = ((pushConst.flags & 32768) != 0) || (nonEmpty <= 1u) || (largest > perBlock);
 
     //if (threadIndex == 0) printf("nonEmpty: %d, unbalanced: %d£¬ largest: %d, litCount: %d\n", nonEmpty, unbalanced, largest, litCount);
     if (nonEmpty <= 1u || unbalanced){
@@ -1233,6 +1311,9 @@ void vxpgClusterSortMain(uint threadIndex : SV_DispatchThreadID)
             const uint flatId = VXPG_FlatIndex(VXPG_SlotToVoxel(j));
             leafVoxel[j] = flatId;
             voxelLeaf[flatId] = j;
+            // The fallback must rewrite the labels too: every consumer reads voxelCluster
+            // while bit 9 is set, so leaving the stale KMPP labels would mix distributions.
+            voxelCluster[flatId] = VXPG_ClusterOfSlot(j);
         }
         for (uint c = 0; c < uint(VXPG_CLUSTER_COUNT); ++c)
         {
@@ -1297,7 +1378,7 @@ void vxpgPdfTestMain(uint threadIndex : SV_DispatchThreadID)
         if (voxelVplCount[f] == 0u)
             continue;
         ++litCount;
-        const bool bounded = (voxelBoundMax[f * 4 + 0] | voxelBoundMax[f * 4 + 1] | voxelBoundMax[f * 4 + 2]) != 0u;
+        const bool bounded = voxelBoundMax[f * 4 + 3] != 0u;
         if (bounded) ++boundedCount;
         if (bounded && flat == VXPG_INVALID_INDEX)
             flat = f;
@@ -1314,7 +1395,7 @@ void vxpgPdfTestMain(uint threadIndex : SV_DispatchThreadID)
 
     int3 voxel = VXPG_ReconstructIndex(flat);
     float3 bmin, bmax;
-    VXPG_VoxelSurfaceBounds(voxel, bmin, bmax);
+    if (!VXPG_VoxelSurfaceBounds(voxel, bmin, bmax)) return;
     float3 center = 0.5 * (bmin + bmax);
     float3 extend = max(0.5 * (bmax - bmin), float3(1e-6));
 
@@ -1426,6 +1507,28 @@ VSout vxpgDebugClusterMain_vert(uint vertexIndex: SV_VertexID, int instanceIndex
 
     if (vertexIndex >= 24u || instanceIndex < 0)
         return output;
+    if ((pushConst.flags & 16384) != 0) {
+        const uint cluster = uint(instanceIndex);
+        if (cluster >= uint(VXPG_CLUSTER_COUNT) || clusterRoots[cluster] < 0) return output;
+        float3 mn = float3(1e30f), mx = float3(-1e30f);
+        const uint litCount = litVoxelCount[0];
+        for (uint i = 0; i < litCount; ++i) {
+            const uint flat = litVoxelList[i];
+            if (voxelVplCount[flat] == 0u) continue;
+            const int3 v = VXPG_ReconstructIndex(flat);
+            const uint slot = VXPG_VoxelLeafSlot(v);
+            if (slot == VXPG_INVALID_INDEX || VXPG_ClusterOfLeafSlot(slot) != int(cluster)) continue;
+            mn = min(mn, float3(VXPG_VoxelMin(v)));
+            mx = max(mx, float3(VXPG_VoxelMax(v)));
+        }
+        if (mx.x < mn.x) return output;
+        output.color = float4(VXPG_ClusterDebugColor(VXPG_ClusterDebugColorKey(cluster) & 31u), 1.0f);
+        const uint vi = vertexIndex & 7u;
+        output.sv_position = float4(mn + float3((vi & 1u) == 1 ? 1.0 : 0.0, (vi & 2u) == 2 ? 1.0 : 0.0,
+            (vi & 4u) == 4 ? 1.0 : 0.0) * (mx - mn), 1.0f);
+        output.sv_position = mul(float4(output.sv_position.xyz, 1.0f), pushConst.sceneInfoAddress[0].viewProjMatrix);
+        return output;
+    }
     if (voxelVplCount[instanceIndex] == 0u) {
         output.sv_position = float4(2.0, 2.0, 2.0, 1.0);
         return output;

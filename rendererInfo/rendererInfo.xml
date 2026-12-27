@@ -1,17 +1,18 @@
 <rendererInfo>
 	<name value = "VRPGExp" />
 	<resolution width = "1280" height = "720" />
-	<sceneXML path = "veach-ajar-2" />
+	<sceneXML path = "staircase_change" />
 
 	<renderer type = "VRPG">
 		<maxDepth value = "4" />
-		<useNEE value = "true" />
+		<useNEE value = "false" />
 		<spp value = "1" />
-		<saveFrame value = "30" />
+		<saveFrame value = "10000" />
+		<maxFrames value = "20" />
 		<VRPG>
 			<GeometryInjection>
 				<resolution value = "1024, 1024" />
-				<voxelCount value="32" />
+				<voxelCount value="64" />
 			</GeometryInjection>
 			<GeometryClustering>
 				<clusteringThreshold value="0.75" />
@@ -29,11 +30,13 @@
 				<bounces value="1" />
 			</LightInjection>
 			<LightClustering>
+				<!-- Per-axis light voxel resolution; must be a power of two (16 => lightOctreeDepth=4). -->
+				<resolution value = "32" />
 			</LightClustering>
 			<RIS>
 			</RIS>
 			<PathGuiding>
-				<jitterRadiusScale value="3.0f"/>
+				<jitterRadiusScale value="0.25f"/>
 			</PathGuiding>
 		</VRPG>
 		<VXPG>

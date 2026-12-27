@@ -1,4 +1,13 @@
 #pragma once
+
+// E10 Phase-1: local VRPG-only AABB tolerance helper. Do not use for VXPG or other modules.
+#ifndef VRPG_AABB_EPS
+#define VRPG_AABB_EPS 1e-6f
+#endif
+inline bool checkPointInAABBVrpg(float3 pos, AABB aabb) {
+    return all((pos - aabb.minimum >= -VRPG_AABB_EPS) && (aabb.maximum - pos >= -VRPG_AABB_EPS));
+}
+
 int getVoxelIndexFromCoord(int3 voxelIndex, int voxelCount) {
     int voxelTotalCount = voxelCount * voxelCount * voxelCount;
     int voxelIndexU = 0;

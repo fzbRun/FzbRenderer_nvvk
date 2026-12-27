@@ -8,6 +8,11 @@ FzbRenderer 1.0 —— 基于 nvpro_core2 的 Vulkan 渲染器集合（光栅化
 > 查公式/理论位置用同目录 `资料查询.md`（索引），**不要整读** `ReSTIR_PT_资料整理.md`；落地方案见
 > `ReSTIR_PT_落地方案.md`。读文档与开子 agent 的规矩见必读清单 §7。
 
+> **性能 / Shader / Kernel 优化必读**：先读根目录 `NsightGraphics-GPU-Trace-必读.md`。
+> 本机可用 `ngfx.exe --activity "GPU Trace Profiler"` 直接抓 Vulkan GPU Trace，不需要 MCP。
+> 必须使用正常窗口，**不要设 `FZB_HEADLESS=1`**；加 `--auto-export`，`FZB_SAVE_FRAME=40`
+> （已验证），成功后输出 `.ngfx-gputrace` 与 `BASE/GPUTRACE_REGIMES.xls` 等 per-pass 指标。
+
 ## 目录地图
 
 | 路径 | 作用 |

@@ -11,8 +11,8 @@
 			<center value = "1.945, 1.238, -3.425" />
 			-->
 
-			<eye value = "0.095, 1.303, -2.228" />
-			<center value = "-0.757, 1.204, -2.507" />
+			<eye value = "3.666, 1.260, -2.843" />
+			<center value = "3.046, 1.246, -2.842" />
 			<up value = "0.00000, 1.00000, 0.00000" />
 		</transform>
 	</sensor>
@@ -95,7 +95,7 @@
 		</bsdf>
 		<bsdf type="diffuse" id="LightBSDF">
 			<albedo value="0.0, 0.0, 0.0, 1.0" />
-			<emissive value="100, 100, 100" />
+			<emissive value="10, 10, 10" />
 		</bsdf>
 
 		<bsdf type="roughPlastic" id="dragonBSDF">

@@ -2,6 +2,7 @@
 
 #include <common/Application/Application.h>
 #include <common/Shader/Shader.h>
+#include <common/utils.hpp>
 #include <nvvk/compute_pipeline.hpp>
 #include <nvgui/property_editor.hpp>
 
@@ -12,10 +13,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <chrono>
+#include <iomanip>
+#include <utility>
 #include <vector>
 #include <fstream>
 #include <sstream>
 #include <nvvk/default_structs.hpp>
+#include <nvvk/helpers.hpp>
+#include <cstdio>
 
 using namespace FzbRenderer;
 
@@ -66,12 +72,20 @@ VXPGRenderer::VXPGRenderer(pugi::xml_node& rendererNode){
 		pushConstant.maxDepth = std::max(1, std::stoi(node.attribute("value").value()));
 	if (pugi::xml_node node = rendererNode.child("spp"))
 		pushConstant.spp = std::max(1, std::stoi(node.attribute("value").value()));
+	// E1: accumulation count (1 = per-frame independent output).
+	if (pugi::xml_node maxFramesNode = rendererNode.child("maxFrames"))
+		maxFrames = std::clamp(maxFramesNode.attribute("value").as_int(maxFrames), 1, MAX_FRAME);
+	if (const char* maxFramesEnv = std::getenv("FZB_MAX_FRAMES"); maxFramesEnv != nullptr && maxFramesEnv[0] != 0)
+		maxFrames = std::clamp(std::atoi(maxFramesEnv), 1, MAX_FRAME);
+	if (pugi::xml_node node = rendererNode.child("saveFrame"))
+		xmlSaveFrame = node.attribute("value").as_int(-1);
+	// env > xml; the previous VRPG_SAVE_FRAME/VXPG_SAVE_FRAME scripts keep working.
+	resolvedSaveFrame = FzbRenderer::resolveSaveFrame(xmlSaveFrame, "VXPG_SAVE_FRAME");
 
 	pushConstant.mode = int(shaderio::VXPG_SampleMode::eGuidePlusBsdf);
 	// 0 = one sample MIS (no per voxel pdf weight), 1 = balance, 2 = power.
 	pushConstant.misMode = 0;
 	pushConstant.visibilityMode = int(shaderio::VXPG_VisibilityMode::eSpixel);
-	pushConstant.bounceCount = 1;
 
 	// Sane defaults: the renderer must work with a rendererInfo.xml block that has no <VXPG>
 	// settings at all (a zero would mean a 921.600 entry superpixel grid, i.e. ~400 MB of
@@ -95,11 +109,9 @@ VXPGRenderer::VXPGRenderer(pugi::xml_node& rendererNode){
 	pushConstant.fireflyClamp = 0.0f;
 	pushConstant.kmppWeightE = 1.0f;   // Eq. (4) w_E: weight of the irradiance term
 	pushConstant.neeTMin = 1.0e-4f;   // NEE shadow ray epsilon (see VXPG_DirectLight)
-	pushConstant.bounceCount = 1;
-	// Build the guiding structure once instead of every frame: it removes the per frame
-	// flickering of the voxel sized artifacts (the injected set is re-randomised every frame
-	// otherwise) and it is by far the cheapest option for the GPU watchdog. The UI toggle
-	// "Rebuild Guiding" switches it back to per frame.
+	// Paper default: light injection, tree/KMPP and spixel weights are rebuilt every frame,
+	// while static geometry bounds are cached. Setting this false freezes light/VBuffer and
+	// the tree after the frame-1 warm-up (the explicit diagnostic "Rebuild Guiding" toggle).
 	rebuildPerFrame = true;
 	// 0 = one sample MIS (no per voxel pdf weight), 1 = balance, 2 = power.
 	pushConstant.misMode = 1;
@@ -128,8 +140,8 @@ VXPGRenderer::VXPGRenderer(pugi::xml_node& rendererNode){
 	{
 		pushConstant.voxelResolution = readInt(node, "voxelResolution", defaultVoxelResolution, 8, VXPG_MAX_VOXEL_RESOLUTION);
 		pushConstant.spixelSize = readInt(node, "spixelSize", 32, 4, 256);
-		pushConstant.bounceCount = readInt(node, "bounce", 1, 0, 8);
-		pushConstant.misMode = readInt(node, "misMode", 0, 0, 2);
+		// Legacy <bounce> is intentionally ignored: maxDepth is the single path-length control.
+		pushConstant.misMode = readInt(node, "misMode", 1, 0, 2);
 		maxFrames = readInt(node, "maxFrames", maxFrames, 1, MAX_FRAME);
 		if (pugi::xml_node value = node.child("rebuildPerFrame"))
 			rebuildPerFrame = std::string(value.attribute("value").value()) != "false";
@@ -157,6 +169,14 @@ VXPGRenderer::VXPGRenderer(pugi::xml_node& rendererNode){
 		fuzzySpixel = std::atoi(v) != 0;
 	if (const char* v = std::getenv("VXPG_KMPP"))
 		useVisibilityClustering = std::atoi(v) != 0;
+	if (const char* v = std::getenv("VXPG_KMPP_FORCE_FALLBACK"))
+		forceKmpFallback = std::atoi(v) != 0;
+	if (const char* v = std::getenv("VXPG_SECOND_DIAG"))
+		secondBounceDiag = std::atoi(v) != 0;
+	if (const char* v = std::getenv("VXPG_LIFECYCLE_LOG"))
+		lifecycleLog = std::atoi(v) != 0;
+	if (const char* v = std::getenv("VXPG_GUIDE"))
+		enableGuiding = std::atoi(v) != 0;
 	if (const char* v = std::getenv("VXPG_SV_JITTER"))
 		pushConstant.padding1 = std::stof(v);
 	if (const char* v = std::getenv("VXPG_MAX_FRAMES"))
@@ -177,7 +197,9 @@ void VXPGRenderer::computeResolution(){
 	pushConstant.spixelSize = std::max(pushConstant.spixelSize, 1);
 	pushConstant.clusterCount = VXPG_CLUSTER_COUNT;
 	pushConstant.flags = (enableGuiding ? 1 : 0) | (debugMode << 1) | (fuzzySpixel ? 2048 : 0)
-	                   | (useVisibilityClustering ? 512 : 0) | (pdfTestEnabled ? 4096 : 0);
+	                   | (useVisibilityClustering ? 512 : 0) | (pdfTestEnabled ? 4096 : 0)
+	                   | (showSVDebug ? 16384 : 0) | (forceKmpFallback ? 32768 : 0)
+	                   | (secondBounceDiag ? 65536 : 0);
 
 	voxelCount = resolution * resolution * resolution;
 	leafCount = voxelCount;
@@ -194,7 +216,7 @@ void VXPGRenderer::computeResolution(){
 	auto gridHeightFor = [&](int spixelSize) {
 		return std::max(1u, (currentResolution.height + uint32_t(spixelSize) - 1u) / uint32_t(spixelSize));
 	};
-	//»Áπ˚œÒÀÿøÈ ˝¡øÃ´∂‡≤¢«“Ã´–°£¨æÕº”±∂
+	//ÿøÃ´‡≤¢Ã´–°Õº”±
 	while (gridWidthFor(pushConstant.spixelSize) * gridHeightFor(pushConstant.spixelSize) > 8192u && pushConstant.spixelSize < 256){
 		pushConstant.spixelSize *= 2;
 		LOGW("VXPG: superpixel size raised to %d to keep the superpixel grid bounded\n", pushConstant.spixelSize);
@@ -260,6 +282,8 @@ void VXPGRenderer::updateVoxelDomain(){
 		domainCenterBuild = glm::vec3(sceneCenter.x, sceneCenter.y, sceneCenter.z);
 		domainExtentBuild = extent;
 		guidingDirty = true;
+		geometryCacheValid = false;
+		geometryDirty = true;
 	}
 }
 
@@ -291,12 +315,19 @@ void VXPGRenderer::createResources()
 	create(spixelInfoBuffer, VkDeviceSize(spixelCount) * sizeof(shaderio::VXPGSpixelInfo), "spixelInfo");
 	create(spixelClusterWeightBuffer, VkDeviceSize(spixelCount) * VXPG_CLUSTER_COUNT * sizeof(int32_t), "spixelClusterWeight");
 	create(spixelClusterTotalBuffer, VkDeviceSize(spixelCount) * sizeof(int32_t), "spixelClusterTotal");
+	create(spixelSvThroughputBuffer, VkDeviceSize(spixelCount) * VXPG_CLUSTER_COUNT * sizeof(float), "spixelSvThroughput");
+	create(spixelMemberListBuffer, pixelCount * sizeof(uint32_t), "spixelMemberList");
+	create(spixelMemberCursorBuffer, VkDeviceSize(spixelCount) * sizeof(uint32_t), "spixelMemberCursor");
+	create(spixelMemberOffsetBuffer, VkDeviceSize(spixelCount + 1u) * sizeof(uint32_t), "spixelMemberOffset");
+	create(svVplListBuffer, pixelCount * sizeof(uint32_t), "svVplList");
+	create(svVplCursorBuffer, VkDeviceSize(VXPG_CLUSTER_COUNT) * sizeof(uint32_t), "svVplCursor");
+	create(svVplOffsetBuffer, VkDeviceSize(VXPG_CLUSTER_COUNT + 1u) * sizeof(uint32_t), "svVplOffset");
 	create(leafVoxelBuffer, VkDeviceSize(voxelCount) * sizeof(uint32_t), "leafVoxel");
 	create(voxelLeafBuffer, VkDeviceSize(voxelCount) * sizeof(uint32_t), "voxelLeaf");
 	create(clusterRangeBuffer, VkDeviceSize(VXPG_CLUSTER_COUNT) * 2 * sizeof(uint32_t), "clusterRange");
 	create(repSPBuffer, VkDeviceSize(VXPG_REP_SP_COUNT) * sizeof(float) * 4, "repSP");
 	create(voxelSignatureBuffer, VkDeviceSize(voxelCount) * sizeof(uint32_t) * 4, "voxelSignature");
-	create(litVoxelListBuffer, VkDeviceSize(VXPG_KMPP_MAX_VOXELS) * sizeof(uint32_t), "litVoxelList");
+	create(litVoxelListBuffer, VkDeviceSize(voxelCount) * sizeof(uint32_t), "litVoxelList");
 	create(litVoxelCountBuffer, VkDeviceSize(1) * sizeof(uint32_t), "litVoxelCount");
 	create(clusterCentroidBuffer, VkDeviceSize(VXPG_CLUSTER_COUNT) * sizeof(uint32_t) * 4, "clusterCentroid");
 	create(clusterCentroidEBuffer, VkDeviceSize(VXPG_CLUSTER_COUNT) * sizeof(float), "clusterCentroidE");
@@ -304,6 +335,7 @@ void VXPGRenderer::createResources()
 	create(spixelAccumBuffer, VkDeviceSize(spixelCount) * sizeof(shaderio::VXPGSpixelAccum), "spixelAccum");
 	create(pixelSpixelIdBuffer, pixelCount * sizeof(uint32_t), "pixelSpixelId");
 	create(pixelCompactBuffer, pixelCount * sizeof(shaderio::VXPGPixelCompact), "pixelCompact");
+	create(diagnosticsBuffer, VkDeviceSize(VXPG_DIAG_DEPTH_COUNT) * VXPG_DIAG_FIELDS * sizeof(uint32_t), "vxpgDiagnostics");
 
 	// Indirect dispatch command + mean accumulator for the two stage supervoxel seeding. The
 	// INDIRECT_BUFFER usage flag is required for vkCmdDispatchIndirect.
@@ -317,6 +349,10 @@ void VXPGRenderer::createResources()
 	// dereferenced with uninitialized indices.
 	VkCommandBuffer cmd = Application::app->createTempCmdBuffer();
 	clearVoxelGrids(cmd);
+	// The first light injection runs before the first VBuffer and reads pixelData. Filling the
+	// whole record makes info.w == 0 deterministic, so frame 0 safely injects no VPL.
+	vkCmdFillBuffer(cmd, pixelDataBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
+	vkCmdFillBuffer(cmd, diagnosticsBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
 	// One shot: the assignment is carried across frames when the guiding is not rebuilt, so the id
 	// buffer must not be cleared per frame.
 	vkCmdFillBuffer(cmd, pixelSpixelIdBuffer.buffer, 0, VK_WHOLE_SIZE, 0xffffffffu);
@@ -325,6 +361,16 @@ void VXPGRenderer::createResources()
 	vkCmdFillBuffer(cmd, clusterRootsBuffer.buffer, 0, VK_WHOLE_SIZE, 0xffffffffu);
 	vkCmdFillBuffer(cmd, topLevelTreeBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
 	Application::app->submitAndWaitTempCmdBuffer(cmd);
+	geometryCacheValid = false;
+	geometryDirty = true;
+	guidingDirty = true;
+	geometryInjectionDispatches = 0;
+	lightInjectionFrames = 0;
+	structureRebuilds = 0;
+	viewBufferFrames = 0;
+	lastGeometryInjectionFrame = -1;
+	lastStructureRebuildFrame = -1;
+	lastGeometryRecordMs = 0.0;
 
 #ifndef NDEBUG
 	{
@@ -357,6 +403,9 @@ void VXPGRenderer::destroyResources()
 		{ &litVoxelCountBuffer },      { &clusterCentroidBuffer },   { &voxelClusterBuffer },
 		{ &spixelAccumBuffer },        { &globalInfoBuffer },        { &clusterCentroidEBuffer },
 		{ &pixelSpixelIdBuffer },        { &pixelCompactBuffer },
+		{ &spixelSvThroughputBuffer },  { &spixelMemberListBuffer }, { &spixelMemberCursorBuffer },
+		{ &spixelMemberOffsetBuffer },  { &svVplListBuffer },        { &svVplCursorBuffer },
+		{ &svVplOffsetBuffer },          { &diagnosticsBuffer },
 	};
 	for (const BufferRef& ref : buffers)
 	{
@@ -364,6 +413,28 @@ void VXPGRenderer::destroyResources()
 			Application::allocator.destroyBuffer(*ref.buffer);
 		*ref.buffer = {};
 	}
+}
+
+void VXPGRenderer::pollGeometryTiming()
+{
+	if (!geometryTimingPending || geometryTimingPool == VK_NULL_HANDLE)
+		return;
+	uint64_t ticks[2] = { 0, 0 };
+	const VkResult result = vkGetQueryPoolResults(Application::app->getDevice(), geometryTimingPool, 0, 2,
+	                                              sizeof(ticks), ticks, sizeof(uint64_t),
+	                                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+	geometryTimingPending = false;
+	if (result != VK_SUCCESS || ticks[1] < ticks[0])
+	{
+		std::fprintf(stderr, "VXPG TIMING: geometry_injection=%s gpu_ms=unavailable (vkGetQueryPoolResults=%d)\n",
+		             geometryTimingStartup ? "startup" : "per_frame", int(result));
+		std::fflush(stderr);
+		return;
+	}
+	const double ms = double(ticks[1] - ticks[0]) * geometryTimestampPeriodNs / 1.0e6;
+	std::fprintf(stderr, "VXPG TIMING: geometry_injection=%s frame=%d gpu_ms=%.6f\n",
+	             geometryTimingStartup ? "startup" : "per_frame", lastGeometryInjectionFrame, ms);
+	std::fflush(stderr);
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -383,21 +454,58 @@ void VXPGRenderer::init()
 	updateSceneBounds();
 	createResources();
 
+	// Two GPU timestamps around the geometry-injection dispatch range. This is a lifecycle
+	// diagnostic only; it never changes the passes or the paper timing definition.
+	{
+		VkPhysicalDeviceProperties props{};
+		vkGetPhysicalDeviceProperties(Application::app->getPhysicalDevice(), &props);
+		const uint32_t queueFamily = Application::app->getQueue(0).familyIndex;
+		uint32_t familyValidBits = 0;
+		uint32_t familyCount = 0;
+		vkGetPhysicalDeviceQueueFamilyProperties(Application::app->getPhysicalDevice(), &familyCount, nullptr);
+		std::vector<VkQueueFamilyProperties> families(familyCount);
+		vkGetPhysicalDeviceQueueFamilyProperties(Application::app->getPhysicalDevice(), &familyCount, families.data());
+		if (queueFamily < familyCount) familyValidBits = families[queueFamily].timestampValidBits;
+		geometryTimestampPeriodNs = double(props.limits.timestampPeriod);
+		if (props.limits.timestampComputeAndGraphics != VK_FALSE && familyValidBits > 0 && geometryTimestampPeriodNs > 0.0)
+		{
+			VkQueryPoolCreateInfo queryInfo{ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+			                                .queryType = VK_QUERY_TYPE_TIMESTAMP,
+			                                .queryCount = 2 };
+			if (vkCreateQueryPool(Application::app->getDevice(), &queryInfo, nullptr, &geometryTimingPool) != VK_SUCCESS)
+			{
+				geometryTimingPool = VK_NULL_HANDLE;
+				LOGW("VXPG: geometry timestamp query pool creation failed; GPU geometry timing disabled\n");
+			}
+		}
+	}
+
 	createDescriptorSetLayout();
 	createDescriptorSet();
 	createPipelineLayout();
 	compileAndCreateShaders();
+
+	initFlipEval("VXPG_FLIP_EVAL");
+	initMseEval("VXPG_MSE_EVAL");
 
 	Renderer::init();
 }
 
 void VXPGRenderer::clean()
 {
+	cleanFlipEval();
+	cleanMseEval();
+
 	VkDevice device = Application::app->getDevice();
+	if (geometryTimingPool != VK_NULL_HANDLE)
+	{
+		vkDestroyQueryPool(device, geometryTimingPool, nullptr);
+		geometryTimingPool = VK_NULL_HANDLE;
+	}
 	for (VkShaderEXT* shader : { &shaderVBuffer, &shaderLightInject, &shaderGeometryInject, &shaderTreeInit,
 	                             &shaderLeafMapInit, &shaderPdfTest, &shaderRepSP, &shaderLitVoxelSort, &shaderSignature, &shaderClusterSeed, &shaderClusterSeed2, &shaderClusterAssign,
 	                             &shaderClusterUpdate, &shaderClusterSort, &shaderTreeInternal, &shaderTreeAccumulate, &shaderClusterRoots, &shaderSpixelCenters,
-	                             &shaderSpixelAssign, &shaderSpixelUpdate, &shaderSpixelAccum, &shaderTopLevel, &shaderIntegrator,
+	                             &shaderSpixelAssign, &shaderSpixelUpdate, &shaderMemberCount, &shaderMemberOffsets, &shaderMemberFill, &shaderTopThroughput, &shaderTopLevel, &shaderIntegrator, &shaderIntegratorHot,
 	                             &shaderDebugCluster_vert, &shaderDebugCluster_frag, &shaderSuperPixelDebug })
 	{
 		if (*shader != VK_NULL_HANDLE)
@@ -414,7 +522,8 @@ void VXPGRenderer::clean()
 void VXPGRenderer::resize(VkCommandBuffer cmd, const VkExtent2D& size)
 {
 	NVVK_CHECK(gBuffers.update(cmd, size));
-	//«Â¿Ì…Ó∂»Œ∆¿Ì
+	//
+	if (gBuffers.m_res.gBufferDepth.image != VK_NULL_HANDLE)   // Release builds the G-buffer without depth
 	{
 		VkSamplerCreateInfo samplerInfo = DEFAULT_VkSamplerCreateInfo;
 		samplerInfo.magFilter = VK_FILTER_NEAREST;
@@ -466,6 +575,10 @@ void VXPGRenderer::resize(VkCommandBuffer cmd, const VkExtent2D& size)
 
 void VXPGRenderer::preRender()
 {
+	pollFlipStats();
+	pollMseStats();
+	pollGeometryTiming();
+
 	Scene& scene = Application::sceneResource;
 	if (scene.cameraChange)
 		resetFrame();
@@ -478,8 +591,9 @@ void VXPGRenderer::preRender()
 	pushConstant.time = scene.time;
 	pushConstant.mode = int(shaderio::VXPG_SampleMode::eGuidePlusBsdf);
 	pushConstant.flags = (enableGuiding ? 1 : 0) | (debugMode << 1) | (fuzzySpixel ? 2048 : 0)
-	                   | (useVisibilityClustering ? 512 : 0) | (pdfTestEnabled ? 4096 : 0);
-	pushConstant.bounceCount = std::clamp(pushConstant.maxDepth - 2, 0, 8);
+	                   | (useVisibilityClustering ? 512 : 0) | (pdfTestEnabled ? 4096 : 0)
+	                   | (showSVDebug ? 16384 : 0) | (forceKmpFallback ? 32768 : 0)
+	                   | (secondBounceDiag ? 65536 : 0);
 	// Radius of the camera centred injection volume (2 scene half extents by default).
 	updateVoxelDomain();
 	pushConstant.sceneInfoAddress = (shaderio::SceneInfo*)scene.bSceneInfo.address;
@@ -493,15 +607,108 @@ void VXPGRenderer::preRender()
 		if (Application::frameIndex == std::atoi(dumpFrame))
 			dumpGuidingState();
 
-	// Debug helper: VXPG_SAVE_FRAME=<frame> stores the previous frame's tonemapped image.
-	const char* saveFrame = std::getenv("VXPG_SAVE_FRAME");
-	if (saveFrame != nullptr && Application::frameIndex == std::atoi(saveFrame))
+	// Unified snapshot (E0): env VXPG_SAVE_FRAME / FZB_SAVE_FRAME > xml <saveFrame> > off.
+	// Always written next to the executable, never into the working directory.
+	if (FzbRenderer::shouldSaveFrame(Application::frameIndex, resolvedSaveFrame))
 	{
-		const char* saveName = std::getenv("VXPG_SAVE_NAME");
-		std::filesystem::path path = std::filesystem::current_path() / (saveName ? saveName : "vxpg_frame.png");
-		Application::app->saveImageToFile(gBuffers.getColorImage((uint32_t)ImageType_VXPG::eImgTonemapped),
-		                                  gBuffers.getSize(), path.string());
-		LOGI("VXPG: wrote %s\n", path.string().c_str());
+		const char* saveName = std::getenv("VXPG_SAVE_NAME");   // legacy name override, still honoured
+		const std::string path = FzbRenderer::snapshotPath((saveName != nullptr && saveName[0] != 0) ? saveName : "vxpg_snapshot.png");
+		FzbRenderer::saveToneMappedToFile(path, gBuffers.getColorImage((uint32_t)ImageType_VXPG::eImgTonemapped), gBuffers.getSize());
+		LOGI("VXPG: wrote %s\n", path.c_str());
+
+		// VXPG_SAVE_LINEAR (debug only): dump the untonemapped RGBA32F running average
+		// (eImgRendered) as linear float text. Off unless the env var is set to a non-zero
+		// value; the tonemapped snapshot, accumulation and normal rendering are unchanged.
+		const char* linearEnv = std::getenv("VXPG_SAVE_LINEAR");
+		const bool saveLinearVxpg = (linearEnv != nullptr) && (linearEnv[0] != '\0') &&
+		                            (std::strcmp(linearEnv, "0") != 0);
+		if (saveLinearVxpg)
+		{
+			const VkExtent2D       linearSize = gBuffers.getSize();
+			const VkDevice         device = Application::app->getDevice();
+			const VkPhysicalDevice physicalDevice = Application::app->getPhysicalDevice();
+			VkCommandBuffer        linearCmd = Application::app->createTempCmdBuffer();
+			VkImage                dstImage = VK_NULL_HANDLE;
+			VkDeviceMemory         dstImageMemory = VK_NULL_HANDLE;
+			const VkResult linearResult = nvvk::imageToLinear(
+			    linearCmd, device, physicalDevice, gBuffers.getColorImage((uint32_t)ImageType_VXPG::eImgRendered),
+			    linearSize, dstImage, dstImageMemory, VK_FORMAT_R32G32B32A32_SFLOAT);
+			Application::app->submitAndWaitTempCmdBuffer(linearCmd);
+			if (linearResult != VK_SUCCESS || dstImage == VK_NULL_HANDLE || dstImageMemory == VK_NULL_HANDLE)
+			{
+				LOGE("VXPG: VXPG_SAVE_LINEAR readback failed (VkResult %d)\n", int(linearResult));
+			}
+			else
+			{
+				VkImageSubresource  subResource{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+				VkSubresourceLayout layout{};
+				vkGetImageSubresourceLayout(device, dstImage, &subResource, &layout);
+				const char* data = nullptr;
+				if (vkMapMemory(device, dstImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data) != VK_SUCCESS || data == nullptr)
+				{
+					LOGE("VXPG: VXPG_SAVE_LINEAR vkMapMemory failed\n");
+				}
+				else
+				{
+					data += layout.offset;
+					const char* linearNameEnv = std::getenv("VXPG_SAVE_LINEAR_NAME");
+					const std::string linearName = (linearNameEnv != nullptr && linearNameEnv[0] != 0)
+					    ? std::string(linearNameEnv) : std::string("vxpg_linear.txt");
+					const std::string linearPath = FzbRenderer::snapshotPath(linearName.c_str());
+					std::ofstream linearFile(linearPath, std::ios::binary);
+					if (!linearFile.is_open())
+					{
+						LOGE("VXPG: could not open %s\n", linearPath.c_str());
+					}
+					else
+					{
+						char linearLine[128];
+						linearFile << linearSize.width << ' ' << linearSize.height << '\n';
+						for (uint32_t y = 0; y < linearSize.height; ++y)
+						{
+							const float* row = reinterpret_cast<const float*>(data + size_t(y) * layout.rowPitch);
+							for (uint32_t x = 0; x < linearSize.width; ++x)
+							{
+								const float* pixel = row + size_t(x) * 4;
+								std::snprintf(linearLine, sizeof(linearLine), "%u %u %.9g %.9g %.9g\n", x, y,
+								              pixel[0], pixel[1], pixel[2]);
+								linearFile << linearLine;
+							}
+						}
+						linearFile.close();
+						const std::string metaPath = linearPath + ".meta.txt";
+						std::ofstream metaFile(metaPath, std::ios::binary);
+						if (metaFile.is_open())
+						{
+							metaFile << "renderer=VXPG\n"
+							         << "format=VK_FORMAT_R32G32B32A32_SFLOAT\n"
+							         << "columns=x y r g b\n"
+							         << "row_order=row 0 is the first row of eImgRendered (no flip)\n"
+							         << "width=" << linearSize.width << "\nheight=" << linearSize.height << "\n"
+							         << "data_offset=" << layout.offset << "\nrow_pitch=" << layout.rowPitch << "\n"
+							         << "frameIndex=" << pushConstant.frameIndex << "\n"
+							         << "maxFrameCount=" << pushConstant.maxFrameCount << "\n"
+							         << "flags=" << pushConstant.flags << "\nmisMode=" << pushConstant.misMode << "\n"
+							         << "spp=" << pushConstant.spp << "\nmaxDepth=" << pushConstant.maxDepth << "\n"
+							         << "voxelResolution=" << pushConstant.voxelResolution
+							         << "\nspixelSize=" << pushConstant.spixelSize << "\n"
+							         << "shader=VXPG.slang\nconfig=rendererInfo.xml\n";
+						}
+						LOGI("VXPG: wrote %s (%dx%d, frameIndex=%d, maxFrameCount=%d)\n",
+						     linearPath.c_str(), linearSize.width, linearSize.height, pushConstant.frameIndex,
+						     pushConstant.maxFrameCount);
+					}
+					vkUnmapMemory(device, dstImageMemory);
+				}
+			}
+			if (dstImageMemory != VK_NULL_HANDLE)
+				vkFreeMemory(device, dstImageMemory, nullptr);
+			if (dstImage != VK_NULL_HANDLE)
+				vkDestroyImage(device, dstImage, nullptr);
+		}
+		std::fprintf(stderr, "VXPG DIAG: snapshot frame=%d saved=%s maxFrames=%d\n", Application::frameIndex, path.c_str(), maxFrames);
+		std::fflush(stderr);
+		FzbRenderer::requestExitAfterSnapshot();
 	}
 }
 
@@ -512,6 +719,23 @@ namespace {
 glm::ivec3 vxpgVoxelFromFlat(uint32_t flat, uint32_t resolution)
 {
 	return glm::ivec3(int(flat % resolution), int((flat / resolution) % resolution), int(flat / (resolution * resolution)));
+}
+
+// Leaf-slot range covered by a node of the perfect heap-indexed tree (diagnostics only).
+std::pair<uint32_t, uint32_t> vxpgNodeLeafRange(uint32_t node, uint32_t leafCount)
+{
+	const uint32_t leafStart = leafCount - 1u;
+	if (node >= leafStart)
+	{
+		const uint32_t slot = node - leafStart;
+		return { slot, slot };
+	}
+	uint32_t depth = 0;
+	for (uint32_t level = node + 1u; level > 1u; level >>= 1u)
+		++depth;
+	const uint32_t block = leafCount >> depth;
+	const uint32_t lo = (node - ((1u << depth) - 1u)) * block;
+	return { lo, lo + block - 1u };
 }
 }  // namespace
 
@@ -540,7 +764,8 @@ void VXPGRenderer::dumpGuidingState()
 	};
 
 	const VkDeviceSize treeBytes = VkDeviceSize(nodeCount) * sizeof(shaderio::VXPGTreeNode);
-	const VkDeviceSize pixelOffset = VkDeviceSize(currentResolution.width) * 360u * sizeof(shaderio::VXPGPixelData);
+	const uint32_t probeRow = std::min<uint32_t>(360u, currentResolution.height > 0 ? currentResolution.height - 1u : 0u);
+	const VkDeviceSize pixelOffset = VkDeviceSize(currentResolution.width) * VkDeviceSize(probeRow) * sizeof(shaderio::VXPGPixelData);
 
 	enqueue(clusterRootsBuffer, 0, VkDeviceSize(VXPG_CLUSTER_COUNT) * sizeof(int32_t));
 	enqueue(treeNodesBuffer, 0, treeBytes);
@@ -550,6 +775,20 @@ void VXPGRenderer::dumpGuidingState()
 	enqueue(voxelVplCountBuffer, 0, VkDeviceSize(voxelCount) * sizeof(uint32_t));
 	enqueue(pixelDataBuffer, pixelOffset, VkDeviceSize(4) * sizeof(shaderio::VXPGPixelData));
 	enqueue(spixelInfoBuffer, 0, VkDeviceSize(spixelCount) * sizeof(shaderio::VXPGSpixelInfo));
+	const bool misDiag = (pushConstant.flags & 8192) != 0;
+	if (misDiag)
+		enqueue(pixelDataBuffer, 0,
+		        VkDeviceSize(currentResolution.width) * currentResolution.height *
+		            sizeof(shaderio::VXPGPixelData));
+	const size_t extraBase = reads.size();
+	enqueue(litVoxelCountBuffer, 0, sizeof(uint32_t));
+	enqueue(litVoxelListBuffer, 0, VkDeviceSize(voxelCount) * sizeof(uint32_t));
+	enqueue(leafVoxelBuffer, 0, VkDeviceSize(voxelCount) * sizeof(uint32_t));
+	enqueue(voxelLeafBuffer, 0, VkDeviceSize(voxelCount) * sizeof(uint32_t));
+	enqueue(voxelClusterBuffer, 0, VkDeviceSize(voxelCount) * sizeof(uint32_t));
+	enqueue(clusterRangeBuffer, 0, VkDeviceSize(VXPG_CLUSTER_COUNT) * 2u * sizeof(uint32_t));
+	enqueue(diagnosticsBuffer, 0, VkDeviceSize(VXPG_DIAG_DEPTH_COUNT) * VXPG_DIAG_FIELDS * sizeof(uint32_t));
+	enqueue(voxelBoundMaxBuffer, 0, VkDeviceSize(voxelCount) * 4u * sizeof(uint32_t));
 
 	Application::app->submitAndWaitTempCmdBuffer(cmd);
 
@@ -562,6 +801,16 @@ void VXPGRenderer::dumpGuidingState()
 	const uint32_t* vpl = reinterpret_cast<const uint32_t*>(mapped(5));
 	const shaderio::VXPGPixelData* pixels = reinterpret_cast<const shaderio::VXPGPixelData*>(mapped(6));
 	const shaderio::VXPGSpixelInfo* spixels = reinterpret_cast<const shaderio::VXPGSpixelInfo*>(mapped(7));
+	const shaderio::VXPGPixelData* diagPixels = misDiag
+		? reinterpret_cast<const shaderio::VXPGPixelData*>(mapped(8)) : nullptr;
+	const uint32_t* litCountHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 0));
+	const uint32_t* litListHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 1));
+	const uint32_t* leafVoxelHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 2));
+	const uint32_t* voxelLeafHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 3));
+	const uint32_t* voxelClusterHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 4));
+	const uint32_t* clusterRangeHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 5));
+	const uint32_t* diagCountHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 6));
+	const uint32_t* voxelBoundMaxHost = reinterpret_cast<const uint32_t*>(mapped(extraBase + 7));
 
 	uint64_t litVoxels = 0, totalVpls = 0;
 	uint32_t maxVpl = 0;
@@ -573,6 +822,106 @@ void VXPGRenderer::dumpGuidingState()
 			totalVpls += vpl[i];
 			maxVpl = std::max(maxVpl, vpl[i]);
 		}
+	}
+
+	// ---- Gate 1 structural invariants: full compaction, label agreement, exact cluster roots.
+	const uint32_t rawLitCount = litCountHost[0];
+	const uint32_t listedCount = std::min<uint32_t>(rawLitCount, voxelCount);
+	std::vector<uint8_t> listed(voxelCount, 0);
+	uint64_t listUnique = 0, listInvalid = 0, listDuplicate = 0;
+	for (uint32_t i = 0; i < listedCount; ++i)
+	{
+		const uint32_t flat = litListHost[i];
+		if (flat >= voxelCount || vpl[flat] == 0u)
+		{
+			++listInvalid;
+			continue;
+		}
+		if (listed[flat] != 0u)
+			++listDuplicate;
+		else
+		{
+			listed[flat] = 1;
+			++listUnique;
+		}
+	}
+	const uint32_t perCluster = std::max(1u, voxelCount / uint32_t(VXPG_CLUSTER_COUNT));
+	uint64_t mappedLit = 0, leafMapMismatch = 0, clusterLabelMismatch = 0;
+	for (uint32_t flat = 0; flat < voxelCount; ++flat)
+	{
+		if (vpl[flat] == 0u)
+			continue;
+		const uint32_t slot = voxelLeafHost[flat];
+		if (slot >= voxelCount || leafVoxelHost[slot] != flat)
+		{
+			++leafMapMismatch;
+			continue;
+		}
+		++mappedLit;
+		const uint32_t expected = slot / perCluster;
+		const uint32_t label = ((pushConstant.flags & 512) != 0) ? voxelClusterHost[flat] : expected;
+		if (label >= uint32_t(VXPG_CLUSTER_COUNT) || label != expected)
+			++clusterLabelMismatch;
+	}
+	uint64_t mappedSlots = 0, slotInverseMismatch = 0, mappedZeroImportance = 0;
+	for (uint32_t slot = 0; slot < voxelCount; ++slot)
+	{
+		const uint32_t flat = leafVoxelHost[slot];
+		if (flat == 0xffffffffu)
+			continue;
+		++mappedSlots;
+		if (flat >= voxelCount || voxelLeafHost[flat] != slot)
+			++slotInverseMismatch;
+		const uint32_t leaf = (voxelCount - 1u) + slot;
+		if (leaf >= nodeCount || !(nodes[leaf].intensity > 0.0f))
+			++mappedZeroImportance;
+	}
+	uint64_t boundedVoxels = 0, litBoundedVoxels = 0;
+	for (uint32_t flat = 0; flat < voxelCount; ++flat)
+	{
+		if (voxelBoundMaxHost[flat * 4u + 3u] == 0u)
+			continue;
+		++boundedVoxels;
+		if (vpl[flat] != 0u)
+			++litBoundedVoxels;
+	}
+	uint64_t clusterRootMissing = 0, clusterRootCoverage = 0, clusterRootForeign = 0, clusterRootSumMismatch = 0;
+	for (uint32_t c = 0; c < uint32_t(VXPG_CLUSTER_COUNT); ++c)
+	{
+		const int root = clusterRootsHost[c];
+		const uint32_t lo = clusterRangeHost[c * 2u + 0u];
+		const uint32_t hi = clusterRangeHost[c * 2u + 1u];
+		if (hi < lo)
+		{
+			if (root != -1) ++clusterRootMissing;
+			continue;
+		}
+		if (root < 0 || uint32_t(root) >= nodeCount || hi >= voxelCount)
+		{
+			++clusterRootMissing;
+			continue;
+		}
+		const std::pair<uint32_t, uint32_t> range = vxpgNodeLeafRange(uint32_t(root), leafCount);
+		if (!(range.first <= lo && hi <= range.second))
+			++clusterRootCoverage;
+		double leafSum = 0.0;
+		for (uint32_t slot = range.first; slot <= range.second; ++slot)
+		{
+			const uint32_t flat = leafVoxelHost[slot];
+			if (flat == 0xffffffffu || flat >= voxelCount)
+				continue;
+			const uint32_t leaf = (voxelCount - 1u) + slot;
+			const float intensity = nodes[leaf].intensity;
+			if (!(intensity > 0.0f))
+				continue;
+			leafSum += double(intensity);
+			const uint32_t label = ((pushConstant.flags & 512) != 0) ? voxelClusterHost[flat] : slot / perCluster;
+			if (label != c)
+				++clusterRootForeign;
+		}
+		const double rootSum = double(nodes[uint32_t(root)].intensity);
+		if (std::abs(leafSum - rootSum) > 1e-5 * std::max(1.0, std::abs(rootSum)))
+			++clusterRootSumMismatch;
 	}
 
 	uint32_t spixelsWithTotal = 0;
@@ -596,6 +945,13 @@ void VXPGRenderer::dumpGuidingState()
 	    << " neeTMin=" << pushConstant.neeTMin << " wE=" << pushConstant.kmppWeightE << "\n";
 	out << "frame " << pushConstant.frameIndex << " resolution " << currentResolution.width << "x" << currentResolution.height
 	    << " voxels " << pushConstant.voxelResolution << "^3 nodes " << nodeCount << " spixels " << spixelCount << "\n";
+	out << "lifecycle light_frames=" << lightInjectionFrames << " vb_frames=" << viewBufferFrames
+	    << " geometry_dispatches=" << geometryInjectionDispatches << " structure_rebuilds=" << structureRebuilds
+	    << " last_geometry_frame=" << lastGeometryInjectionFrame << " last_structure_frame=" << lastStructureRebuildFrame
+	    << " geometry_cache_valid=" << (geometryCacheValid ? 1 : 0) << " guiding_dirty=" << (guidingDirty ? 1 : 0)
+	    << " geometry_record_ms=" << lastGeometryRecordMs
+	    << " spixel_centers_dispatches=" << spixelCentersDispatches
+	    << " spixel_assign_updates=" << spixelAssignUpdates << "\n";
 	const FzbRenderer::Scene& scene = Application::sceneResource;
 	out << "lights=" << scene.sceneInfo.numLights << " useSky=" << scene.sceneInfo.useSky
 	    << " bg=(" << scene.sceneInfo.backgroundColor.x << " " << scene.sceneInfo.backgroundColor.y << " "
@@ -632,6 +988,34 @@ void VXPGRenderer::dumpGuidingState()
 	}
 	out << "litVoxels=" << litVoxels << " totalVpls=" << totalVpls << " maxVpl=" << maxVpl
 	    << " spixelsWithTotal=" << spixelsWithTotal << "/" << spixelCount << " sumTotals=" << sumTotals << "\n";
+	out << "VALIDATE litVoxels=" << litVoxels << " processedLit=" << rawLitCount
+	    << " listUnique=" << listUnique << " listInvalid=" << listInvalid << " listDuplicate=" << listDuplicate
+	    << " leafMappedLit=" << mappedLit << " mappedSlots=" << mappedSlots
+	    << " leafMapMismatch=" << leafMapMismatch << " slotInverseMismatch=" << slotInverseMismatch
+	    << " mappedZeroImportance=" << mappedZeroImportance << " clusterLabelMismatch=" << clusterLabelMismatch
+	    << " clusterRootMissing=" << clusterRootMissing << " clusterRootCoverage=" << clusterRootCoverage
+	    << " clusterRootForeignPositive=" << clusterRootForeign
+	    << " clusterRootSumMismatch=" << clusterRootSumMismatch
+	    << " boundedVoxels=" << boundedVoxels << " litBoundedVoxels=" << litBoundedVoxels << "\n";
+	for (int depth = 0; depth < VXPG_DIAG_DEPTH_COUNT; ++depth)
+	{
+		const uint32_t* d = diagCountHost + depth * VXPG_DIAG_FIELDS;
+		out << "DIAG_DEPTH index=" << depth << " transition=x" << (depth + 2) << "->x" << (depth + 3)
+		    << " reached=" << d[VXPG_DIAG_REACHED] << " total=" << d[VXPG_DIAG_TOTAL]
+		    << " bsdf_chosen=" << d[VXPG_DIAG_BSDF_CHOSEN] << " guide_chosen=" << d[VXPG_DIAG_GUIDE_CHOSEN]
+		    << " guide_accept=" << d[VXPG_DIAG_GUIDE_ACCEPT] << " guide_invalid=" << d[VXPG_DIAG_GUIDE_INVALID]
+		    << " guide_same_voxel=" << d[VXPG_DIAG_GUIDE_SAME_VOXEL]
+		    << " guide_other_invalid=" << d[VXPG_DIAG_GUIDE_OTHER_INVALID]
+		    << " guide_miss=" << d[VXPG_DIAG_GUIDE_MISS] << " guide_outside=" << d[VXPG_DIAG_GUIDE_OUTSIDE_VOXEL]
+		    << " guide_bsdf_zero=" << d[VXPG_DIAG_GUIDE_BSDF_ZERO]
+		    << " bsdf_hit_accept=" << d[VXPG_DIAG_BSDF_HIT_ACCEPT]
+		    << " bsdf_miss=" << d[VXPG_DIAG_BSDF_MISS] << " bsdf_invalid=" << d[VXPG_DIAG_BSDF_INVALID]
+		    << " delta_only=" << d[VXPG_DIAG_DELTA_ONLY] << " plain_fallback=" << d[VXPG_DIAG_PLAIN_FALLBACK]
+		    << " pdf_checked=" << d[VXPG_DIAG_PDF_CHECKED] << " pdf_mismatch=" << d[VXPG_DIAG_PDF_MISMATCH]
+		    << " pdf_max_err_ppm=" << d[VXPG_DIAG_PDF_MAX_ERR_PPM]
+		    << " pdf_zero_denom=" << d[VXPG_DIAG_PDF_ZERO_DENOM]
+		    << " bsdf_pg_positive=" << d[VXPG_DIAG_BSDF_PG_POSITIVE] << "\n";
+	}
 	out << "rootIntensity=" << nodes[0].intensity << " rootFlag=0x" << std::hex << nodes[0].flag << std::dec
 	    << " rootLeft=" << nodes[0].leftIdx << " rootRight=" << nodes[0].rightIdx << "\n";
 	for (int c = 0; c < VXPG_CLUSTER_COUNT; ++c)
@@ -672,6 +1056,107 @@ void VXPGRenderer::dumpGuidingState()
 	}
 	out << "pixel(row 360, col 2) valid=" << pixels[2].info.w << " spixel=" << int(int32_t(pixels[2].info.x))
 	    << " primaryVoxel=" << int(int32_t(pixels[2].info.y)) << " vplVoxel=" << int(int32_t(pixels[2].info.z)) << "\n";
+
+	if (misDiag && diagPixels != nullptr)
+	{
+		const uint32_t diagPixelsCount = currentResolution.width * currentResolution.height;
+		uint64_t validPixels = 0, guideSamples = 0, bsdfSamples = 0, supportBadSamples = 0;
+		uint64_t invalidRatio = 0, ratioNearOne = 0, ratioWithin1e5 = 0;
+		double maxRelRatio = 0.0;
+		double sumWB = 0.0, sumWG = 0.0, sumSum = 0.0, sumRatio = 0.0;
+		double minWB = 1e30, maxWB = -1e30, minWG = 1e30, maxWG = -1e30;
+		double minSum = 1e30, maxSum = -1e30, minRatio = 1e30, maxRatio = -1e30;
+		std::vector<float> wBValues, wGValues, sumValues, ratioValues;
+		wBValues.reserve(diagPixelsCount / 8);
+		wGValues.reserve(diagPixelsCount / 8);
+		sumValues.reserve(diagPixelsCount / 8);
+		ratioValues.reserve(diagPixelsCount / 8);
+		for (uint32_t i = 0; i < diagPixelsCount; ++i)
+		{
+			const shaderio::VXPGPixelData& p = diagPixels[i];
+			if (p.info.w == 0u)
+				continue;
+			++validPixels;
+			if (p.info.y == 1u)
+			{
+				++bsdfSamples;
+				if (p.info.z == 1u)
+					++supportBadSamples;
+			}
+			if (p.info.x != 1u)
+				continue;
+			++guideSamples;
+			const double wb = p.vplPos.x;
+			const double wg = p.vplPos.y;
+			const double sum = wb + wg;
+			const double ratio = p.vplPos.z;
+			sumWB += wb;
+			sumWG += wg;
+			sumSum += sum;
+			minWB = std::min(minWB, wb);
+			maxWB = std::max(maxWB, wb);
+			minWG = std::min(minWG, wg);
+			maxWG = std::max(maxWG, wg);
+			minSum = std::min(minSum, sum);
+			maxSum = std::max(maxSum, sum);
+			wBValues.push_back(float(wb));
+			wGValues.push_back(float(wg));
+			sumValues.push_back(float(sum));
+			if (ratio > 0.0)
+			{
+				sumRatio += ratio;
+				minRatio = std::min(minRatio, ratio);
+				maxRatio = std::max(maxRatio, ratio);
+				maxRelRatio = std::max(maxRelRatio, std::abs(ratio - 1.0));
+				if (std::abs(ratio - 1.0) <= 1e-5)
+					++ratioWithin1e5;
+				ratioValues.push_back(float(ratio));
+				if (std::abs(ratio - 1.0) <= 0.01)
+					++ratioNearOne;
+			}
+			else
+			{
+				++invalidRatio;
+			}
+		}
+		auto quantile = [](std::vector<float>& values, double q) {
+			if (values.empty())
+				return 0.0;
+			std::sort(values.begin(), values.end());
+			const size_t index = size_t(std::clamp(q, 0.0, 1.0) * double(values.size() - 1));
+			return double(values[index]);
+		};
+		const double p01Sum = quantile(sumValues, 0.01);
+		const double p50Sum = quantile(sumValues, 0.50);
+		const double p01WB = quantile(wBValues, 0.01);
+		const double p50WB = quantile(wBValues, 0.50);
+		const double p01WG = quantile(wGValues, 0.01);
+		const double p50WG = quantile(wGValues, 0.50);
+		const double p05Ratio = quantile(ratioValues, 0.05);
+		const double p50Ratio = quantile(ratioValues, 0.50);
+		const double p95Ratio = quantile(ratioValues, 0.95);
+		out << "MISDIAG samples validPixels=" << validPixels << " guide=" << guideSamples
+		    << " bsdf=" << bsdfSamples
+		    << " supportBad(W>0&&leafIntensity<=0)=" << supportBadSamples << "\n";
+		if (guideSamples > 0)
+		{
+			out << "MISDIAG wB mean=" << sumWB / double(guideSamples) << " min=" << minWB
+			    << " p01=" << p01WB << " p50=" << p50WB << " max=" << maxWB << "\n";
+			out << "MISDIAG wG mean=" << sumWG / double(guideSamples) << " min=" << minWG
+			    << " p01=" << p01WG << " p50=" << p50WG << " max=" << maxWG << "\n";
+			out << "MISDIAG wB+wG mean=" << sumSum / double(guideSamples) << " min=" << minSum
+			    << " p01=" << p01Sum << " p50=" << p50Sum << " max=" << maxSum << "\n";
+			const uint64_t ratioCount = guideSamples - invalidRatio;
+			out << "MISDIAG guide.pdf/exact n=" << ratioCount << " invalid=" << invalidRatio;
+			if (ratioCount > 0)
+			    out << " mean=" << sumRatio / double(ratioCount) << " min=" << minRatio
+			        << " p05=" << p05Ratio << " p50=" << p50Ratio << " p95=" << p95Ratio
+			        << " max=" << maxRatio << " within1pct=" << ratioNearOne
+			        << " within1e-5=" << ratioWithin1e5
+			        << " max_rel_err=" << std::scientific << std::setprecision(12) << maxRelRatio << std::defaultfloat;
+			out << "\n";
+		}
+	}
 
 	const char* fileName = std::getenv("VXPG_DUMP_FILE");
 	std::ofstream file(fileName ? fileName : "vxpg_dump.txt");
@@ -725,6 +1210,14 @@ void VXPGRenderer::createDescriptorSetLayout()
 		(uint32_t)shaderio::VXPGStaticBindingPoints::eClusterCentroidE,
 		(uint32_t)shaderio::VXPGStaticBindingPoints::ePixelSpixelId,
 		(uint32_t)shaderio::VXPGStaticBindingPoints::ePixelCompact,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eSpixelSvThroughput,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eSpixelMemberList,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eSpixelMemberCursor,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eSpixelMemberOffset,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eSvVplList,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eSvVplCursor,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eSvVplOffset,
+		(uint32_t)shaderio::VXPGStaticBindingPoints::eVXPGDiagnostics,
 	};
 	for (uint32_t binding : bufferBindings)
 	{
@@ -792,6 +1285,14 @@ void VXPGRenderer::createDescriptorSet()
 	appendBuffer(shaderio::VXPGStaticBindingPoints::eClusterCentroidE, clusterCentroidEBuffer);
 	appendBuffer(shaderio::VXPGStaticBindingPoints::ePixelSpixelId, pixelSpixelIdBuffer);
 	appendBuffer(shaderio::VXPGStaticBindingPoints::ePixelCompact, pixelCompactBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eSpixelSvThroughput, spixelSvThroughputBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eSpixelMemberList, spixelMemberListBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eSpixelMemberCursor, spixelMemberCursorBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eSpixelMemberOffset, spixelMemberOffsetBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eSvVplList, svVplListBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eSvVplCursor, svVplCursorBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eSvVplOffset, svVplOffsetBuffer);
+	appendBuffer(shaderio::VXPGStaticBindingPoints::eVXPGDiagnostics, diagnosticsBuffer);
 
 	vkUpdateDescriptorSets(Application::app->getDevice(), write.size(), write.data(), 0, nullptr);
 }
@@ -879,7 +1380,10 @@ void VXPGRenderer::compileAndCreateShaders()
 		createShader(shaderSpixelCenters, passesCode, "vxpgSpixelCentersMain");
 		createShader(shaderSpixelAssign, passesCode, "vxpgSpixelAssignMain");
 		createShader(shaderSpixelUpdate, passesCode, "vxpgSpixelUpdateMain");
-		createShader(shaderSpixelAccum, passesCode, "vxpgSpixelAccumMain");
+		createShader(shaderMemberCount, passesCode, "vxpgSpixelMemberCountMain");
+		createShader(shaderMemberOffsets, passesCode, "vxpgMemberOffsetsMain");
+		createShader(shaderMemberFill, passesCode, "vxpgMemberFillMain");
+		createShader(shaderTopThroughput, passesCode, "vxpgTopThroughputMain");
 		createShader(shaderTopLevel, passesCode, "vxpgTopLevelMain");
 
 		{
@@ -920,6 +1424,21 @@ void VXPGRenderer::compileAndCreateShaders()
 		createShader(shaderIntegrator, integratorCode, "computeMain_VXPG");
 	else
 		LOGE("VXPG: VXPG.slang failed to compile, see the Slang diagnostics above\n");
+
+	// VXPG-I1: second compilation of the same source with the canonical hot configuration
+	// (spp=1, maxDepth=5, misMode=1, flags=2561) baked in; the generic entry above stays the
+	// fallback for every other push-constant value.
+	{
+		auto& slangMacros = Application::slangCompiler.macros();
+		const auto savedMacros = slangMacros;
+		slangMacros.push_back({ "VXPG_HOT_CONFIG", "1" });
+		VkShaderModuleCreateInfo hotIntegratorCode = FzbRenderer::compileSlangShader(shaderPath / "VXPG.slang", {});
+		slangMacros = savedMacros;
+		if (hotIntegratorCode.codeSize > 0)
+			createShader(shaderIntegratorHot, hotIntegratorCode, "computeMain_VXPGHot");
+		else
+			LOGE("VXPG: VXPG.slang hot specialization failed to compile, keeping the generic integrator\n");
+	}
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -968,13 +1487,23 @@ void VXPGRenderer::dispatchComputeIndirect(VkCommandBuffer cmd, VkShaderEXT shad
 	vkCmdDispatchIndirect(cmd, buffer, offset);
 }
 
-void VXPGRenderer::clearVoxelGrids(VkCommandBuffer cmd)
+void VXPGRenderer::clearLightInjectionBuffers(VkCommandBuffer cmd)
 {
 	NVVK_DBG_SCOPE(cmd);
 	vkCmdFillBuffer(cmd, voxelIrradianceBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
 	vkCmdFillBuffer(cmd, voxelVplCountBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
+}
+
+void VXPGRenderer::clearGeometryBuffers(VkCommandBuffer cmd)
+{
+	NVVK_DBG_SCOPE(cmd);
 	vkCmdFillBuffer(cmd, voxelBoundMinBuffer.buffer, 0, VK_WHOLE_SIZE, 0xffffffffu);
 	vkCmdFillBuffer(cmd, voxelBoundMaxBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
+}
+
+void VXPGRenderer::clearGuidingStructureBuffers(VkCommandBuffer cmd)
+{
+	NVVK_DBG_SCOPE(cmd);
 	vkCmdFillBuffer(cmd, leafVoxelBuffer.buffer, 0, VK_WHOLE_SIZE, 0xffffffffu);
 	vkCmdFillBuffer(cmd, voxelLeafBuffer.buffer, 0, VK_WHOLE_SIZE, 0xffffffffu);
 	vkCmdFillBuffer(cmd, clusterRangeBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
@@ -988,12 +1517,21 @@ void VXPGRenderer::clearVoxelGrids(VkCommandBuffer cmd)
 	vkCmdFillBuffer(cmd, clusterCentroidEBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
 }
 
+void VXPGRenderer::clearVoxelGrids(VkCommandBuffer cmd, bool preserveInjection, bool preserveGeometry)
+{
+	if (!preserveInjection) clearLightInjectionBuffers(cmd);
+	if (!preserveGeometry) clearGeometryBuffers(cmd);
+	clearGuidingStructureBuffers(cmd);
+}
+
 // The per superpixel weights are rebuilt from the current frame, so they are always cleared.
 void VXPGRenderer::clearSpixelWeights(VkCommandBuffer cmd)
 {
 	NVVK_DBG_SCOPE(cmd);
 	vkCmdFillBuffer(cmd, spixelClusterWeightBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
 	vkCmdFillBuffer(cmd, spixelClusterTotalBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
+	vkCmdFillBuffer(cmd, spixelMemberCursorBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
+	vkCmdFillBuffer(cmd, svVplCursorBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
 }
 
 void VXPGRenderer::runVBufferPass(VkCommandBuffer cmd)
@@ -1013,6 +1551,14 @@ void VXPGRenderer::runLightInjectionPass(VkCommandBuffer cmd)
 void VXPGRenderer::runGeometryInjectionPass(VkCommandBuffer cmd)
 {
 	NVVK_DBG_SCOPE(cmd);
+	const auto recordStart = std::chrono::steady_clock::now();
+	const bool startup = geometryInjectionDispatches == 0;
+	if (geometryTimingPool != VK_NULL_HANDLE)
+	{
+		vkCmdResetQueryPool(cmd, geometryTimingPool, 0, 2);
+		vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, geometryTimingPool, 0);
+		geometryTimingStartup = startup;
+	}
 	FzbRenderer::Scene& scene = Application::sceneResource;
 	for (uint32_t instanceIndex = 0; instanceIndex < uint32_t(scene.instances.size()); ++instanceIndex)
 	{
@@ -1041,6 +1587,22 @@ void VXPGRenderer::runGeometryInjectionPass(VkCommandBuffer cmd)
 	}
 	pushConstant.instanceIndex = 0;
 	pushConstant.triangleCount = 0;
+	if (geometryTimingPool != VK_NULL_HANDLE)
+	{
+		vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, geometryTimingPool, 1);
+		geometryTimingPending = true;
+	}
+	const auto recordEnd = std::chrono::steady_clock::now();
+	lastGeometryRecordMs = std::chrono::duration<double, std::milli>(recordEnd - recordStart).count();
+	++geometryInjectionDispatches;
+	lastGeometryInjectionFrame = Application::frameIndex;
+	if (lifecycleLog)
+	{
+		std::fprintf(stderr, "VXPG LIFECYCLE: geometry_injection frame=%d dispatch=%llu kind=%s record_ms=%.3f\n",
+		             Application::frameIndex, static_cast<unsigned long long>(geometryInjectionDispatches),
+		             startup ? "startup" : "per_frame", lastGeometryRecordMs);
+		std::fflush(stderr);
+	}
 }
 
 void VXPGRenderer::runClusterPasses(VkCommandBuffer cmd)
@@ -1049,7 +1611,7 @@ void VXPGRenderer::runClusterPasses(VkCommandBuffer cmd)
 	// vxpgClusterAssignMain runs with numthreads(512, 1, 1) and one warp (32 threads, one lane per
 	// cluster) per lit voxel, so a group handles 16 lit voxels. The lit count is GPU side, hence the
 	// upper bound is dispatched and the surplus warps exit immediately.
-	const VkDeviceSize assignGroups = (VXPG_KMPP_MAX_VOXELS + 15u) / 16u;
+	const VkDeviceSize assignGroups = (uint64_t(voxelCount) + 15u) / 16u;
 
 	dispatchCompute(cmd, shaderRepSP, 1, 1, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
@@ -1063,7 +1625,10 @@ void VXPGRenderer::runClusterPasses(VkCommandBuffer cmd)
 	// Step 2: one workgroup per lit voxel, 128 threads = 128 representative SP visibility bits.
 	// The lit count is GPU side, so the upper bound is dispatched; idle groups exit after one
 	// groupshared clear and a barrier.
-	dispatchCompute(cmd, shaderSignature, VXPG_KMPP_MAX_VOXELS, 1, 1);
+	// B2a: persistent grid-stride signature shader covers all lit voxels. Cap the launch at
+	// 1024 groups instead of one group per voxel (voxelCount=262144 at res64).
+	const uint32_t signatureGroups = std::min<uint32_t>(voxelCount, 1024u);
+	dispatchCompute(cmd, shaderSignature, signatureGroups, 1, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
 	// KMPP seeding, split in two stages:
@@ -1127,8 +1692,10 @@ void VXPGRenderer::runSpixelPasses(VkCommandBuffer cmd)
 	const uint32_t spixelGroupsX = (spixelGridWidth + 63u) / 64u;
 	const uint32_t spixelGroupsY = spixelGridHeight;
 
+	// J1 (undo B4a): SLIC centers + 3*(assign -> update) are always rebuilt per frame.
 	dispatchCompute(cmd, shaderSpixelCenters, spixelGroupsX, spixelGroupsY, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	++spixelCentersDispatches;
 
 	// SLIC iterations (assign -> update centre -> assign ...). Two iterations already give most of
 	// the boundary adherence of the paper's converged segmentation at a fraction of the cost.
@@ -1142,14 +1709,20 @@ void VXPGRenderer::runSpixelPasses(VkCommandBuffer cmd)
 	{
 		dispatchCompute(cmd, shaderSpixelAssign, assignGroupsX, assignGroupsY, 1);
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		++spixelAssignUpdates;
 		dispatchCompute(cmd, shaderSpixelUpdate, spixelGroupsX, spixelGroupsY, 1);
 		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	}
-
-	dispatchCompute(cmd, shaderSpixelAccum, (currentResolution.width + VXPG_THREADGROUP_SIZE_X - 1) / VXPG_THREADGROUP_SIZE_X,
-	                (currentResolution.height + VXPG_THREADGROUP_SIZE_Y - 1) / VXPG_THREADGROUP_SIZE_Y, 1);
+	const uint32_t pixelGroupsX = (currentResolution.width + VXPG_THREADGROUP_SIZE_X - 1) / VXPG_THREADGROUP_SIZE_X;
+	const uint32_t pixelGroupsY = (currentResolution.height + VXPG_THREADGROUP_SIZE_Y - 1) / VXPG_THREADGROUP_SIZE_Y;
+	dispatchCompute(cmd, shaderMemberCount, pixelGroupsX, pixelGroupsY, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-
+	dispatchCompute(cmd, shaderMemberOffsets, 1, 1, 1);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	dispatchCompute(cmd, shaderMemberFill, pixelGroupsX, pixelGroupsY, 1);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	dispatchCompute(cmd, shaderTopThroughput, (spixelCount * VXPG_CLUSTER_COUNT + 63u) / 64u, 1, 1);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 	dispatchCompute(cmd, shaderTopLevel, (spixelCount + 63u) / 64u, 1, 1);
 	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 }
@@ -1207,7 +1780,9 @@ void VXPGRenderer::runDebugClusterPass(VkCommandBuffer cmd)
 	vkCmdBeginRendering(cmd, &renderingInfo);
 
 	graphicsDynamicPipeline = nvvk::GraphicsPipelineState();
-	graphicsDynamicPipeline.rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT;
+	const bool svBounds = (pushConstant.flags & 16384) != 0;
+	graphicsDynamicPipeline.rasterizationState.cullMode = svBounds ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+	graphicsDynamicPipeline.rasterizationState.polygonMode = svBounds ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
 	graphicsDynamicPipeline.depthStencilState.depthTestEnable = VK_TRUE;
 	graphicsDynamicPipeline.depthStencilState.depthWriteEnable = VK_TRUE;
 
@@ -1238,7 +1813,8 @@ void VXPGRenderer::runDebugClusterPass(VkCommandBuffer cmd)
 	const nvvk::Buffer& v = scene.bDatas[bufferIndex];
 	vkCmdBindIndexBuffer(cmd, v.buffer, triMesh.indices.offset, VkIndexType(mesh.indexType));
 
-	uint32_t instanceCount = pushConstant.voxelResolution * pushConstant.voxelResolution * pushConstant.voxelResolution;
+	uint32_t instanceCount = (pushConstant.flags & 16384) ? uint32_t(VXPG_CLUSTER_COUNT)
+		: pushConstant.voxelResolution * pushConstant.voxelResolution * pushConstant.voxelResolution;
 	vkCmdDrawIndexed(cmd, triMesh.indices.count, instanceCount, 0, 0, 0);
 
 	vkCmdEndRendering(cmd);
@@ -1267,6 +1843,10 @@ void VXPGRenderer::runIntegratorPass(VkCommandBuffer cmd)
 	const uint32_t groupCountY = (currentResolution.height + VXPG_THREADGROUP_SIZE_Y - 1) / VXPG_THREADGROUP_SIZE_Y;
 	const uint32_t bandCount = std::clamp<uint32_t>(uint32_t(std::max(pushConstant.maxDepth - 1, 1)) * 2u, 2u, 16u);
 	const uint32_t bandGroupHeight = (groupCountY + bandCount - 1u) / bandCount;
+	const bool useHotIntegrator = pushConstant.spp == 1 && pushConstant.maxDepth == 5
+		&& pushConstant.misMode == 1 && pushConstant.flags == 2561
+		&& shaderIntegratorHot != VK_NULL_HANDLE;
+	const VkShaderEXT integratorShader = useHotIntegrator ? shaderIntegratorHot : shaderIntegrator;
 
 	for (uint32_t band = 0; band < bandCount; ++band)
 	{
@@ -1276,7 +1856,7 @@ void VXPGRenderer::runIntegratorPass(VkCommandBuffer cmd)
 		const uint32_t dispatchGroupHeight = std::min(bandGroupHeight, groupCountY - groupY);
 		pushConstant.dispatchOffset = shaderio::uint2(0u, groupY * VXPG_THREADGROUP_SIZE_Y);
 		vkCmdPushConstants2(cmd, &pushInfo);
-		dispatchCompute(cmd, shaderIntegrator, groupCountX, dispatchGroupHeight, 1);
+		dispatchCompute(cmd, integratorShader, groupCountX, dispatchGroupHeight, 1);
 	}
 }
 
@@ -1294,35 +1874,92 @@ void VXPGRenderer::render(VkCommandBuffer* cmdPtr)
 
 	bindCommonState(cmd);
 
-	const uint32_t stageMask = vxpgStageMask();
-	const bool rebuild = rebuildPerFrame || guidingDirty || Application::frameIndex == 0;
-	if (rebuild){
-		// The voxel field is rebuilt from the current frame, exactly like VRPG: accumulating it
-		// across frames made the per frame radiance non stationary (the guide kept getting
-		// stronger), which in turn made the temporal accumulation of the image meaningless.
-		clearVoxelGrids(cmd);
-		clearSpixelWeights(cmd);
-		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-
-		// Light injection runs FIRST so it consumes the previous frame's BSDF samples (supplemental
-		// Eq. 8). The guide distribution is then independent from the samples this frame's MIS
-		// estimator uses, which keeps the balance heuristic unbiased. vBuffer carries the injected
-		// VPL voxel / throughput into this frame's record.
-		if (stageMask & 2u){
-			runLightInjectionPass(cmd);
-			nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		}
-		if (stageMask & 1u){
-			runVBufferPass(cmd);
-			nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		}
-		if (stageMask & 4u){
-			runGeometryInjectionPass(cmd);
-			nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		}
-		if (stageMask & 8u) runTreePasses(cmd);
-		if (stageMask & 16u) runSpixelPasses(cmd);
+	uint32_t stageMask = vxpgStageMask();
+	// E1 host-only experiment: frame 0 runs the full light/geometry/VBuffer injection; later frames
+	// skip those injection passes (bits 1/2/4), preserve their voxel VPL/bounds buffers, and run
+	// only SV (tree/cluster, bit 8) + SP (spixel, bit 16) rebuild + integrator (bit 32). Default off.
+	static const bool e1CacheInjection = [] { const char* e = std::getenv("VXPG_E1_CACHE_INJECTION"); return e && std::atoi(e) != 0; }();
+	const bool e1SkipInjection = e1CacheInjection && Application::frameIndex >= 2;
+	if (e1SkipInjection) stageMask &= ~(1u | 2u | 4u);
+	static bool e1CacheInjectionPrinted = false;
+	if (e1CacheInjection && !e1CacheInjectionPrinted) {
+		std::fprintf(stderr, "VXPG E1: warmup frames 0..1 full injection (light injection uses previous-frame samples; frame0 alone yields empty VPLs with maxFrames=1); frames>=2 skip VBuffer/light/geometry injection, preserve VPL+bounds, run SV tree/cluster (bit8) + SP spixel (bit16) + integrator (bit32)\r\n");
+		std::fflush(stderr);
+		e1CacheInjectionPrinted = true;
 	}
+	const Scene& scene = Application::sceneResource;
+	const bool dynamicGeometry = (scene.periodInstanceCount + scene.randomInstanceCount) > 0u;
+	// Three independent epochs:
+	//   light/VBuffer: every frame by default (previous-frame BSDF samples, Eq. 8); the explicit
+	//   rebuildPerFrame=false freeze skips them with the tree after the warm-up;
+	//   geometry: static scenes once per domain/geometry epoch, dynamic scenes every frame;
+	//   tree/KMPP/spixel: every frame by default (their weights depend on the new VPLs), or
+	//   only on an explicit dirty/full-rebuild when rebuildPerFrame is disabled.
+	const bool structureRebuild = rebuildPerFrame || guidingDirty || Application::frameIndex == 0 || e1CacheInjection;
+	const bool refreshGeometry = !geometryCacheValid || geometryDirty || dynamicGeometry;
+
+	if (!e1SkipInjection)
+	{
+		if (structureRebuild) clearLightInjectionBuffers(cmd);
+		if (refreshGeometry) clearGeometryBuffers(cmd);
+	}
+	if (structureRebuild)
+	{
+		clearGuidingStructureBuffers(cmd);
+		clearSpixelWeights(cmd);
+	}
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+	// Light injection runs FIRST so it consumes the previous frame's BSDF samples. The guide is
+	// then independent from this frame's MIS estimator samples. VBuffer carries the injected VPL
+	// fields into the current primary record.
+	if (!e1SkipInjection && structureRebuild && (stageMask & 2u))
+	{
+		runLightInjectionPass(cmd);
+		++lightInjectionFrames;
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	}
+	if (!e1SkipInjection && structureRebuild && (stageMask & 1u))
+	{
+		runVBufferPass(cmd);
+		++viewBufferFrames;
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	}
+	if (!e1SkipInjection && (stageMask & 4u) && refreshGeometry)
+	{
+		runGeometryInjectionPass(cmd);
+		geometryCacheValid = true;
+		geometryDirty = false;
+		nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+	}
+	if (structureRebuild && (stageMask & 8u)) runTreePasses(cmd);
+	if (structureRebuild && (stageMask & 16u)) runSpixelPasses(cmd);
+	if (structureRebuild && (stageMask & 24u) == 24u)
+	{
+		++structureRebuilds;
+		lastStructureRebuildFrame = Application::frameIndex;
+		// Frame 0 has no previous-frame BSDF samples, so its light injection and cluster
+		// structure are legitimately empty. Keep the dirty bit for one warm-up rebuild at
+		// frame 1; only then can a static structure be frozen without freezing an empty guide.
+		if (Application::frameIndex > 0)
+			guidingDirty = false;
+	}
+	if (lifecycleLog)
+	{
+		std::fprintf(stderr,
+		             "VXPG LIFECYCLE: frame=%d dynamic_geometry=%d structure_rebuild=%d geometry_refresh=%d "
+		             "light_frames=%llu vb_frames=%llu geometry_dispatches=%llu structure_rebuilds=%llu dirty=%d cached=%d spixel_centers_dispatches=%llu spixel_assign_updates=%llu\n",
+		             Application::frameIndex, dynamicGeometry ? 1 : 0, structureRebuild ? 1 : 0, refreshGeometry ? 1 : 0,
+		             static_cast<unsigned long long>(lightInjectionFrames), static_cast<unsigned long long>(viewBufferFrames),
+		             static_cast<unsigned long long>(geometryInjectionDispatches), static_cast<unsigned long long>(structureRebuilds),
+		             guidingDirty ? 1 : 0, geometryCacheValid ? 1 : 0,
+		             static_cast<unsigned long long>(spixelCentersDispatches), static_cast<unsigned long long>(spixelAssignUpdates));
+		std::fflush(stderr);
+	}
+
+	// Per-frame diagnostic counters seen by the next frame's dump.
+	vkCmdFillBuffer(cmd, diagnosticsBuffer.buffer, 0, VK_WHOLE_SIZE, 0u);
+	nvvk::cmdMemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
 	if (stageMask & 32u)
 	{
@@ -1330,6 +1967,8 @@ void VXPGRenderer::render(VkCommandBuffer* cmdPtr)
 		if (showSuperPixelDebug)
 			runSuperPixelDebugPass(cmd);
 		else if (showClusterDebug)
+			runDebugClusterPass(cmd);
+		else if (showSVDebug)
 			runDebugClusterPass(cmd);
 		else
 		#endif
@@ -1347,6 +1986,9 @@ void VXPGRenderer::render(VkCommandBuffer* cmdPtr)
 	                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
 	                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 	                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
+	evaluateFlipCurrentFrame(cmd, gBuffers.getColorImage((uint32_t)ImageType_VXPG::eImgTonemapped), gBuffers.getDescriptorImageInfo((uint32_t)ImageType_VXPG::eImgTonemapped));
+	evaluateMseCurrentFrame(cmd, gBuffers.getColorImage((uint32_t)ImageType_VXPG::eImgTonemapped));
+
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -1373,10 +2015,10 @@ void VXPGRenderer::uiRender()
 		ImGui::SeparatorText("Sampling");
 		uiModified |= ImGui::SliderInt("Bounces (path length)", &pushConstant.maxDepth, 1, 16);
 		uiModified |= ImGui::SliderInt("SPP", &pushConstant.spp, 1, 16);
-		// Path length is the single source of truth: the first indirect vertex is traced by both
-		// techniques, every further vertex only by the BSDF technique.
-		pushConstant.bounceCount = std::clamp(pushConstant.maxDepth - 2, 0, 8);
-		ImGui::TextDisabled("Indirect vertices after the first: %d  (2 traced by both techniques)", pushConstant.bounceCount);
+		// Path length is the single source of truth. The first indirect vertex is traced by both
+		// techniques; x2->x3 uses the second-bounce guide/BSDF one-sample MIS; deeper vertices
+		// use plain BSDF + NEE.
+		ImGui::TextDisabled("maxDepth=%d: 2 = first bounce only, 3 adds guided second bounce", pushConstant.maxDepth);
 		int misMode = std::clamp(pushConstant.misMode, 0, 2);
 		if (ImGui::Combo("MIS Mode", &misMode, "One-sample 50/50\0Balance\0Power\0"))
 		{
@@ -1410,6 +2052,11 @@ void VXPGRenderer::uiRender()
 			uiModified = true;
 		if (ImGui::Checkbox("Show Cluster Colors", &showClusterDebug))
 			uiModified = true;
+		if (ImGui::Checkbox("Show SV Bounds", &showSVDebug))
+		{
+			if (showSVDebug) { showClusterDebug = false; showSuperPixelDebug = false; }
+			uiModified = true;
+		}
 		if (ImGui::Checkbox("Show Superpixel Colors", &showSuperPixelDebug))
 			uiModified = true;
 		float fireflyClamp = pushConstant.fireflyClamp;

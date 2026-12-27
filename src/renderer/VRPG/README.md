@@ -148,6 +148,17 @@ dispatch（它用 `globalInfoBuffer.cmd` 做乒乓，中间不能插入别的 di
 - `GeometryClustering/shaders/debug.slang`、`LightClustering/shaders/debug.slang`、
   `LightInjection/shaders/debug.slang` 目前是空文件（聚类/注入的调试图未实现）；
   `GeometryClustering::postProcess` 因此是空实现。
-- 邻域抖动（nearby jitter）与 RIS 时空复用按要求未实现（导引端已删除对应的绑定与分支）。
+- RIS 时空复用按要求未实现（`VRPG_SPATIAL_REUSE=VRPG_TEMPORAL_REUSE=0`）；当前邻域 jitter 与条件密度说明见文末 2026-12-24 节。
 - `LightClustering` 的 cut 叶判定当前是"叶子层即终点"，如果以后需要更激进的剪枝，
   可在 `LightNodeData_Octree_VRPG` 里补 `indivisible`/误差字段。
+
+## PathGuiding jitter：auxiliary random variable（2026-12-24 条件密度确认）
+
+本节说明当前 `VRPG_PATH_SAMPLE_MODE=0`（默认 two-sample balance MIS）下的 jitter 语义；代码未因本节改逻辑。
+
+- 每个 shading vertex 的 `pathGuiding.slang:80-83` 只调用一次 `getNodeAABB_E_VRPG`，在本次顶点生成一份 `VRSampleData vrSampleData`。`sampleJitteredClusterG` 的唯一调用点在 `getNodeAABB_E_VRPG` 内（`guiding.slang:299`）；之后 BSDF 分支、guide 分支和 PDF 计算都不重新抽 jitter。
+- jitter draw（`payload.randomSeed` 生成 disk 点并 argmax 选择邻居 G）是 **auxiliary random variable**。条件于它选出的 realized G，`sampleData.pdf = p_hat / wSum`（`guiding.slang:337-376`）；`guideSample.guidePdf` 取自 `vrSampleData.pdf`（`guiding.slang:568-583`）。
+- BSDF sample 的 guide 侧密度由 `vrpgGuidePdfAt(..., vrSampleData, bsdfSample.dir, ...)` 计算（`pathGuiding.slang:129-131`）；它把同一份 `vrSampleData.nodeLabel_G/outgoingIndex/wSum` 传入 `getPgPdf`（`guiding.slang:587-599`），不会重新抽 G 或使用边际 p_g。注意 `bsdfSample.guidePdf` 字段本身未使用，实际变量是 `bsdfSample_pgPdf`。
+- 固定 realized G 和同一方向 d，mode0 的 balance-heuristic 权重为 `w_g=p_g/(p_g+p_b)`、`w_b=p_b/(p_b+p_g)`（`pathGuiding.slang:111,131`），所以同一方向的两种权重互补为1；两策略都可用时以 `selectProbability=0.5` 选一个实际样本并除以该概率（`pathGuiding.slang:141-152`）。两个独立样本通常有不同方向，因此其各自权重不要求相加为1。
+- 因此实现按“条件于 realized jitter/G 的 proposal”工作，**不添加 q(G|x)**，也不以 jitter 为理由停止重跑。若将来改为对 jitter 做显式边际化，才需要把 q(G|x) 的离散混合计入 guide PDF/getPgPdf。
+- 与代码事实对齐时的论文/说明措辞：当前只有 cluster label G 的 jitter；`d_k`/outgoing bin 是 `guiding.slang:303-315` 的 nearest front-facing Fibonacci bin 确定性选择（随机数只被消耗以保持 random stream），不是随机 d_k jitter。相关复核证据：`论文/VRPG/实验结果/E10_sample_utilization/diagnostics/vrpg_remaining_heuristics_audit/jitter_auxiliary_confirmation.csv`。

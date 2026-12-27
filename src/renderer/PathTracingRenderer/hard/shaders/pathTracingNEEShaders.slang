@@ -221,7 +221,9 @@ void diffuseMaterialMain(inout CallablePayload payload) {
             float pdf_bsdfSample = getPdf_Diffuse(sampleDir, payload.hitNormal);
 
             //radiance_nee *= pdf_directLightSample / (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
-            radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
+            const uint lt = pushConst.sceneInfoAddress[0].lights[i].type;
+            const bool deltaLight = (lt == uint(LightType::Direction)) || (lt == uint(LightType::Point)) || (lt == uint(LightType::Spot));
+            if (!deltaLight) radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             payload.radianceSum_nee += radiance_nee;
         }
     }
@@ -268,7 +270,9 @@ void roughConductorMaterialMain(inout CallablePayload payload) {
             float pdf_bsdfSample = getPdf_RoughConductor(payload.material.roughness,
                                                          sampleDir, payload.hitNormal, payload.outgoing, payload.TBN);
 
-            radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
+            const uint lt = pushConst.sceneInfoAddress[0].lights[i].type;
+            const bool deltaLight = (lt == uint(LightType::Direction)) || (lt == uint(LightType::Point)) || (lt == uint(LightType::Spot));
+            if (!deltaLight) radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             payload.radianceSum_nee += radiance_nee;
         }
     }
@@ -298,7 +302,9 @@ void roughDielectricMaterialMain(inout CallablePayload payload) {
             float pdf_bsdfSample = getPdf_RoughDielectric(eta, payload.material.albedo, payload.material.roughness,
                                                           sampleDir, payload.hitNormal, payload.outgoing, payload.TBN);
 
-            radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
+            const uint lt = pushConst.sceneInfoAddress[0].lights[i].type;
+            const bool deltaLight = (lt == uint(LightType::Direction)) || (lt == uint(LightType::Point)) || (lt == uint(LightType::Spot));
+            if (!deltaLight) radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             payload.radianceSum_nee += radiance_nee;
         }
     }
@@ -321,7 +327,9 @@ void roughPlasticMaterialMain(inout CallablePayload payload) {
             float pdf_directLightSample = payload.radiancePdf_nee[i];
             float pdf_bsdfSample = getPdf_RoughPlastic(payload.material.albedo, payload.material.albedo_specular, payload.material.roughness, sampleDir, payload.hitNormal, payload.outgoing, payload.TBN, payload.material.eta.x);
 
-            radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
+            const uint lt = pushConst.sceneInfoAddress[0].lights[i].type;
+            const bool deltaLight = (lt == uint(LightType::Direction)) || (lt == uint(LightType::Point)) || (lt == uint(LightType::Spot));
+            if (!deltaLight) radiance_nee /= (pdf_directLightSample + pdf_bsdfSample + 0.0001f);
             payload.radianceSum_nee += radiance_nee;
         }
     }

@@ -53,6 +53,7 @@ struct CallablePayload {
     float3 incidence; // 采样方向
 
     bool isExt;
+    bool isDelta; // set by BSDF_SAMPLE: ideal Conductor/Dielectric use discrete (measure-zero) directions
 
     float3 directionLightDir;
     float3 directionLightRadiance;
@@ -247,8 +248,8 @@ void getDirectionalLight(inout CallablePayload payload, SceneInfo sceneInfo, int
             const uint rayFlags = 0;
             RayDesc tempRay;
             tempRay.Direction = normalize(sampleDir);
-            tempRay.Origin = payload.hitPos + 0.001f * tempRay.Direction;
-            tempRay.TMin = 0.001f;
+            tempRay.Origin = payload.hitPos + payload.hitNormal * 0.0001f;
+            tempRay.TMin = 0.0001f;
             tempRay.TMax = INFINITE;
             HitTestPayload tempPayload;
             tempPayload.distance = MISS_DISTANCE;
@@ -327,8 +328,8 @@ void initNEE(inout CallablePayload payload, SceneInfo sceneInfo, int HitTestShad
             const uint rayFlags = 0;
             RayDesc tempRay;
             tempRay.Direction = normalize(sampleDir);
-            tempRay.Origin = payload.hitPos + 0.001f * tempRay.Direction;
-            tempRay.TMin = 0.001f;
+            tempRay.Origin = payload.hitPos + payload.hitNormal * 0.0001f;
+            tempRay.TMin = 0.0001f;
             tempRay.TMax = INFINITE;
             HitTestPayload tempPayload;
             tempPayload.distance = MISS_DISTANCE;
@@ -502,6 +503,16 @@ bool hitTestTraceRay(RayDesc ray, inout HitTestPayload payload) {
 
     return false;
 }
+// H5: bool-only occlusion query. ACCEPT_FIRST_HIT_AND_END_SEARCH stops at the first hit;
+// FORCE_OPAQUE treats non-opaque triangle candidates as solid (same as the old CommitNonOpaque path).
+bool hitTestTraceRayOccluded(RayDesc ray) {
+    const uint queryFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(topLevelAS, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE, 0xFF, ray);
+    while (q.Proceed()) {}
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
 void getDirectionLight(inout CallablePayload payload, SceneInfo sceneInfo) {
     payload.directionLightRadiance = 0.0f;
 
@@ -518,8 +529,8 @@ void getDirectionLight(inout CallablePayload payload, SceneInfo sceneInfo) {
             const uint rayFlags = 0;
             RayDesc tempRay;
             tempRay.Direction = normalize(sampleDir);
-            tempRay.Origin = payload.hitPos + 0.00001f * tempRay.Direction;
-            tempRay.TMin = 0.001f;
+            tempRay.Origin = payload.hitPos + payload.hitNormal * 0.0001f;
+            tempRay.TMin = 0.0001f;
             tempRay.TMax = INFINITE;
             HitTestPayload tempPayload;
             tempPayload.distance = MISS_DISTANCE;
@@ -551,8 +562,8 @@ void getDirectionLight2(inout CallablePayload payload, SceneInfo sceneInfo) {
             const uint rayFlags = 0;
             RayDesc tempRay;
             tempRay.Direction = normalize(sampleDir);
-            tempRay.Origin = payload.hitPos + 0.00001f * tempRay.Direction;
-            tempRay.TMin = 0.001f;
+            tempRay.Origin = payload.hitPos + payload.hitNormal * 0.0001f;
+            tempRay.TMin = 0.0001f;
             tempRay.TMax = INFINITE;
             HitTestPayload tempPayload;
             tempPayload.distance = MISS_DISTANCE;
@@ -576,7 +587,12 @@ void getDirectionLight2(inout CallablePayload payload, SceneInfo sceneInfo) {
 float GTR2_NDF(float cosineNH, float roughness) {
     const float alpha = roughness * roughness;
     const float a2 = alpha * alpha;
-    const float t = 1 + (a2 - 1) * cosineNH * cosineNH;
+    // E7 post-fix NaN fix: (1 - c^2) + a2*c^2 avoids float32 cancellation of 1 + (a2 - 1)c^2
+    // when roughness is small (e.g. 0.01) and cosineNH == 1 (t would round to 0 -> D = inf).
+    // E7 post-fix domain clamp: normalized cosine can round slightly above 1; clamp before squaring.
+    const float c = clamp(cosineNH, 0.0f, 1.0f);
+    const float c2 = c * c;
+    const float t = max((1.0f - c2) + a2 * c2, 1e-20f);
     return a2 / (M_PI * t * t);
 }
 float IsotropicGGX_Masking(float3 v_local, float roughness) {
@@ -1053,6 +1069,7 @@ float getPdf(BSDFMaterial material, float3 incidence, float3 normal, float3 outg
 }
 
 void PopulateCallablePayload_DiffuseMaterial(inout CallablePayload payload) {
+    payload.directionLightRadiance *= payload.material.albedo * M_1_PI;
     float cosineON = dot(payload.outgoing, payload.hitNormal);
     if (cosineON <= 0.0f) {
         payload.bsdf = float3(0.0f);
@@ -1073,14 +1090,13 @@ void PopulateCallablePayload_DiffuseMaterial(inout CallablePayload payload) {
 
     payload.pdf = M_1_PI * dot(payload.incidence, payload.hitNormal);
     payload.bsdf = payload.material.albedo * M_1_PI;
-
-    payload.directionLightRadiance *= payload.material.albedo * M_1_PI;
 }
 void PopulateCallablePayload_ConductorMaterial(inout CallablePayload payload) {
     float cosineON = dot(payload.outgoing, payload.hitNormal);
     if (cosineON <= 0.0f) {
         payload.bsdf = float3(0.0f);
         payload.pdf = 1.0f;
+        payload.directionLightRadiance = float3(0.0f);
         return;
     }
 
@@ -1097,6 +1113,7 @@ void PopulateCallablePayload_DielectricMaterial(inout CallablePayload payload) {
     if (cosineON == 0.0f) {
         payload.bsdf = float3(0.0f);
         payload.pdf = 1.0f;
+        payload.directionLightRadiance = float3(0.0f);
         return;
     }
 
@@ -1137,10 +1154,17 @@ void PopulateCallablePayload_DielectricMaterial(inout CallablePayload payload) {
             if (totalInternalReflection) payload.directionLightRadiance /= cosineON;
             else payload.directionLightRadiance *= F / cosineON;
         }
+        else payload.directionLightRadiance = float3(0.0f);
+    } else {
+        payload.directionLightRadiance = float3(0.0f);
     }
 }
 
 void PopulateCallablePayload_RoughConductorMaterial(inout CallablePayload payload) {
+    if (any(payload.directionLightRadiance > 0.001f)) {
+        payload.directionLightRadiance *=
+            getBSDF_RoughConductor(payload.material.albedo, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
+    }
     float randomNumber1 = rand(payload.randomSeed);
     float randomNumber2 = rand(payload.randomSeed);
     float roughness = payload.material.roughness;
@@ -1204,11 +1228,6 @@ void PopulateCallablePayload_RoughConductorMaterial(inout CallablePayload payloa
     payload.bsdf = (D * G2 * F) / (4.0f * outgoing_tangentSpace.z * incidence_tangentSpace.z);
 
     //payload.pdf = D_costhetaNH * G1_outgoing / (4.0f * outgoing_tangentSpace.z);
-
-    if (any(payload.directionLightRadiance > 0.001f)) {
-        payload.directionLightRadiance *= 
-            getBSDF_RoughConductor(payload.material.albedo, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
-    }
 }
 void PopulateCallablePayload_RoughDielectricMaterial(inout CallablePayload payload) {
     float randomNumber1 = rand(payload.randomSeed);
@@ -1217,6 +1236,11 @@ void PopulateCallablePayload_RoughDielectricMaterial(inout CallablePayload paylo
 
     float eta = 1.0f / payload.material.eta.x;
     if (!payload.isExt) eta = 1.0f / eta;
+
+    if (any(payload.directionLightRadiance > 0.001f)) {
+        payload.directionLightRadiance *=
+            getBSDF_RoughDielectric(eta, payload.material.albedo, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
+    }
 
     float3 outgoing_tangentSpace = mul(payload.TBN, payload.outgoing);
     float3 h_tangentSpace = hvd_ggx_sample_vndf(outgoing_tangentSpace, float2(roughness), float2(randomNumber1, randomNumber2));
@@ -1261,11 +1285,6 @@ void PopulateCallablePayload_RoughDielectricMaterial(inout CallablePayload paylo
         return;
     }
     payload.incidence = mul(incidence_tangentSpace, payload.TBN);
-
-    if (any(payload.directionLightRadiance > 0.001f)) {
-        payload.directionLightRadiance *=
-            getBSDF_RoughDielectric(eta, payload.material.albedo, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
-    }
 
     float D_costhetaNH = hvd_ggx_eval(float2(1.0f / roughness), h_tangentSpace); // h需要在切线空间中
     float D = D_costhetaNH / h_tangentSpace.z;
@@ -1319,6 +1338,10 @@ void PopulateCallablePayload_RoughDielectricMaterial(inout CallablePayload paylo
 }
 
 void PopulateCallablePayload_RoughPlasticMaterial(inout CallablePayload payload) {
+    if (any(payload.directionLightRadiance > 0.001f)) {
+        payload.directionLightRadiance *=
+            getBSDF_RoughPlastic(payload.material.eta.x, payload.material.albedo, payload.material.albedo_specular, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
+    }
     float roughness = payload.material.roughness;
     float alpha = roughness * roughness;
 
@@ -1395,14 +1418,10 @@ void PopulateCallablePayload_RoughPlasticMaterial(inout CallablePayload payload)
     float3 F_o = FresnelDielectric( cosineOH, payload.material.eta.x);  //schlickFresnel(payload.material.albedo_specular, float3(1.0F), cosineOH);
     float3 diffuse_contrib = payload.material.albedo * (1.0f - F_o) * (1.0f - F_i) / M_PI;
     payload.bsdf = (specular_contib + diffuse_contrib); // * incidence_tangentSpace.z;
-
-    if (any(payload.directionLightRadiance > 0.001f)) {
-        payload.directionLightRadiance *=
-            getBSDF_RoughPlastic(payload.material.eta.x, payload.material.albedo, payload.material.albedo_specular, payload.material.roughness, -payload.directionLightDir, payload.hitNormal, payload.outgoing, payload.TBN);
-    }
 }
 //------------------------------------------BSDF Sample---------------------------------------------------
 void BSDF_SAMPLE(inout CallablePayload payload) {
+    payload.isDelta = (payload.material.type == MaterialType::Conductor) || (payload.material.type == MaterialType::Dielectric);
     if (payload.material.type == MaterialType::Diffuse) PopulateCallablePayload_DiffuseMaterial(payload);
     else if (payload.material.type == MaterialType::RoughConductor) PopulateCallablePayload_RoughConductorMaterial(payload);
     else if (payload.material.type == MaterialType::Conductor) PopulateCallablePayload_ConductorMaterial(payload);

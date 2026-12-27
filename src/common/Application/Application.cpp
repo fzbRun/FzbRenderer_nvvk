@@ -193,7 +193,6 @@ void FzbRenderer::Application::onAttach(nvapp::Application* app) {
 	}
 
 	sceneResource.createSceneFromXML();
-	std::fprintf(stderr, "FZB TRACE: scene loaded\n");
 
 	skySimple.init(&allocator, std::span(sky_simple_slang));
 	tonemapper.init(&allocator, std::span(tonemapper_slang));
@@ -203,9 +202,7 @@ void FzbRenderer::Application::onAttach(nvapp::Application* app) {
 	FzbRenderer::aftermathRegisterShaderBinary(tonemapper_slang, sizeof(tonemapper_slang), "<built-in>/nvshaders/tonemapper.slang");
 	FzbRenderer::aftermathRegisterShaderBinary(sky_simple_slang, sizeof(sky_simple_slang), "<built-in>/nvshaders/sky_simple.slang");
 
-	std::fprintf(stderr, "FZB TRACE: renderer->init() begin\n");
 	renderer->init();
-	std::fprintf(stderr, "FZB TRACE: renderer->init() done\n");
 }
 void FzbRenderer::Application::initSlangCompiler() {
 	//必须要有一个，否则在查询shader的for循环不会进入（数量为0），那么直接找不到;
@@ -351,22 +348,26 @@ void FzbRenderer::Application::onUIRender() {
 	ImGui::PopStyleVar();
 }
 void FzbRenderer::Application::onResize(VkCommandBuffer cmd, const VkExtent2D& size) {
-	std::fprintf(stderr, "FZB TRACE: onResize begin (%ux%u)\n", size.width, size.height);
 	renderer->resize(cmd, renderResolution);	//这一步会初始化gBuffer
 	if (sceneResource.cameraManip)
 		sceneResource.cameraManip->setWindowSize({ renderResolution.width, renderResolution.height });
-	std::fprintf(stderr, "FZB TRACE: onResize done\n");
 }
 void FzbRenderer::Application::onPreRender() {
+	// E1: each repetition must use a different random sequence. FZB_RANDOM_OFFSET shifts the
+	// starting randomFrameIndex (seed); without it the behaviour is unchanged.
+	static const uint32_t randomStartOffset = [] {
+		const char* e = std::getenv("FZB_RANDOM_OFFSET");
+		return (e != nullptr && e[0] != '\0') ? uint32_t(std::atoi(e)) : 0u;
+	}();
 	frameIndex = std::min(++frameIndex, MAX_FRAME);
-	++randomFrameIndex;
-	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onPreRender frame=%d begin\n", frameIndex);
+	if (frameIndex == 0 && randomStartOffset != 0)
+		randomFrameIndex = randomStartOffset;
+	else
+		++randomFrameIndex;
 	sceneResource.preRender();
 	renderer->preRender();
-	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onPreRender frame=%d done\n", frameIndex);
 }
 void FzbRenderer::Application::onRender(VkCommandBuffer* cmd) {
-	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onRender frame=%d begin\n", frameIndex);
 	// Experiment instrumentation: FZB_FRAME_LOG=1 prints the wall clock interval between two
 	// onRender() calls (i.e. one presented frame, no vsync: appInfo.vSync is false). Used by the
 	// VRPG experiment harness to get a median frame time for every renderer with one definition.
@@ -405,7 +406,6 @@ void FzbRenderer::Application::onRender(VkCommandBuffer* cmd) {
 
 	sceneResource.updateDataPerFrame(cmd[0]);
 	renderer->render(cmd);
-	if (frameIndex <= 2) std::fprintf(stderr, "FZB TRACE: onRender frame=%d done\n", frameIndex);
 }
 
 void FzbRenderer::Application::onUIMenu() {

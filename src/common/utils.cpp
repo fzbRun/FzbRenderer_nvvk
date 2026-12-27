@@ -26,6 +26,7 @@
 #include <stb/stb_image.h>
 
 #include "utils.hpp"
+#include <cstdlib>
 #include <common/Application/Application.h>
 
 namespace nvsamples {
@@ -156,5 +157,49 @@ namespace FzbRenderer {
 		if (func != nullptr) {
 			func(device, handleInfo, handle);
 		}
+	}
+
+	//----------------------------------------------------------------------------------------------
+	// Screenshot / save-frame unification (E0, experiments-spec 2.2). Only affects *whether* and
+	// *where* a frame is written; it never changes what is rendered.
+	//----------------------------------------------------------------------------------------------
+	namespace {
+		bool readSaveFrameEnv(const char* name, int& value) {
+			if (name == nullptr || name[0] == '\0') return false;
+			const char* text = std::getenv(name);
+			if (text == nullptr || text[0] == '\0') return false;
+			value = std::atoi(text);
+			return true;
+		}
+	}
+
+	int resolveSaveFrame(int xmlSaveFrame, const char* rendererEnvVar) {
+		int value = xmlSaveFrame;
+		int envValue = 0;
+		// renderer specific name first, then the generic one: FZB_SAVE_FRAME always wins.
+		if (readSaveFrameEnv(rendererEnvVar, envValue)) value = envValue;
+		if (readSaveFrameEnv("FZB_SAVE_FRAME", envValue)) value = envValue;
+		if (value < -1) value = -1;
+		if (value > MAX_FRAME) value = MAX_FRAME;
+		return value;
+	}
+
+	bool shouldSaveFrame(int frameIndex, int resolvedFrame) {
+		return resolvedFrame >= 0 && frameIndex == resolvedFrame;
+	}
+
+	std::string snapshotPath(const char* fileName) {
+		return nvutils::getExecutablePath().replace_filename(fileName).string();
+	}
+
+	void saveToneMappedToFile(const std::string& path, VkImage image, VkExtent2D size) {
+		if (Application::app == nullptr || image == VK_NULL_HANDLE) return;
+		Application::app->saveImageToFile(image, size, path);
+	}
+
+	void requestExitAfterSnapshot() {
+		const char* text = std::getenv("FZB_EXIT_AFTER_SAVE");
+		if (text == nullptr || text[0] == '\0' || std::atoi(text) == 0) return;
+		if (Application::app != nullptr) Application::app->close();
 	}
 }

@@ -296,6 +296,15 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
 
     float3 accumulatedRadiance = float3(0.0f);
     SceneInfo *sceneInfo = pushConst.sceneInfoAddress;
+#if VRPG_LIT_SAMPLE_BOUNDS
+    // Estimated lit-sample bounds (experimental macro path). These are built ONLY from the
+    // positive-contribution bounce-0 hits; sampling and radiance accumulation below still use
+    // the original geometry-cluster nodeData.aabb for the whole injection pass.
+    float3 litMin = float3(3.402823466e+38F, 3.402823466e+38F, 3.402823466e+38F);
+    float3 litMax = float3(-3.402823466e+38F, -3.402823466e+38F, -3.402823466e+38F);
+    uint litSampleCount = 0u;
+    uint validLitHitCount = 0u;
+#endif
 
     float3 tangent, bitangent;
     orthonormalBasis(nodeData.meanNormal.xyz, tangent, bitangent);
@@ -314,6 +323,11 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
     for (uint sampleIndex = laneSampleIndex; sampleIndex < pushConst.spv; sampleIndex += LIGHTINJECT_SAMPLES_PER_WARP) {
         LightInjectHitPayload payload;
         payload.randomSeed = xxhash32(uint3(nodeInfo.nodeIndex, pushConst.randomFrameIndex, sampleIndex));
+#if VRPG_LIT_SAMPLE_BOUNDS
+        float3 sampleRadiance = float3(0.0f);
+        float3 bounce0HitPos = float3(0.0f);
+        bool haveBounce0Hit = false;
+#endif
 
         float3 sampleDir = fibSpherePoint(sampleIndex, pushConst.spv);
         sampleDir = mul(sampleDir, pushConst.randomRotateMatrix);
@@ -333,9 +347,13 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
             if (hit) {
                 if (bounceDepth == 0) {
                     bool reSample = payload.cosineON <= 0.0f;
-                    reSample |= !checkPointInAABB(payload.hitPos, nodeData.aabb);
+                    reSample |= !checkPointInAABBVrpg(payload.hitPos, nodeData.aabb);
                     reSample |= dot(payload.hitNormal, Normal) <= 0.0f;
                     if (reSample) break;
+#if VRPG_LIT_SAMPLE_BOUNDS
+                    bounce0HitPos = payload.hitPos;
+                    haveBounce0Hit = true;
+#endif
                 }
 
                 float3 bsdf = M_1_PI * payload.albedo;
@@ -348,7 +366,11 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
                 // }
                 // accumulatedRadiance += (payload.emissive + radiance_nee) * bsdf_cosine_pdf;
                 // We want to direct the light to places that are self luminous or exposed to direct light
-                accumulatedRadiance += (getDirectLightRadiance(payload) * bsdf + payload.emissive) * bsdf_cosine_pdf;
+                float3 sampleContribution = (getDirectLightRadiance(payload) * bsdf + payload.emissive) * bsdf_cosine_pdf;
+#if VRPG_LIT_SAMPLE_BOUNDS
+                sampleRadiance += sampleContribution;
+#endif
+                accumulatedRadiance += sampleContribution;
 
                 float3 incidence = sample_hemisphere_mean(payload.randomSeed);
                 payload.incidence = mul(incidence, payload.TBN);
@@ -359,10 +381,18 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
 
                 ++bounceDepth;
             } else {
-                accumulatedRadiance += RayMiss(ray.Direction) * bsdf_cosine_pdf;
-                bounceDepth = MISS_DEPTH;
+                break;
             }
         }
+#if VRPG_LIT_SAMPLE_BOUNDS
+        const bool sampleFinite = !any(isnan(sampleRadiance)) && !any(isinf(sampleRadiance));
+        if (haveBounce0Hit && sampleFinite && any(sampleRadiance > 0.0f)) {
+            litMin = min(litMin, bounce0HitPos);
+            litMax = max(litMax, bounce0HitPos);
+            ++litSampleCount;
+            ++validLitHitCount;
+        }
+#endif
     }
 
     // Warp reduction of the samples handled by this warp; the first lane writes the node result.
@@ -379,4 +409,34 @@ void computeMain_LightInject(uint threadIndex: SV_DispatchThreadID, uint groupTh
             LightNodeData[nodeInfo.nodeIndex].radiance += nodeRadiance;
         }
     }
+#if VRPG_LIT_SAMPLE_BOUNDS
+    // One warp owns exactly one node (nodeInfoIndex = threadIndex / 32; a full warp has
+    // the same nodeInfo). No atomic is needed. Only the leaf aabb is replaced; the upper
+    // octree levels are merged later by the existing LightClustering passes.
+    float3 mergedLitMin = float3(WaveActiveMin(litMin.x), WaveActiveMin(litMin.y), WaveActiveMin(litMin.z));
+    float3 mergedLitMax = float3(WaveActiveMax(litMax.x), WaveActiveMax(litMax.y), WaveActiveMax(litMax.z));
+    uint totalLitSamples = uint(WaveActiveSum(float(litSampleCount)));
+    uint totalValidLitHits = uint(WaveActiveSum(float(validLitHitCount)));
+    if (WavePrefixSum(1.0f) == 1.0f && totalLitSamples > 0u && totalValidLitHits > 0u) {
+        AABB litAabb;
+        litAabb.minimum = mergedLitMin;
+        litAabb.maximum = mergedLitMax;
+        // Numerical sampling guard for zero-extent axes ONLY. Stored/tight bounds otherwise stay
+        // as-is; radiance normalization above already used the original geometry aabb.
+        float3 ext = litAabb.maximum - litAabb.minimum;
+        float maxExt = max(ext.x, max(ext.y, ext.z));
+        float guard = max(1e-6f, maxExt * 1e-6f);
+        float maxAbs = max(max(abs(litAabb.minimum.x), abs(litAabb.minimum.y)), max(abs(litAabb.minimum.z), max(abs(litAabb.maximum.x), max(abs(litAabb.maximum.y), abs(litAabb.maximum.z)))));
+        // Coordinate-magnitude floor: ~10x the float ULP at the bound coordinate, so the
+        // subsequent +/- guard actually changes the stored float on zero/thin axes.
+        guard = max(guard, maxAbs * 1e-5f);
+        float3 litCenter = 0.5f * (litAabb.minimum + litAabb.maximum);
+        // Expand any axis that is zero OR so thin that a float min/max +/- guard would round
+        // back to zero. Other (positive, non-degenerate) axes are left untouched.
+        if (ext.x <= guard) { litAabb.minimum.x = litCenter.x - guard; litAabb.maximum.x = litCenter.x + guard; }
+        if (ext.y <= guard) { litAabb.minimum.y = litCenter.y - guard; litAabb.maximum.y = litCenter.y + guard; }
+        if (ext.z <= guard) { litAabb.minimum.z = litCenter.z - guard; litAabb.maximum.z = litCenter.z + guard; }
+        LightNodeData[nodeInfo.nodeIndex].aabb = litAabb;
+    }
+#endif
 }

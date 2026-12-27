@@ -3,6 +3,7 @@
 #include "renderer/VRPG/RIS/RISShaderio.h"
 #include "renderer/VRPG/shaders/outgoingRotation.slang"
 #include "feature/PathTracing/shaders/pathTracingCommon.slang"
+#include "renderer/VRPG/shaders/VRPGCommon.slang"
 
 [[vk::push_constant]] ConstantBuffer<RISPushConstant_VRPG> pushConst;
 [[vk::binding(RISBindingPoints_VRPG::eClusterData_Octree)]] RWStructuredBuffer<ClusterData_Octree_VRPG, ScalarDataLayout> ClusterData_Octree[];
@@ -227,13 +228,15 @@ void computeMain_clusterPairHitTest(uint threadIndex: SV_DispatchThreadID, uint 
 
     int clusterPairIndex = threadIndex / HITTEST_COUNT_VRPG;
     int hitTestIndex = threadIndex & (HITTEST_COUNT_VRPG - 1);
-    uint seed = xxhash32(uint3(clusterPairIndex, hitTestIndex, (uint)pushConst.randomFrameIndex));
-
     ClusterPairInfo_VRPG clusterPairInfo = groupClusterPairInfo_VRPGs[groupThreadIndex / HITTEST_COUNT_VRPG];
     if (clusterPairInfo.leafNodeIndex_E == -1) {
         clusterPairHitTestInfoBuffer[clusterPairIndex * HITTEST_COUNT_VRPG + hitTestIndex].isHit = -1.0f;
         return;
     }
+    // CC-PANEL: couple the 8-hit quadrature panel across all candidate cut nodes of
+    // the same G cluster. Every lane still has a uniform marginal; only the common
+    // relative error across sibling candidates is removed.
+    uint seed = xxhash32(uint3(clusterPairInfo.clusterIndex, hitTestIndex, (uint)pushConst.randomFrameIndex));
     ClusterData_Octree_VRPG nodeData_G = groupNodeData_G[groupThreadIndex / HITTEST_COUNT_VRPG];
     LightNodeData_Octree_VRPG nodeData_E = LightNodeData_Octree[pushConst.lightOctreeMaxLayer][clusterPairInfo.leafNodeIndex_E];
     bool isPrintf = pushConst.frameIndex == 0 && clusterPairInfo.clusterIndex == 1459;
@@ -269,7 +272,7 @@ void computeMain_clusterPairHitTest(uint threadIndex: SV_DispatchThreadID, uint 
         traceRay(ray, hitPayload);
         if (hitPayload.hit > 0.0f) {
             bool check = true;  //checkOcclusion(samplePoint_E, hitPayload.hitPos, nodeData_G.aabb);
-            check &= checkPointInAABB2(hitPayload.hitPos, nodeData_G.aabb);
+            check &= checkPointInAABBVrpg(hitPayload.hitPos, nodeData_G.aabb);
             check &= dot(hitPayload.normal, -sampleDir) > 0.0f;
             check &= all(GetPrincipalAxis(hitPayload.normal) == GetPrincipalAxis(normal_G)); // dot(hitPayload.normal, normal_G) > 0.707f;
             if (!check) hitPayload.hit = -2.0f;
@@ -312,14 +315,13 @@ void computeMain_getCandidateNodeWeight(uint threadIndex: SV_DispatchThreadID, u
     if (pairValid) leafNodeData_E = LightNodeData_Octree[pushConst.lightOctreeMaxLayer][clusterPairInfo.leafNodeIndex_E];
     if (!pairValid || all(leafNodeData_E.radiance == 0.0f)) {
         // No clear pass any more: explicitly zero this pair's candidate weights for every outgoing.
-        [unroll]
-        for (int o = 0; o < 2; ++o) {
-            int outgoingIndex = lane + o * 32;
-            int candidateIndex = outgoingIndex * clusterCount * Candidate_Samples_Count +
-                                 clusterPairInfo.clusterIndex * Candidate_Samples_Count + clusterPairInfo.candidateNodeIndex;
-            CandidateSampleData_VRPG zeroData; zeroData.w = 0.0f; zeroData.p_hat = 0.0f;
-            candidateSampleDataBuffer[candidateIndex] = zeroData;
-        }
+        // K is fixed at 32; one lane per outgoing row. The old lane+o*32
+        // loop wrote rows 32..63 and could corrupt the next cluster's table.
+        int outgoingIndex = lane;
+        int candidateIndex = outgoingIndex * clusterCount * Candidate_Samples_Count +
+                             clusterPairInfo.clusterIndex * Candidate_Samples_Count + clusterPairInfo.candidateNodeIndex;
+        CandidateSampleData_VRPG zeroData; zeroData.w = 0.0f; zeroData.p_hat = 0.0f;
+        candidateSampleDataBuffer[candidateIndex] = zeroData;
         return;
     }
 
